@@ -25,12 +25,15 @@ const META_COMPRESS_TYPE: u8 = 0x09; // u8
 const META_ENABLE_JOURNAL: u8 = 0x0A; // u8 (0=false, 1=true)
 const META_TIMESTAMP_UNITS_PER_SECONDS: u8 = 0x0B; // u64 LE (0 = legacy retention)
 const META_INDEX_DATA_SIZE: u8 = 0x0C; // u32 LE (immutable per-entry custom bytes)
+const META_INDEX_RESERVED_SIZE: u8 = 0x0D; // u64 LE (sparse tail reservation bytes)
 
 pub(crate) const META_VALUES_LEN_V1: usize = 82;
 /// V1 entries plus the 11-byte `timestamp_units_per_seconds` TLV.
 pub(crate) const META_VALUES_LEN_V2: usize = META_VALUES_LEN_V1 + 11;
 /// V2 entries plus the 7-byte `index_data_size` TLV.
 pub(crate) const META_VALUES_LEN_V3: usize = META_VALUES_LEN_V2 + 7;
+/// V3 entries plus the 11-byte `index_reserved_size` TLV.
+pub(crate) const META_VALUES_LEN_V4: usize = META_VALUES_LEN_V3 + 11;
 
 /// Immutable dataset configuration. Written once at creation.
 #[derive(Debug, Clone)]
@@ -47,10 +50,12 @@ pub struct DataSetMeta {
     pub enable_journal: bool,
     pub timestamp_units_per_seconds: u64, // 0 = legacy retention scale
     pub index_data_size: u32,             // immutable per-entry custom index bytes
+    pub index_reserved_size: u64,         // sparse tail reservation bytes (0 = none)
 }
 
 impl DataSetMeta {
     /// Create a new meta (for new datasets, immutable after creation).
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         data_segment_size: u64,
         index_segment_size: u64,
@@ -64,6 +69,39 @@ impl DataSetMeta {
         timestamp_units_per_seconds: u64,
         index_data_size: u32,
     ) -> Self {
+        // Legacy constructor: no sparse tail reservation.
+        Self::new_with_index_reserved_size(
+            data_segment_size,
+            index_segment_size,
+            compress_level,
+            compress_type,
+            index_continuous,
+            initial_data_segment_size,
+            initial_index_segment_size,
+            retention_window,
+            enable_journal,
+            timestamp_units_per_seconds,
+            index_data_size,
+            0,
+        )
+    }
+
+    /// Create a new meta including the sparse index tail reservation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_index_reserved_size(
+        data_segment_size: u64,
+        index_segment_size: u64,
+        compress_level: u8,
+        compress_type: u8,
+        index_continuous: u8,
+        initial_data_segment_size: u64,
+        initial_index_segment_size: u64,
+        retention_window: u64,
+        enable_journal: bool,
+        timestamp_units_per_seconds: u64,
+        index_data_size: u32,
+        index_reserved_size: u64,
+    ) -> Self {
         Self {
             data_segment_size,
             index_segment_size,
@@ -76,6 +114,7 @@ impl DataSetMeta {
             enable_journal,
             timestamp_units_per_seconds,
             index_data_size,
+            index_reserved_size,
             create_time: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
@@ -90,13 +129,13 @@ impl DataSetMeta {
         //               + compress_type(4) + create_time(11)
         //               + index_continuous(4) + initial_data_seg_size(11) + initial_idx_seg_size(11)
         //               + retention_window(11) + enable_journal(4) + timestamp_units_per_seconds(11)
-        //               + index_data_size(7) = 100
+        //               + index_data_size(7) + index_reserved_size(11) = 111
         // Each u64 TLV: type(1) + length(2) + value(8) = 11 bytes
         // Each u8 TLV:  type(1) + length(2) + value(1) = 4 bytes
         // Each u32 TLV: type(1) + length(2) + value(4) = 7 bytes
-        let meta_data_length: u16 = META_VALUES_LEN_V3 as u16;
+        let meta_data_length: u16 = META_VALUES_LEN_V4 as u16;
         debug_assert_eq!(
-            META_VALUES_LEN_V3,
+            META_VALUES_LEN_V4,
             (1 + 2 + 8)
                 + (1 + 2 + 8)
                 + (1 + 2 + 1)
@@ -109,6 +148,7 @@ impl DataSetMeta {
                 + (1 + 2 + 1)
                 + (1 + 2 + 8)
                 + (1 + 2 + 4)
+                + (1 + 2 + 8)
         );
 
         let mut buf = Vec::with_capacity(8 + meta_data_length as usize);
@@ -165,6 +205,10 @@ impl DataSetMeta {
         buf.push(META_INDEX_DATA_SIZE);
         buf.extend_from_slice(&4u16.to_le_bytes());
         buf.extend_from_slice(&self.index_data_size.to_le_bytes());
+        // index_reserved_size
+        buf.push(META_INDEX_RESERVED_SIZE);
+        buf.extend_from_slice(&8u16.to_le_bytes());
+        buf.extend_from_slice(&self.index_reserved_size.to_le_bytes());
 
         buf
     }
@@ -201,6 +245,7 @@ impl DataSetMeta {
         let mut enable_journal = true;
         let mut timestamp_units_per_seconds = 0u64;
         let mut index_data_size: Option<u32> = None;
+        let mut index_reserved_size: Option<u64> = None;
 
         let mut off = 8;
         let end = 8 + meta_data_length;
@@ -269,6 +314,19 @@ impl DataSetMeta {
                     index_data_size =
                         Some(u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()));
                 }
+                META_INDEX_RESERVED_SIZE => {
+                    if len != 8 {
+                        return Err(TmslError::InvalidData(format!(
+                            "meta index_reserved_size TLV must be 8 bytes, got {len}"
+                        )));
+                    }
+                    if index_reserved_size.is_some() {
+                        return Err(TmslError::InvalidData(
+                            "meta has duplicate index_reserved_size TLV".into(),
+                        ));
+                    }
+                    index_reserved_size = Some(read_u64_le(buf[off..off + 8].try_into().unwrap()));
+                }
                 _ => {} // Skip unknown
             }
             off += len;
@@ -319,6 +377,9 @@ impl DataSetMeta {
             ));
         }
         validate_retention_window(retention_window)?;
+        // Older metas omit this field; read them back as zero reservation.
+        let index_reserved_size = index_reserved_size.unwrap_or(0);
+        crate::config::validate_index_reserved_size(index_continuous, index_reserved_size)?;
         let index_data_size = index_data_size
             .ok_or_else(|| TmslError::InvalidData("meta missing index_data_size".into()))?;
         let stride = crate::config::index_entry_stride(index_data_size)?;
@@ -351,6 +412,7 @@ impl DataSetMeta {
             enable_journal,
             timestamp_units_per_seconds,
             index_data_size,
+            index_reserved_size,
         })
     }
 
@@ -445,20 +507,38 @@ mod tests {
         bytes[6..8].copy_from_slice(&values_len.to_le_bytes());
     }
 
+    fn find_tlv(bytes: &[u8], wanted: u8) -> Option<(usize, usize)> {
+        let end = 8 + u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+        let mut off = 8;
+        while off + 3 <= end {
+            let ty = bytes[off];
+            let len = u16::from_le_bytes([bytes[off + 1], bytes[off + 2]]) as usize;
+            let next = off + 3 + len;
+            if next > end {
+                return None;
+            }
+            if ty == wanted {
+                return Some((off, next));
+            }
+            off = next;
+        }
+        None
+    }
+
     #[test]
     fn test_meta_index_data_size_roundtrip() {
         for size in [0u32, 3, 16] {
             let parsed = DataSetMeta::from_bytes(&valid_meta_bytes(size)).unwrap();
             assert_eq!(parsed.index_data_size, size);
         }
-        assert_eq!(valid_meta_bytes(16).len(), 8 + META_VALUES_LEN_V3);
+        assert_eq!(valid_meta_bytes(16).len(), 8 + META_VALUES_LEN_V4);
     }
 
     #[test]
     fn test_meta_requires_index_data_size_tlv() {
-        // The index_data_size TLV is the final 7-byte entry.
         let mut bytes = valid_meta_bytes(0);
-        bytes.truncate(bytes.len() - 7);
+        let (start, end) = find_tlv(&bytes, META_INDEX_DATA_SIZE).unwrap();
+        bytes.drain(start..end);
         set_meta_values_len(&mut bytes);
 
         let err = DataSetMeta::from_bytes(&bytes).unwrap_err();
@@ -468,7 +548,8 @@ mod tests {
     #[test]
     fn test_meta_rejects_duplicate_index_data_size_tlv() {
         let mut bytes = valid_meta_bytes(16);
-        let tlv = bytes[bytes.len() - 7..].to_vec();
+        let (start, end) = find_tlv(&bytes, META_INDEX_DATA_SIZE).unwrap();
+        let tlv = bytes[start..end].to_vec();
         bytes.extend_from_slice(&tlv);
         set_meta_values_len(&mut bytes);
 
@@ -482,13 +563,116 @@ mod tests {
     #[test]
     fn test_meta_rejects_wrong_length_index_data_size_tlv() {
         let mut bytes = valid_meta_bytes(16);
-        let len_at = bytes.len() - 6;
-        bytes[len_at..len_at + 2].copy_from_slice(&8u16.to_le_bytes());
-        bytes.extend_from_slice(&[0u8; 4]);
+        let (start, end) = find_tlv(&bytes, META_INDEX_DATA_SIZE).unwrap();
+        bytes[start + 1..start + 3].copy_from_slice(&8u16.to_le_bytes());
+        bytes.splice(end..end, [0u8; 4]);
         set_meta_values_len(&mut bytes);
 
         let err = DataSetMeta::from_bytes(&bytes).unwrap_err();
         assert!(format!("{err}").contains("index_data_size TLV"), "{err}");
+    }
+
+    #[test]
+    fn test_meta_index_reserved_size_roundtrip() {
+        let meta = DataSetMeta::new_with_index_reserved_size(
+            64 * 1024 * 1024,
+            4 * 1024,
+            6,
+            crate::compress::COMPRESS_TYPE_ZSTD,
+            0,
+            256 * 1024,
+            4 * 1024,
+            3600,
+            true,
+            0,
+            16,
+            4096,
+        );
+        let parsed = DataSetMeta::from_bytes(&meta.to_bytes()).unwrap();
+        assert_eq!(parsed.index_reserved_size, 4096);
+        assert_eq!(parsed.index_data_size, 16);
+    }
+
+    #[test]
+    fn test_meta_legacy_missing_index_reserved_size_reads_zero() {
+        let mut bytes = valid_meta_bytes(0);
+        let (start, end) = find_tlv(&bytes, META_INDEX_RESERVED_SIZE).unwrap();
+        bytes.drain(start..end);
+        set_meta_values_len(&mut bytes);
+
+        let parsed = DataSetMeta::from_bytes(&bytes).unwrap();
+        assert_eq!(parsed.index_reserved_size, 0);
+    }
+
+    #[test]
+    fn test_meta_rejects_continuous_with_nonzero_index_reserved_size() {
+        let meta = DataSetMeta::new_with_index_reserved_size(
+            64 * 1024 * 1024,
+            4 * 1024,
+            6,
+            crate::compress::COMPRESS_TYPE_ZSTD,
+            1,
+            256 * 1024,
+            4 * 1024,
+            3600,
+            true,
+            0,
+            16,
+            1024,
+        );
+        let err = DataSetMeta::from_bytes(&meta.to_bytes()).unwrap_err();
+        assert!(format!("{err}").contains("index_reserved_size"), "{err}");
+    }
+
+    #[test]
+    fn test_meta_accepts_continuous_with_zero_index_reserved_size() {
+        let meta = DataSetMeta::new_with_index_reserved_size(
+            64 * 1024 * 1024,
+            4 * 1024,
+            6,
+            crate::compress::COMPRESS_TYPE_ZSTD,
+            1,
+            256 * 1024,
+            4 * 1024,
+            3600,
+            true,
+            0,
+            16,
+            0,
+        );
+        let parsed = DataSetMeta::from_bytes(&meta.to_bytes()).unwrap();
+        assert_eq!(parsed.index_continuous, 1);
+        assert_eq!(parsed.index_reserved_size, 0);
+    }
+
+    #[test]
+    fn test_meta_rejects_duplicate_index_reserved_size_tlv() {
+        let mut bytes = valid_meta_bytes(16);
+        let (start, end) = find_tlv(&bytes, META_INDEX_RESERVED_SIZE).unwrap();
+        let tlv = bytes[start..end].to_vec();
+        bytes.extend_from_slice(&tlv);
+        set_meta_values_len(&mut bytes);
+
+        let err = DataSetMeta::from_bytes(&bytes).unwrap_err();
+        assert!(
+            format!("{err}").contains("duplicate index_reserved_size"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_meta_rejects_wrong_length_index_reserved_size_tlv() {
+        let mut bytes = valid_meta_bytes(16);
+        let (start, end) = find_tlv(&bytes, META_INDEX_RESERVED_SIZE).unwrap();
+        bytes[start + 1..start + 3].copy_from_slice(&4u16.to_le_bytes());
+        bytes.drain(start + 3 + 4..end);
+        set_meta_values_len(&mut bytes);
+
+        let err = DataSetMeta::from_bytes(&bytes).unwrap_err();
+        assert!(
+            format!("{err}").contains("index_reserved_size TLV"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1023,7 +1207,7 @@ mod tests {
             0,
         );
         let bytes = meta.to_bytes();
-        assert_eq!(bytes.len(), 8 + META_VALUES_LEN_V3);
+        assert_eq!(bytes.len(), 8 + META_VALUES_LEN_V4);
     }
 
     #[test]

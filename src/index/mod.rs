@@ -34,6 +34,7 @@ pub(crate) trait ArchivedIndexTimestampRangeSink {
 pub(crate) struct IndexEntryPosition {
     pub segment_start_timestamp: i64,
     pub entry_index: usize,
+    pub timestamp: i64,
 }
 
 // 鈹€鈹€鈹€ TimeIndex 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
@@ -50,6 +51,7 @@ pub struct TimeIndex {
     pub index_header_size: u64,
     pub index_data_size: u32,
     pub entry_stride: usize,
+    index_reserved_size: u64,
     dirty_sink: Option<SegmentDirtySink>,
 }
 
@@ -101,21 +103,69 @@ impl TimeIndex {
         }
     }
 
+    /// Set the byte budget reserved at the tail of sparse index segments.
+    pub(crate) fn set_index_reserved_size(&mut self, size: u64) {
+        self.index_reserved_size = size;
+    }
+
+    pub(crate) fn reserved_slot_count(&self) -> usize {
+        if self.index_continuous {
+            return 0;
+        }
+        let capacity = self.segment_capacity_entries();
+        let stride = self.entry_stride as u64;
+        ((self.index_reserved_size / stride) as usize).min(capacity.saturating_sub(1))
+    }
+
+    fn segment_capacity_entries(&self) -> usize {
+        ((self.segment_size - self.index_header_size) / self.entry_stride as u64) as usize
+    }
+
+    fn forward_append_limit(&self) -> usize {
+        self.segment_capacity_entries()
+            .saturating_sub(self.reserved_slot_count())
+            .max(1)
+    }
+
+    fn cursor_slot_matches(seg: &IndexSegment, cursor: &IndexEntryPosition) -> bool {
+        seg.read_timestamp_at_index(cursor.entry_index) == Some(cursor.timestamp)
+    }
+
+    fn validate_sparse_cursor(
+        &mut self,
+        cursor: Option<IndexEntryPosition>,
+    ) -> Result<Option<IndexEntryPosition>> {
+        let Some(position) = cursor else {
+            return Ok(None);
+        };
+        if self.index_continuous {
+            return Ok(cursor);
+        }
+        if !self
+            .index_segments
+            .contains_key(&position.segment_start_timestamp)
+        {
+            return Ok(None);
+        }
+        let seg = self.open_index_segment(position.segment_start_timestamp)?;
+        seg.ensure_open()?;
+        Ok(Self::cursor_slot_matches(seg, &position).then_some(position))
+    }
+
     fn segment_timestamp_range(entry: &IndexSegmentEntryState) -> Option<(i64, i64)> {
         match entry {
             IndexSegmentEntryState::Open(seg) => {
                 if seg.wrote_count == 0 {
                     None
                 } else {
-                    seg.last_timestamp_cached()
-                        .map(|last| (seg.start_timestamp, last))
+                    Some((seg.first_timestamp_cached()?, seg.last_timestamp_cached()?))
                 }
             }
             IndexSegmentEntryState::Closed(meta) => {
                 if meta.wrote_count == 0 {
                     None
                 } else {
-                    meta.last_timestamp.map(|last| (meta.start_timestamp, last))
+                    Some((meta.first_timestamp?, meta.last_timestamp?))
                 }
             }
         }
@@ -191,6 +241,7 @@ impl TimeIndex {
                 self.segment_size,
                 self.index_data_size,
                 self.dirty_sink.clone(),
+                self.index_continuous,
             ),
             Entry::Vacant(_) => Err(TmslError::NotFound(format!(
                 "no index segment at {}",
@@ -204,13 +255,20 @@ impl TimeIndex {
         segment_size: u64,
         index_data_size: u32,
         dirty_sink: Option<SegmentDirtySink>,
+        index_continuous: bool,
     ) -> Result<&mut IndexSegment> {
         let start_timestamp = *entry.key();
         let entry = entry.into_mut();
         if let IndexSegmentEntryState::Closed(meta) = entry {
             let path = meta.path.clone();
             let meta_start = meta.start_timestamp;
-            let mut seg = IndexSegment::open(&path, meta_start, segment_size, index_data_size)?;
+            let mut seg = IndexSegment::open_with_continuous(
+                &path,
+                meta_start,
+                segment_size,
+                index_data_size,
+                index_continuous,
+            )?;
             seg.set_dirty_sink(dirty_sink);
             *entry = IndexSegmentEntryState::Open(seg);
         }
@@ -331,6 +389,7 @@ impl TimeIndex {
             index_header_size: INDEX_HEADER_SIZE,
             index_data_size,
             entry_stride,
+            index_reserved_size: 0,
             dirty_sink: None,
         })
     }
@@ -635,6 +694,259 @@ impl TimeIndex {
         )
     }
 
+    /// Insert or overwrite a sparse (non-continuous) index entry without moving
+    /// payload data. Returns the previous entry when the timestamp already
+    /// existed, or `None` for a newly inserted timestamp.
+    pub(crate) fn upsert_sparse_entry(
+        &mut self,
+        timestamp: i64,
+        new_block_offset: u64,
+        new_in_block_offset: u16,
+        archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
+    ) -> Result<Option<IndexEntry>> {
+        if self.index_continuous {
+            let old = self.update_entry_with_archived_range_sink(
+                timestamp,
+                new_block_offset,
+                new_in_block_offset,
+                archived_range_sink,
+            )?;
+            return Ok(Some(old));
+        }
+
+        let entry = IndexEntry::new(timestamp, new_block_offset, new_in_block_offset);
+        let candidate = self.segment_start_candidate_for_ts(timestamp);
+        if let Some(start) = candidate {
+            let found = {
+                let seg = self.open_index_segment(start)?;
+                seg.find_entry_index_and_entry_cs(timestamp, false, None)
+            };
+            if let Some((entry_index, old_entry)) = found {
+                if old_entry != entry {
+                    let seg = self.open_index_segment(start)?;
+                    seg.overwrite_entry(entry_index, &entry)?;
+                }
+                return Ok(Some(old_entry));
+            }
+        }
+
+        if self.index_segments.is_empty()
+            || self
+                .latest_materialized_timestamp()
+                .is_none_or(|latest| timestamp > latest)
+        {
+            self.append_noncontinuous_entry_to_disk(&entry, new_block_offset, archived_range_sink)?;
+            return Ok(None);
+        }
+
+        match candidate {
+            Some(start) => {
+                self.insert_sparse_into_segment(start, &entry, archived_range_sink)?;
+            }
+            None => {
+                self.insert_sparse_prelude_segment(&entry, archived_range_sink)?;
+            }
+        }
+        Ok(None)
+    }
+
+    fn encode_entry_bytes(
+        entry: &IndexEntry,
+        base_block_offset: u64,
+        stride: usize,
+        index_data_size: u32,
+    ) -> Result<Vec<u8>> {
+        let zeros = vec![0u8; index_data_size as usize];
+        entry.to_bytes_for_disk(base_block_offset, stride, index_data_size, &zeros)
+    }
+
+    /// Insert into an existing segment, splitting it in half when it already
+    /// uses all `C` slots. The right segment is fully prepared (exclusive
+    /// create + slots + sync) before the old segment is mutated.
+    fn insert_sparse_into_segment(
+        &mut self,
+        segment_start: i64,
+        entry: &IndexEntry,
+        archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
+    ) -> Result<()> {
+        let max_capacity = self.segment_capacity_entries();
+        let stride = self.entry_stride;
+        let index_data_size = self.index_data_size;
+        let base_dir = self.base_dir.clone();
+        let initial_segment_size = self.initial_segment_size;
+        let segment_size = self.segment_size;
+        let compress_level = self.compress_level;
+        let compress_type = self.compress_type;
+        let dirty_sink = self.dirty_sink.clone();
+
+        let (insert_index, wrote_count, base_block_offset, new_bytes) = {
+            let seg = self.open_index_segment(segment_start)?;
+            seg.ensure_open()?;
+            let base = seg.base_block_offset;
+            let bytes = Self::encode_entry_bytes(entry, base, stride, index_data_size)?;
+            let insert_index = seg.lower_bound_cs(entry.timestamp, false);
+            (insert_index, seg.wrote_count, base, bytes)
+        };
+
+        if wrote_count < max_capacity {
+            let seg = self.open_index_segment(segment_start)?;
+            seg.insert_raw_slot_at(insert_index, &new_bytes)?;
+            return Ok(());
+        }
+
+        let mut combined: Vec<(IndexEntry, Vec<u8>)> = Vec::with_capacity(wrote_count + 1);
+        {
+            let seg = self.open_index_segment(segment_start)?;
+            for index in 0..seg.wrote_count {
+                let decoded = seg.read_entry_at_index(index)?;
+                combined.push((decoded, seg.raw_slot(index)?.to_vec()));
+            }
+        }
+        combined.insert(insert_index, (*entry, new_bytes));
+
+        let left_count = combined.len() / 2;
+        if left_count == 0 || left_count >= combined.len() {
+            return Err(TmslError::InvalidData(
+                "sparse index split produced an empty segment".into(),
+            ));
+        }
+        let right_start = combined[left_count].0.timestamp;
+        if right_start <= segment_start {
+            return Err(TmslError::InvalidData(format!(
+                "sparse index split right start {} is not above old start {}",
+                right_start, segment_start
+            )));
+        }
+        if self.index_segments.contains_key(&right_start) {
+            return Err(TmslError::AlreadyExists(format!(
+                "index segment {right_start} already exists"
+            )));
+        }
+        let left_slots: Vec<&[u8]> = combined[..left_count]
+            .iter()
+            .map(|(_, bytes)| bytes.as_slice())
+            .collect();
+        if left_slots.iter().any(|slot| slot.len() != stride) {
+            return Err(TmslError::InvalidData(
+                "sparse index split slot length mismatch".into(),
+            ));
+        }
+
+        let mut right = IndexSegment::create_exclusive_with_compression(
+            &base_dir,
+            right_start,
+            initial_segment_size,
+            segment_size,
+            compress_level,
+            compress_type,
+            base_block_offset,
+            index_data_size,
+        )?;
+        let right_path = right.path.clone();
+        let prepared = (|| -> Result<()> {
+            for (_, bytes) in &combined[left_count..] {
+                right.append_raw_slot(bytes)?;
+            }
+            right.sync()?;
+            Ok(())
+        })();
+        if let Err(error) = prepared {
+            drop(right);
+            let _ = std::fs::remove_file(&right_path);
+            return Err(error);
+        }
+        right.set_dirty_sink(dirty_sink);
+
+        // Commit: shrink the old valid range, then publish the prepared right
+        // segment. No fallible operation sits between these two steps.
+        let old = self.open_index_segment(segment_start)?;
+        old.rewrite_prefix_committed(&left_slots);
+        self.index_segments
+            .insert(right_start, IndexSegmentEntryState::Open(right));
+
+        self.publish_archived_range_after_commit(archived_range_sink);
+        Ok(())
+    }
+
+    /// Create a new first segment below the current first segment. The lower
+    /// bound is a saturating half-capacity time span heuristic; the segment only
+    /// contains the real entry being inserted.
+    fn insert_sparse_prelude_segment(
+        &mut self,
+        entry: &IndexEntry,
+        archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
+    ) -> Result<()> {
+        let first_start = *self.index_segments.keys().next().ok_or_else(|| {
+            TmslError::InvalidData("cannot create prelude segment for empty index".into())
+        })?;
+        let span = (self.segment_capacity_entries() / 2).max(1);
+        let span = i64::try_from(span).unwrap_or(i64::MAX);
+        let prelude_start = entry.timestamp.min(first_start.saturating_sub(span));
+        if self.index_segments.contains_key(&prelude_start) {
+            return Err(TmslError::AlreadyExists(format!(
+                "index segment {prelude_start} already exists"
+            )));
+        }
+
+        let base_dir = self.base_dir.clone();
+        let initial_segment_size = self.initial_segment_size;
+        let segment_size = self.segment_size;
+        let compress_level = self.compress_level;
+        let compress_type = self.compress_type;
+        let index_data_size = self.index_data_size;
+        let stride = self.entry_stride;
+        let dirty_sink = self.dirty_sink.clone();
+
+        let bytes = Self::encode_entry_bytes(entry, entry.block_offset, stride, index_data_size)?;
+        let mut prelude = IndexSegment::create_exclusive_with_compression(
+            &base_dir,
+            prelude_start,
+            initial_segment_size,
+            segment_size,
+            compress_level,
+            compress_type,
+            entry.block_offset,
+            index_data_size,
+        )?;
+        let prelude_path = prelude.path.clone();
+        let prepared = (|| -> Result<()> {
+            prelude.append_raw_slot(&bytes)?;
+            prelude.sync()?;
+            Ok(())
+        })();
+        if let Err(error) = prepared {
+            drop(prelude);
+            let _ = std::fs::remove_file(&prelude_path);
+            return Err(error);
+        }
+        prelude.set_dirty_sink(dirty_sink);
+
+        self.index_segments
+            .insert(prelude_start, IndexSegmentEntryState::Open(prelude));
+        self.publish_archived_range_after_commit(archived_range_sink);
+        Ok(())
+    }
+
+    /// Historical sparse segment creation/split refresh the archived range from
+    /// the final registry. The index is already committed, so a sink failure is
+    /// logged rather than returned as an uncommitted error.
+    fn publish_archived_range_after_commit(
+        &self,
+        archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
+    ) {
+        let Some(sink) = archived_range_sink else {
+            return;
+        };
+        if let Err(error) =
+            sink.set_archived_index_timestamp_range(self.archived_timestamp_range_snapshot())
+        {
+            log::error!(
+                "archived index timestamp range refresh failed after sparse index commit: {}",
+                error
+            );
+        }
+    }
+
     fn upsert_or_not_found(
         &mut self,
         index_continuous: bool,
@@ -818,9 +1130,10 @@ impl TimeIndex {
         // preflight before creating/syncing/publishing any segment state.
         let preflight_base =
             if let Some(latest_key) = self.index_segments.last_key_value().map(|(key, _)| *key) {
+                let forward_limit = self.forward_append_limit();
                 let base = {
                     let latest = self.open_index_segment(latest_key)?;
-                    if latest.is_full() {
+                    if latest.wrote_count >= forward_limit {
                         creation_base_block_offset
                     } else {
                         latest.base_block_offset
@@ -887,13 +1200,23 @@ impl TimeIndex {
         archived_range_sink: &mut Option<&mut dyn ArchivedIndexTimestampRangeSink>,
     ) -> Result<&mut IndexSegment> {
         if let Some(latest_key) = self.index_segments.last_key_value().map(|(key, _)| *key) {
+            let forward_limit = self.forward_append_limit();
+            let max_capacity = self.segment_capacity_entries();
             let latest_available = {
                 let latest = self.open_index_segment(latest_key)?;
-                // Global i64 timestamps: only capacity gates segment rotation now.
-                !latest.is_full()
+                // Reserve keeps the forward tail in the current segment.
+                latest.wrote_count < forward_limit
             };
             if latest_available {
                 return self.open_index_segment(latest_key);
+            }
+            // Make the reserved tail physically present before rotating.
+            {
+                let latest = self.open_index_segment(latest_key)?;
+                if latest.wrote_count > 0 {
+                    latest.ensure_min_capacity(max_capacity)?;
+                    latest.sync()?;
+                }
             }
         }
 
@@ -991,6 +1314,7 @@ impl TimeIndex {
         }
 
         let ic = self.index_continuous;
+        let cursor = self.validate_sparse_cursor(cursor)?;
         let mut key = match cursor {
             Some(cursor)
                 if self
@@ -1009,12 +1333,12 @@ impl TimeIndex {
             }
 
             let next_key = self.next_segment_key_after(segment_start_timestamp);
-            let after_cursor_index = cursor
-                .filter(|cursor| cursor.segment_start_timestamp == segment_start_timestamp)
-                .and_then(|cursor| cursor.entry_index.checked_add(1));
 
             let seg = self.open_index_segment(segment_start_timestamp)?;
             seg.ensure_open()?;
+            let after_cursor_index = cursor
+                .filter(|cursor| cursor.segment_start_timestamp == segment_start_timestamp)
+                .and_then(|cursor| cursor.entry_index.checked_add(1));
             let lower_bound = seg.lower_bound_cs(start_ts, ic);
             let start_index =
                 after_cursor_index.map_or(lower_bound, |index| index.max(lower_bound));
@@ -1031,6 +1355,7 @@ impl TimeIndex {
                     IndexEntryPosition {
                         segment_start_timestamp,
                         entry_index,
+                        timestamp: entry.timestamp,
                     },
                     entry,
                 )));
@@ -1053,6 +1378,7 @@ impl TimeIndex {
         }
 
         let ic = self.index_continuous;
+        let cursor = self.validate_sparse_cursor(cursor)?;
         let mut key = match cursor {
             Some(cursor)
                 if self
@@ -1067,12 +1393,12 @@ impl TimeIndex {
 
         while let Some(segment_start_timestamp) = key {
             let previous_key = self.previous_segment_key_before(segment_start_timestamp);
-            let before_cursor_index = cursor
-                .filter(|cursor| cursor.segment_start_timestamp == segment_start_timestamp)
-                .and_then(|cursor| cursor.entry_index.checked_sub(1));
 
             let seg = self.open_index_segment(segment_start_timestamp)?;
             seg.ensure_open()?;
+            let before_cursor_index = cursor
+                .filter(|cursor| cursor.segment_start_timestamp == segment_start_timestamp)
+                .and_then(|cursor| cursor.entry_index.checked_sub(1));
             let lower_bound = seg.lower_bound_cs(start_ts, ic);
             let upper_bound = seg.upper_bound_cs(end_ts, ic);
             if lower_bound >= upper_bound {
@@ -1098,6 +1424,7 @@ impl TimeIndex {
                     IndexEntryPosition {
                         segment_start_timestamp,
                         entry_index,
+                        timestamp: entry.timestamp,
                     },
                     entry,
                 )));
@@ -1144,7 +1471,8 @@ impl TimeIndex {
                 continue;
             };
             let last_timestamp = seg.last_timestamp();
-            let meta = IndexSegmentMeta::new_with_last_timestamp(
+            let first_timestamp = seg.first_timestamp_cached();
+            let meta = IndexSegmentMeta::new_with_timestamp_range(
                 seg.path.clone(),
                 seg.start_timestamp,
                 seg.entries_capacity,
@@ -1152,6 +1480,7 @@ impl TimeIndex {
                 seg.header_size,
                 seg.base_block_offset,
                 seg.index_data_size,
+                first_timestamp,
                 last_timestamp,
             );
             seg.idle_close()?;
@@ -1240,24 +1569,26 @@ impl TimeIndex {
                 if let Some(stem) = p.file_stem().and_then(|n| n.to_str()) {
                     if let Ok(start_ts) = stem.parse::<i64>() {
                         let file_size = std::fs::metadata(&p)?.len();
-                        let (wrote_count, header_size, last_timestamp, base_block_offset) =
-                            inspect_index_file(
-                                &p,
-                                start_ts,
-                                index_data_size,
-                                segment_size,
-                                index_continuous,
-                            )
-                            .map_err(|e| {
-                                TmslError::InvalidData(format!(
-                                    "malformed index segment {:?}: {e}",
-                                    p
-                                ))
-                            })?;
+                        let (
+                            wrote_count,
+                            header_size,
+                            first_timestamp,
+                            last_timestamp,
+                            base_block_offset,
+                        ) = inspect_index_file(
+                            &p,
+                            start_ts,
+                            index_data_size,
+                            segment_size,
+                            index_continuous,
+                        )
+                        .map_err(|e| {
+                            TmslError::InvalidData(format!("malformed index segment {:?}: {e}", p))
+                        })?;
                         let entries_capacity = ((file_size.saturating_sub(header_size))
                             / entry_stride as u64)
                             as usize;
-                        metas.push(IndexSegmentMeta::new_with_last_timestamp(
+                        metas.push(IndexSegmentMeta::new_with_timestamp_range(
                             p,
                             start_ts,
                             entries_capacity,
@@ -1265,6 +1596,7 @@ impl TimeIndex {
                             header_size,
                             base_block_offset,
                             index_data_size,
+                            first_timestamp,
                             last_timestamp,
                         ));
                     }
@@ -1298,6 +1630,7 @@ impl TimeIndex {
             index_header_size,
             index_data_size,
             entry_stride,
+            index_reserved_size: 0,
             dirty_sink: None,
         })
     }
@@ -2223,5 +2556,351 @@ mod tests {
             .err()
             .expect("overlapping non-continuous segments must fail load");
         assert!(format!("{err}").contains("overlaps"), "err: {err}");
+    }
+
+    // ─── Phase 50 sparse backfill ───────────────────────────────────────
+
+    fn segment_capacity_size(capacity: usize) -> u64 {
+        INDEX_HEADER_SIZE + capacity as u64 * INDEX_ENTRY_SIZE as u64
+    }
+
+    fn segment_path(idx: &TimeIndex, start_timestamp: i64) -> std::path::PathBuf {
+        match idx.index_segments.get(&start_timestamp).unwrap() {
+            IndexSegmentEntryState::Open(seg) => seg.path.clone(),
+            IndexSegmentEntryState::Closed(meta) => meta.path.clone(),
+        }
+    }
+
+    fn segment_wrote_count(idx: &TimeIndex, start_timestamp: i64) -> usize {
+        match idx.index_segments.get(&start_timestamp).unwrap() {
+            IndexSegmentEntryState::Open(seg) => seg.wrote_count,
+            IndexSegmentEntryState::Closed(meta) => meta.wrote_count,
+        }
+    }
+
+    fn visible_timestamps(idx: &mut TimeIndex, start: i64, end: i64) -> Vec<i64> {
+        idx.query(start, end)
+            .unwrap()
+            .into_iter()
+            .filter(|entry| !entry.is_filler())
+            .map(|entry| entry.timestamp)
+            .collect()
+    }
+
+    #[test]
+    fn test_sparse_upsert_inserts_missing_middle_entry() {
+        let sub = fresh_subdir("sparse_upsert_middle");
+        let size = segment_capacity_size(6);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for (ts, off) in [(100, 1_000), (110, 1_100), (120, 1_200)] {
+            idx.add_entry(ts, off, 0).unwrap();
+        }
+
+        assert_eq!(idx.upsert_sparse_entry(105, 1_050, 3, None).unwrap(), None);
+        assert_eq!(
+            visible_timestamps(&mut idx, 100, 120),
+            vec![100, 105, 110, 120]
+        );
+        assert_eq!(segment_wrote_count(&idx, 100), 4);
+    }
+
+    #[test]
+    fn test_sparse_upsert_overwrites_existing_and_returns_old_entry() {
+        let sub = fresh_subdir("sparse_upsert_existing");
+        let size = segment_capacity_size(6);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        idx.add_entry(100, 1_000, 0).unwrap();
+        idx.add_entry(200, 2_000, 0).unwrap();
+
+        let old = idx
+            .upsert_sparse_entry(100, 1_500, 4, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.block_offset, 1_000);
+        let current = idx.find_entry(100).unwrap().unwrap();
+        assert_eq!(current.block_offset, 1_500);
+        assert_eq!(current.in_block_offset, 4);
+    }
+
+    #[test]
+    fn test_sparse_upsert_full_segment_splits_and_keeps_old_file_length() {
+        let sub = fresh_subdir("sparse_upsert_split");
+        let capacity = 4;
+        let size = segment_capacity_size(capacity);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [100, 110, 120, 130] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+        let old_path = segment_path(&idx, 100);
+        let old_len = fs::metadata(&old_path).unwrap().len();
+
+        assert_eq!(idx.upsert_sparse_entry(105, 1_050, 2, None).unwrap(), None);
+
+        assert_eq!(idx.total_len(), 2);
+        assert_eq!(segment_wrote_count(&idx, 100), 2);
+        assert_eq!(segment_wrote_count(&idx, 110), 3);
+        assert_eq!(fs::metadata(&old_path).unwrap().len(), old_len);
+        assert_eq!(
+            visible_timestamps(&mut idx, 100, 130),
+            vec![100, 105, 110, 120, 130]
+        );
+
+        // Old tail slots must be cleared, even though the file is not shrunk.
+        let cleared = match idx.index_segments.get(&100).unwrap() {
+            IndexSegmentEntryState::Open(seg) => {
+                let mmap = seg.mmap.as_ref().unwrap();
+                let start = seg.header_size as usize + 2 * seg.entry_stride;
+                let end = seg.header_size as usize + capacity * seg.entry_stride;
+                mmap[start..end].iter().all(|byte| *byte == 0)
+            }
+            IndexSegmentEntryState::Closed(_) => panic!("expected open segment"),
+        };
+        assert!(cleared);
+    }
+
+    #[test]
+    fn test_sparse_upsert_split_prep_failure_keeps_old_index_and_foreign_file() {
+        let sub = fresh_subdir("sparse_upsert_split_prep_failure");
+        let capacity = 4;
+        let size = segment_capacity_size(capacity);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [100, 110, 120, 130] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+        // Combined layout is [100,105,110,120,130]; the right segment starts at 110.
+        let foreign = sub.join(format!("{:020}", 110i64));
+        fs::write(&foreign, b"foreign").unwrap();
+
+        assert!(idx.upsert_sparse_entry(105, 1_050, 2, None).is_err());
+
+        assert_eq!(idx.total_len(), 1);
+        assert_eq!(segment_wrote_count(&idx, 100), capacity);
+        assert_eq!(
+            visible_timestamps(&mut idx, 100, 130),
+            vec![100, 110, 120, 130]
+        );
+        assert_eq!(fs::read(&foreign).unwrap(), b"foreign");
+    }
+
+    #[test]
+    fn test_sparse_upsert_prelude_span_actual_range_and_reuse() {
+        let sub = fresh_subdir("sparse_upsert_prelude");
+        let capacity = 64;
+        let size = segment_capacity_size(capacity);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        idx.add_entry(100, 1_000, 0).unwrap();
+        idx.add_entry(101, 1_016, 0).unwrap();
+
+        assert_eq!(idx.upsert_sparse_entry(85, 8_500, 1, None).unwrap(), None);
+        assert_eq!(
+            idx.index_segments.keys().copied().collect::<Vec<_>>(),
+            vec![68, 100]
+        );
+        let prelude = match idx.index_segments.get(&68).unwrap() {
+            IndexSegmentEntryState::Open(seg) => seg,
+            IndexSegmentEntryState::Closed(_) => panic!("expected open prelude"),
+        };
+        assert_eq!(prelude.wrote_count, 1);
+        assert_eq!(prelude.base_block_offset, 8_500);
+        assert_eq!(prelude.first_timestamp_cached(), Some(85));
+        // Actual range uses the first materialized entry, not the artificial lower bound.
+        assert_eq!(idx.timestamp_range_snapshot(), Some((85, 101)));
+
+        // A second late point fills the gap inside the existing prelude segment.
+        assert_eq!(idx.upsert_sparse_entry(70, 8_700, 0, None).unwrap(), None);
+        assert_eq!(idx.total_len(), 2);
+        assert_eq!(segment_wrote_count(&idx, 68), 2);
+        assert_eq!(visible_timestamps(&mut idx, 0, 200), vec![70, 85, 100, 101]);
+
+        idx.sync_all().unwrap();
+        idx.idle_close_all().unwrap();
+        let mut reopened = TimeIndex::load_existing(&sub, size, size, false, 0).unwrap();
+        assert_eq!(reopened.timestamp_range_snapshot(), Some((70, 101)));
+        assert_eq!(reopened.archived_timestamp_range_snapshot(), Some((70, 85)));
+        assert_eq!(reopened.active_timestamp_range_snapshot(), Some((100, 101)));
+        assert_eq!(
+            visible_timestamps(&mut reopened, 0, 200),
+            vec![70, 85, 100, 101]
+        );
+    }
+
+    #[test]
+    fn test_sparse_upsert_prelude_saturates_near_i64_min() {
+        let sub = fresh_subdir("sparse_upsert_prelude_i64_min");
+        let capacity = 4;
+        let size = segment_capacity_size(capacity);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        idx.add_entry(i64::MIN + 10, 1_000, 0).unwrap();
+
+        assert_eq!(
+            idx.upsert_sparse_entry(i64::MIN, 500, 0, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            idx.index_segments.keys().copied().collect::<Vec<_>>(),
+            vec![i64::MIN, i64::MIN + 10]
+        );
+        assert_eq!(
+            visible_timestamps(&mut idx, i64::MIN, i64::MIN + 10),
+            vec![i64::MIN, i64::MIN + 10]
+        );
+    }
+
+    #[test]
+    fn test_sparse_upsert_prelude_prep_failure_keeps_registry_and_foreign_file() {
+        let sub = fresh_subdir("sparse_upsert_prelude_prep_failure");
+        let capacity = 64;
+        let size = segment_capacity_size(capacity);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        idx.add_entry(100, 1_000, 0).unwrap();
+        let foreign = sub.join(format!("{:020}", 68i64));
+        fs::write(&foreign, b"foreign").unwrap();
+
+        assert!(idx.upsert_sparse_entry(85, 8_500, 1, None).is_err());
+        assert_eq!(
+            idx.index_segments.keys().copied().collect::<Vec<_>>(),
+            vec![100]
+        );
+        assert_eq!(segment_wrote_count(&idx, 100), 1);
+        assert_eq!(fs::read(&foreign).unwrap(), b"foreign");
+    }
+
+    #[test]
+    fn test_forward_append_reserve_limit_rolls_after_physical_expansion() {
+        let sub = fresh_subdir("forward_reserve_limit");
+        let capacity = 5;
+        let max = segment_capacity_size(capacity);
+        let initial = segment_capacity_size(4);
+        let mut idx = TimeIndex::new(&sub, max, initial, false, 0).unwrap();
+        // 32 bytes / 16-byte stride => 2 reserved slots; forward limit is 3.
+        idx.set_index_reserved_size(32);
+
+        for ts in [100, 101, 102] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+        assert_eq!(idx.total_len(), 1);
+        assert_eq!(segment_wrote_count(&idx, 100), 3);
+        let old_path = segment_path(&idx, 100);
+        let old_len = fs::metadata(&old_path).unwrap().len();
+        assert!(
+            old_len < max,
+            "initial segment should still be smaller than max"
+        );
+
+        idx.add_entry(103, 1_030, 0).unwrap();
+
+        assert_eq!(idx.total_len(), 2);
+        assert_eq!(
+            idx.index_segments.keys().copied().collect::<Vec<_>>(),
+            vec![100, 103]
+        );
+        assert_eq!(segment_wrote_count(&idx, 100), 3);
+        assert_eq!(fs::metadata(&old_path).unwrap().len(), max);
+        let latest = match idx.index_segments.get(&103).unwrap() {
+            IndexSegmentEntryState::Open(seg) => seg,
+            IndexSegmentEntryState::Closed(_) => panic!("expected open latest"),
+        };
+        assert_eq!(latest.wrote_count, 1);
+    }
+
+    #[test]
+    fn test_cursor_timestamp_slot_check_forward_does_not_skip_moved_entry() {
+        let sub = fresh_subdir("cursor_slot_check_forward");
+        let size = segment_capacity_size(8);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [50, 100, 200, 300] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+
+        let (position, entry) = idx
+            .next_query_entry_at_or_after(100, 400, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.timestamp, 100);
+        assert_eq!(position.timestamp, 100);
+
+        // Simulate a moved/replaced slot at the cursor index. A stale physical
+        // cursor must fall back to the timestamp boundary instead of skipping.
+        let segment = match idx.index_segments.get_mut(&50).unwrap() {
+            IndexSegmentEntryState::Open(seg) => seg,
+            IndexSegmentEntryState::Closed(_) => panic!("expected open segment"),
+        };
+        segment
+            .overwrite_entry(position.entry_index, &IndexEntry::new(250, 2_500, 0))
+            .unwrap();
+
+        let (_, found) = idx
+            .next_query_entry_at_or_after(101, 400, Some(position))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.timestamp, 250);
+    }
+
+    #[test]
+    fn test_cursor_timestamp_slot_check_reverse_does_not_skip_moved_entry() {
+        let sub = fresh_subdir("cursor_slot_check_reverse");
+        let size = segment_capacity_size(8);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [50, 100, 200, 300] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+
+        let (position, entry) = idx
+            .next_query_entry_at_or_before(0, 300, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.timestamp, 300);
+        assert_eq!(position.timestamp, 300);
+
+        let segment = match idx.index_segments.get_mut(&50).unwrap() {
+            IndexSegmentEntryState::Open(seg) => seg,
+            IndexSegmentEntryState::Closed(_) => panic!("expected open segment"),
+        };
+        segment
+            .overwrite_entry(position.entry_index, &IndexEntry::new(150, 1_500, 0))
+            .unwrap();
+
+        let (_, found) = idx
+            .next_query_entry_at_or_before(0, 299, Some(position))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.timestamp, 150);
+    }
+
+    #[test]
+    fn test_cursor_falls_back_when_cursor_segment_is_gone() {
+        let sub = fresh_subdir("cursor_segment_gone_forward");
+        let size = segment_capacity_size(2);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [100, 101, 200, 201] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+
+        let (forward_position, _) = idx
+            .next_query_entry_at_or_after(100, 300, None)
+            .unwrap()
+            .unwrap();
+        idx.index_segments.remove(&100);
+        let (_, found) = idx
+            .next_query_entry_at_or_after(101, 300, Some(forward_position))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.timestamp, 200);
+
+        let sub = fresh_subdir("cursor_segment_gone_reverse");
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [100, 101, 200, 201] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+        let (reverse_position, _) = idx
+            .next_query_entry_at_or_before(0, 201, None)
+            .unwrap()
+            .unwrap();
+        idx.index_segments.remove(&200);
+        let (_, found) = idx
+            .next_query_entry_at_or_before(0, 200, Some(reverse_position))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.timestamp, 101);
     }
 }

@@ -42,6 +42,22 @@ pub(crate) fn validate_retention_window(retention_window: u64) -> Result<()> {
     Ok(())
 }
 
+/// Default tail reservation for sparse index segments (bytes).
+pub(crate) const DEFAULT_INDEX_RESERVED_SIZE: u64 = 1024;
+
+/// Continuous (fixed-grid) index segments must not reserve tail slots.
+pub(crate) fn validate_index_reserved_size(
+    index_continuous: u8,
+    index_reserved_size: u64,
+) -> Result<()> {
+    if index_continuous == 1 && index_reserved_size != 0 {
+        return Err(TmslError::InvalidData(format!(
+            "index_reserved_size must be 0 in continuous index mode, got {index_reserved_size}"
+        )));
+    }
+    Ok(())
+}
+
 /// Compact index core entry size: timestamp + relative offset + in-block units.
 pub(crate) const INDEX_ENTRY_CORE_SIZE: usize = 16;
 
@@ -427,6 +443,8 @@ pub struct DataSetConfig {
     pub(crate) create_time: i64,
     /// Immutable per-entry custom index bytes (default 0).
     pub(crate) index_data_size: u32,
+    /// Index tail reservation in bytes (sparse default 1024, continuous 0).
+    pub(crate) index_reserved_size: u64,
 }
 
 #[allow(dead_code)]
@@ -445,6 +463,7 @@ impl DataSetConfig {
             enable_journal: false,
             create_time: 0,
             index_data_size: 0,
+            index_reserved_size: DEFAULT_INDEX_RESERVED_SIZE,
         }
     }
 
@@ -503,7 +522,13 @@ impl DataSetConfig {
         self.index_data_size
     }
 
+    /// Sparse index tail reservation in bytes (0 disables reservation).
+    pub fn index_reserved_size(&self) -> u64 {
+        self.index_reserved_size
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
+        validate_index_reserved_size(self.index_continuous, self.index_reserved_size)?;
         validate_dataset_config_values(
             self.data_segment_size,
             self.index_segment_size,
@@ -551,6 +576,7 @@ pub struct DataSetConfigBuilder {
     timestamp_units_per_seconds: Option<u64>,
     enable_journal: Option<bool>,
     index_data_size: Option<u32>,
+    index_reserved_size: Option<u64>,
 }
 
 impl DataSetConfigBuilder {
@@ -569,6 +595,8 @@ impl DataSetConfigBuilder {
             timestamp_units_per_seconds: Some(0),
             enable_journal: Some(false),
             index_data_size: Some(0),
+            // Resolved against the final index mode at build time.
+            index_reserved_size: None,
         }
     }
 
@@ -638,12 +666,28 @@ impl DataSetConfigBuilder {
         self
     }
 
+    /// Set the sparse index tail reservation in bytes (0 disables reservation).
+    ///
+    /// Continuous index mode rejects an explicit non-zero value at build time.
+    pub fn index_reserved_size(mut self, size: u64) -> Self {
+        self.index_reserved_size = Some(size);
+        self
+    }
+
     /// Build the `DataSetConfig`.
     pub fn build(self) -> Result<DataSetConfig> {
         let defaults = DataSetConfig::from_store(&StoreConfig::default());
         let retention_window = self.retention_window.unwrap_or(0);
         validate_retention_window(retention_window)?;
         let timestamp_units_per_seconds = self.timestamp_units_per_seconds.unwrap_or(0);
+        let index_continuous = self.index_continuous.unwrap_or(0);
+        let index_reserved_size = self
+            .index_reserved_size
+            .unwrap_or(if index_continuous == 1 {
+                0
+            } else {
+                DEFAULT_INDEX_RESERVED_SIZE
+            });
         let config = DataSetConfig {
             data_segment_size: self.data_segment_size.unwrap_or(defaults.data_segment_size),
             index_segment_size: self
@@ -651,7 +695,7 @@ impl DataSetConfigBuilder {
                 .unwrap_or(defaults.index_segment_size),
             compress_level: self.compress_level.unwrap_or(defaults.compress_level),
             compress_type: self.compress_type.unwrap_or(defaults.compress_type),
-            index_continuous: self.index_continuous.unwrap_or(0),
+            index_continuous,
             initial_data_segment_size: self
                 .initial_data_segment_size
                 .unwrap_or(defaults.initial_data_segment_size),
@@ -663,6 +707,7 @@ impl DataSetConfigBuilder {
             enable_journal: self.enable_journal.unwrap_or(false),
             create_time: 0, // Set at dataset creation
             index_data_size: self.index_data_size.unwrap_or(0),
+            index_reserved_size,
         };
         config.validate()?;
         Ok(config)
@@ -1293,6 +1338,63 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(config.timestamp_units_per_seconds(), 1_000);
+    }
+
+    #[test]
+    fn dataset_config_sparse_index_reserved_size_defaults_to_1024() {
+        let config = DataSetConfig::builder().build().unwrap();
+        assert_eq!(config.index_reserved_size(), 1024);
+    }
+
+    #[test]
+    fn dataset_config_from_store_sparse_index_reserved_size_defaults_to_1024() {
+        let config = DataSetConfig::from_store(&StoreConfig::default());
+        assert_eq!(config.index_reserved_size(), 1024);
+    }
+
+    #[test]
+    fn dataset_config_continuous_index_reserved_size_defaults_to_zero() {
+        let config = DataSetConfig::builder()
+            .index_continuous(1)
+            .build()
+            .unwrap();
+        assert_eq!(config.index_reserved_size(), 0);
+    }
+
+    #[test]
+    fn dataset_config_continuous_rejects_explicit_nonzero_reservation() {
+        let result = DataSetConfig::builder()
+            .index_continuous(1)
+            .index_reserved_size(1024)
+            .build();
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn dataset_config_continuous_accepts_explicit_zero_reservation() {
+        let config = DataSetConfig::builder()
+            .index_continuous(1)
+            .index_reserved_size(0)
+            .build()
+            .unwrap();
+        assert_eq!(config.index_reserved_size(), 0);
+    }
+
+    #[test]
+    fn dataset_config_sparse_preserves_explicit_reservation() {
+        let config = DataSetConfig::builder()
+            .index_reserved_size(2048)
+            .build()
+            .unwrap();
+        assert_eq!(config.index_reserved_size(), 2048);
+    }
+
+    #[test]
+    fn dataset_config_rejects_direct_continuous_nonzero_pair() {
+        let mut config = DataSetConfig::builder().build().unwrap();
+        config.index_continuous = 1;
+        config.index_reserved_size = 1024;
+        assert!(config.validate().is_err());
     }
 
     #[test]

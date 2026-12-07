@@ -11,7 +11,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bg::{DataSetFlushTarget, SegmentDirtySink, SegmentFlushQueue, SegmentFlushTarget};
 use crate::cache::BlockCache;
-use crate::config::{validate_dataset_config_values, DataSetConfig};
+use crate::config::{
+    validate_dataset_config_values, validate_index_reserved_size, DataSetConfig,
+    DEFAULT_INDEX_RESERVED_SIZE,
+};
 use crate::dataset_state::DatasetStateFile;
 use crate::error::{Result, TmslError};
 use crate::header::{TIMESTAMP_MAX_SENTINEL, TIMESTAMP_MIN_SENTINEL};
@@ -287,6 +290,7 @@ impl DataSet {
         timestamp_units_per_seconds: u64,
         enable_journal: bool,
         index_data_size: u32,
+        index_reserved_size: u64,
     ) -> Result<Self> {
         DataSetInner::create_with_compression(
             id,
@@ -302,6 +306,7 @@ impl DataSet {
             timestamp_units_per_seconds,
             enable_journal,
             index_data_size,
+            index_reserved_size,
         )
         .map(Self::new)
     }
@@ -607,6 +612,11 @@ impl DataSetInner {
             timestamp_units_per_seconds,
             true,
             0,
+            if index_continuous == 0 {
+                DEFAULT_INDEX_RESERVED_SIZE
+            } else {
+                0
+            },
         )
     }
 
@@ -625,6 +635,7 @@ impl DataSetInner {
         timestamp_units_per_seconds: u64,
         enable_journal: bool,
         index_data_size: u32,
+        index_reserved_size: u64,
     ) -> Result<Self> {
         validate_dataset_config_values(
             data_segment_size,
@@ -637,6 +648,7 @@ impl DataSetInner {
             retention_window,
             index_data_size,
         )?;
+        validate_index_reserved_size(index_continuous, index_reserved_size)?;
         let meta_path = base_dir.join("meta");
         if meta_path.exists() {
             return Err(TmslError::AlreadyExists(format!(
@@ -653,7 +665,7 @@ impl DataSetInner {
         std::fs::create_dir_all(&index_dir)?;
 
         // Write meta file (immutable config, written only once)
-        let meta = DataSetMeta::new(
+        let meta = DataSetMeta::new_with_index_reserved_size(
             data_segment_size,
             index_segment_size,
             compress_level,
@@ -665,6 +677,7 @@ impl DataSetInner {
             enable_journal,
             timestamp_units_per_seconds,
             index_data_size,
+            index_reserved_size,
         );
         meta.write_to_file(&meta_path)?;
 
@@ -675,7 +688,7 @@ impl DataSetInner {
             compress_level,
             compress_type,
         )?;
-        let time_index = TimeIndex::new_with_compression(
+        let mut time_index = TimeIndex::new_with_compression(
             &index_dir,
             index_segment_size,
             initial_index_segment_size,
@@ -684,6 +697,7 @@ impl DataSetInner {
             compress_type,
             index_data_size,
         )?;
+        time_index.set_index_reserved_size(index_reserved_size);
         let dataset_state = DatasetStateFile::open_or_create(&base_dir)?;
 
         Ok(Self {
@@ -703,6 +717,7 @@ impl DataSetInner {
                 enable_journal,
                 create_time: meta.create_time,
                 index_data_size,
+                index_reserved_size,
             },
             segments,
             time_index,
@@ -754,6 +769,7 @@ impl DataSetInner {
             enable_journal: meta.enable_journal,
             create_time: meta.create_time,
             index_data_size: meta.index_data_size,
+            index_reserved_size: meta.index_reserved_size,
         };
         config.validate()?;
         let retention_window = meta.retention_window;
@@ -766,7 +782,7 @@ impl DataSetInner {
             config.compress_type,
         )?;
         let index_dir = base_dir.join("index");
-        let time_index = TimeIndex::load_existing_with_compression(
+        let mut time_index = TimeIndex::load_existing_with_compression(
             &index_dir,
             config.index_segment_size,
             meta.initial_index_segment_size,
@@ -775,6 +791,7 @@ impl DataSetInner {
             config.compress_type,
             config.index_data_size,
         )?;
+        time_index.set_index_reserved_size(config.index_reserved_size());
         let dataset_state = if read_only {
             DatasetStateFile::open_read_only_or_default(&base_dir)?
         } else {
@@ -860,6 +877,12 @@ impl DataSetInner {
     }
 
     fn inspect_timestamp_range(&self) -> (Option<i64>, Option<i64>) {
+        if self.config.index_continuous == 0 {
+            return self
+                .time_index
+                .timestamp_range_snapshot()
+                .map_or((None, None), |(min, max)| (Some(min), Some(max)));
+        }
         let archived = self.dataset_state.snapshot();
         let mut min_ts =
             (archived.min_timestamp != TIMESTAMP_MIN_SENTINEL).then_some(archived.min_timestamp);
@@ -1252,14 +1275,24 @@ impl DataSetInner {
             )?;
         let new_block_offset = seg_offset + block_rel_offset;
 
-        let old_entry = self.time_index.update_entry_with_archived_range_sink(
-            timestamp,
-            new_block_offset,
-            in_block_offset,
-            Some(&mut self.dataset_state as &mut dyn ArchivedIndexTimestampRangeSink),
-        )?;
+        let sink = Some(&mut self.dataset_state as &mut dyn ArchivedIndexTimestampRangeSink);
+        let old_entry = if self.config.index_continuous == 0 {
+            self.time_index.upsert_sparse_entry(
+                timestamp,
+                new_block_offset,
+                in_block_offset,
+                sink,
+            )?
+        } else {
+            Some(self.time_index.update_entry_with_archived_range_sink(
+                timestamp,
+                new_block_offset,
+                in_block_offset,
+                sink,
+            )?)
+        };
 
-        if old_entry.block_offset != BLOCK_OFFSET_FILLER {
+        if let Some(old_entry) = old_entry.filter(|old| old.block_offset != BLOCK_OFFSET_FILLER) {
             self.invalidate_cache_for_entry(&old_entry, cache);
             self.segments
                 .increment_invalid_record_count(old_entry.block_offset)?;
@@ -2344,11 +2377,11 @@ mod tests {
             id,
             dir,
             data_segment_size,
-            512,
+            4096,
             0,
             0,
             data_segment_size,
-            512,
+            4096,
             0,
             0,
         )
@@ -3373,9 +3406,7 @@ mod tests {
     }
 
     #[test]
-    fn test_noncontinuous_mode_out_of_order_rejected_when_no_entry() {
-        // In non-continuous mode, out-of-order write fails if there is no
-        // existing index entry at the target timestamp.
+    fn test_noncontinuous_mode_out_of_order_inserts_missing_entry() {
         let dir = temp_dir("noncontinuous_ooo_no_entry");
         let id = DataSetKey {
             name: "test".into(),
@@ -3398,14 +3429,9 @@ mod tests {
         ds.write(100, b"first").unwrap();
         ds.write(150, b"second").unwrap();
 
-        // ts=120 was never written; no index entry; out-of-order write rejected
-        let result = ds.write(120, b"middle");
-        assert!(result.is_err());
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("no index entry") || msg.contains("out-of-order"),
-            "unexpected error: {msg}"
-        );
+        ds.write(120, b"middle").unwrap();
+        assert_eq!(ds.read(120).unwrap(), Some((120, b"middle".to_vec())));
+        assert_eq!(ds.latest_written_timestamp(), Some(150));
     }
 
     #[test]
@@ -5139,6 +5165,7 @@ mod tests {
             0,
             false,
             index_data_size,
+            0,
         )
         .unwrap();
         (id, dir, ds)

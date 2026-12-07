@@ -7,7 +7,7 @@
 
 use memmap2::MmapMut;
 use std::fs::OpenOptions;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::bg::{SegmentDirtySink, SegmentFlushTarget};
@@ -319,7 +319,7 @@ fn validate_index_file(
     expected_index_data_size: Option<u32>,
     expected_max_file_size: Option<u64>,
     index_continuous: bool,
-) -> Result<(IndexFileMetadata, usize, Option<i64>)> {
+) -> Result<(IndexFileMetadata, usize, Option<i64>, Option<i64>)> {
     let metadata = IndexFileMetadata::read_from(mmap)?;
     if let Some(expected) = expected_start_timestamp {
         if metadata.file_offset != expected {
@@ -427,15 +427,35 @@ fn validate_index_file(
         last_timestamp = Some(entry.timestamp);
     }
     if let (Some(expected_start), Some(first)) = (expected_start_timestamp, first_timestamp) {
-        if first != expected_start {
+        if index_continuous {
+            if first != expected_start {
+                return Err(TmslError::InvalidData(format!(
+                    "index segment first entry timestamp {} does not match segment start {}",
+                    first, expected_start
+                )));
+            }
+        } else if first < expected_start {
             return Err(TmslError::InvalidData(format!(
-                "index segment first entry timestamp {} does not match segment start {}",
+                "sparse index segment first entry timestamp {} is below segment start {}",
                 first, expected_start
             )));
         }
     }
 
-    Ok((metadata, wrote_count, last_timestamp))
+    Ok((metadata, wrote_count, first_timestamp, last_timestamp))
+}
+
+struct ExclusiveFileCleanup {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for ExclusiveFileCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 impl IndexSegment {
@@ -471,6 +491,57 @@ impl IndexSegment {
         base_block_offset: u64,
         index_data_size: u32,
     ) -> Result<Self> {
+        Self::create_internal(
+            base_dir,
+            start_timestamp,
+            initial_size,
+            max_file_size,
+            compress_level,
+            compress_type,
+            base_block_offset,
+            index_data_size,
+            false,
+        )
+    }
+
+    /// Create a segment that must not already exist. Used for sparse splits and
+    /// prelude segments so a failed preparation can never overwrite a file.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn create_exclusive_with_compression(
+        base_dir: &Path,
+        start_timestamp: i64,
+        initial_size: u64,
+        max_file_size: u64,
+        compress_level: u8,
+        compress_type: u8,
+        base_block_offset: u64,
+        index_data_size: u32,
+    ) -> Result<Self> {
+        Self::create_internal(
+            base_dir,
+            start_timestamp,
+            initial_size,
+            max_file_size,
+            compress_level,
+            compress_type,
+            base_block_offset,
+            index_data_size,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_internal(
+        base_dir: &Path,
+        start_timestamp: i64,
+        initial_size: u64,
+        max_file_size: u64,
+        compress_level: u8,
+        compress_type: u8,
+        base_block_offset: u64,
+        index_data_size: u32,
+        exclusive: bool,
+    ) -> Result<Self> {
         crate::compress::validate_compress_type(compress_type)?;
         if base_block_offset == BLOCK_OFFSET_FILLER {
             return Err(TmslError::InvalidData(
@@ -501,12 +572,21 @@ impl IndexSegment {
         let path = base_dir.join(&file_name);
         std::fs::create_dir_all(base_dir)?;
 
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)?;
+        let mut cleanup = ExclusiveFileCleanup {
+            path: path.clone(),
+            armed: false,
+        };
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        if exclusive {
+            options.create_new(true);
+        } else {
+            options.create(true).truncate(true);
+        }
+        let file = options.open(&path)?;
+        if exclusive {
+            cleanup.armed = true;
+        }
         file.set_len(file_size)?;
         let mut mmap = unsafe { MmapMut::map_mut(&file)? };
 
@@ -515,6 +595,7 @@ impl IndexSegment {
         metadata.file_size = max_file_size;
         metadata.write_to(&mut mmap);
         metadata.sync(&mut mmap)?;
+        cleanup.armed = false;
 
         Ok(Self {
             path,
@@ -543,14 +624,25 @@ impl IndexSegment {
         max_file_size: u64,
         index_data_size: u32,
     ) -> Result<Self> {
+        Self::open_with_continuous(path, start_timestamp, max_file_size, index_data_size, false)
+    }
+
+    /// Open an existing index segment and validate its layout for the given mode.
+    pub(crate) fn open_with_continuous(
+        path: &Path,
+        start_timestamp: i64,
+        max_file_size: u64,
+        index_data_size: u32,
+        index_continuous: bool,
+    ) -> Result<Self> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         let mmap = unsafe { MmapMut::map_mut(&file)? };
-        let (metadata, wrote_count, _) = validate_index_file(
+        let (metadata, wrote_count, _, _) = validate_index_file(
             &mmap,
             Some(start_timestamp),
             Some(index_data_size),
             Some(max_file_size),
-            false,
+            index_continuous,
         )?;
         let header_size = metadata.header_size;
         let stride = index_entry_stride(metadata.index_data_size)?;
@@ -615,6 +707,151 @@ impl IndexSegment {
         Ok(())
     }
 
+    /// Insert an already encoded slot at `entry_index`, shifting later full slots
+    /// (including custom bytes and padding) to the right.
+    pub(crate) fn insert_raw_slot_at(&mut self, entry_index: usize, bytes: &[u8]) -> Result<()> {
+        if bytes.len() != self.entry_stride {
+            return Err(TmslError::InvalidData(format!(
+                "index slot length {} does not match stride {}",
+                bytes.len(),
+                self.entry_stride
+            )));
+        }
+        if entry_index > self.wrote_count {
+            return Err(TmslError::InvalidData(format!(
+                "index insert position {entry_index} exceeds wrote_count {}",
+                self.wrote_count
+            )));
+        }
+        if self.wrote_count >= self.max_entries_capacity()? {
+            return Err(TmslError::SegmentFull);
+        }
+        // Expansion is the only fallible preparation step; it happens before
+        // any slot is moved.
+        self.ensure_min_capacity(self.wrote_count + 1)?;
+
+        let stride = self.entry_stride;
+        let move_start = self.header_size as usize + entry_index * stride;
+        let move_end = self.header_size as usize + self.wrote_count * stride;
+        let mmap = self
+            .mmap
+            .as_mut()
+            .ok_or_else(|| TmslError::MmapError("index segment closed".into()))?;
+        mmap.copy_within(move_start..move_end, move_start + stride);
+        mmap[move_start..move_start + stride].copy_from_slice(bytes);
+        self.wrote_count += 1;
+        let abs_pos = self.header_size + self.wrote_count as u64 * stride as u64;
+        write_index_wrote_position_to_mmap(mmap, abs_pos)?;
+        self.last_accessed_at = Instant::now();
+        self.mark_dirty();
+        Ok(())
+    }
+
+    /// Append a raw slot prepared by another segment with the same layout.
+    pub(crate) fn append_raw_slot(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() != self.entry_stride {
+            return Err(TmslError::InvalidData(format!(
+                "index slot length {} does not match stride {}",
+                bytes.len(),
+                self.entry_stride
+            )));
+        }
+        if self.wrote_count >= self.max_entries_capacity()? {
+            return Err(TmslError::SegmentFull);
+        }
+        self.ensure_min_capacity(self.wrote_count + 1)?;
+        let pos = self.header_size as usize + self.wrote_count * self.entry_stride;
+        let end = pos + self.entry_stride;
+        let mmap = self
+            .mmap
+            .as_mut()
+            .ok_or_else(|| TmslError::MmapError("index segment closed".into()))?;
+        mmap[pos..end].copy_from_slice(bytes);
+        self.wrote_count += 1;
+        let abs_pos = self.header_size + self.wrote_count as u64 * self.entry_stride as u64;
+        write_index_wrote_position_to_mmap(mmap, abs_pos)?;
+        self.last_accessed_at = Instant::now();
+        self.mark_dirty();
+        Ok(())
+    }
+
+    /// Borrow a full raw slot including custom bytes and padding.
+    pub(crate) fn raw_slot(&self, entry_index: usize) -> Result<&[u8]> {
+        if entry_index >= self.wrote_count {
+            return Err(TmslError::InvalidData(format!(
+                "index slot {entry_index} exceeds wrote_count {}",
+                self.wrote_count
+            )));
+        }
+        let mmap = self
+            .mmap
+            .as_ref()
+            .ok_or_else(|| TmslError::MmapError("index segment closed".into()))?;
+        let pos = self.entry_pos(entry_index);
+        Ok(&mmap[pos..pos + self.entry_stride])
+    }
+
+    /// Commit a smaller valid entry range without shrinking the file. Slots that
+    /// leave the valid range are fully cleared. This is intentionally infallible:
+    /// callers invoke it only after all fallible preparation succeeded.
+    pub(crate) fn truncate_entries_committed(&mut self, new_count: usize) {
+        debug_assert!(new_count <= self.wrote_count);
+        let old_count = self.wrote_count;
+        let stride = self.entry_stride;
+        {
+            let mmap = self.mmap.as_mut().expect("index segment must be open");
+            for index in new_count..old_count {
+                let pos = self.header_size as usize + index * stride;
+                mmap[pos..pos + stride].fill(0);
+            }
+            let abs_pos = self.header_size + new_count as u64 * stride as u64;
+            let _ = write_index_wrote_position_to_mmap(mmap, abs_pos);
+        }
+        self.wrote_count = new_count;
+        self.last_accessed_at = Instant::now();
+        self.mark_dirty();
+    }
+
+    /// Replace the valid prefix with prepared raw slots and clear the old tail.
+    /// This is intentionally infallible: the caller validates slot lengths and
+    /// bounds before invoking it, and no fallible step may follow.
+    pub(crate) fn rewrite_prefix_committed(&mut self, slots: &[&[u8]]) {
+        debug_assert!(slots.len() <= self.wrote_count);
+        debug_assert!(slots.iter().all(|slot| slot.len() == self.entry_stride));
+        let old_count = self.wrote_count;
+        let stride = self.entry_stride;
+        {
+            let mmap = self.mmap.as_mut().expect("index segment must be open");
+            for (index, bytes) in slots.iter().enumerate() {
+                let pos = self.header_size as usize + index * stride;
+                mmap[pos..pos + stride].copy_from_slice(bytes);
+            }
+            for index in slots.len()..old_count {
+                let pos = self.header_size as usize + index * stride;
+                mmap[pos..pos + stride].fill(0);
+            }
+            let abs_pos = self.header_size + slots.len() as u64 * stride as u64;
+            let _ = write_index_wrote_position_to_mmap(mmap, abs_pos);
+        }
+        self.wrote_count = slots.len();
+        self.last_accessed_at = Instant::now();
+        self.mark_dirty();
+    }
+
+    /// Read only the timestamp of a slot when the mmap is already open.
+    pub(crate) fn read_timestamp_at_index(&self, entry_index: usize) -> Option<i64> {
+        if entry_index >= self.wrote_count {
+            return None;
+        }
+        let mmap = self.mmap.as_ref()?;
+        let pos = self.entry_pos(entry_index);
+        Self::read_timestamp_at_pos(mmap, pos)
+    }
+
+    pub(crate) fn first_timestamp_cached(&self) -> Option<i64> {
+        self.read_timestamp_at_index(0)
+    }
+
     /// Whether the segment is full.
     pub fn is_full(&self) -> bool {
         self.wrote_count >= self.entries_capacity && self.current_file_size >= self.max_file_size
@@ -641,25 +878,55 @@ impl IndexSegment {
                 self.max_file_size
             )));
         }
+        self.expand_to_capacity(target_capacity)
+    }
+
+    /// Grow the file to at least `target_capacity` entries. The previous mmap is
+    /// only replaced after the new mapping succeeds.
+    pub(crate) fn expand_to_capacity(&mut self, target_capacity: usize) -> Result<()> {
+        let current_capacity =
+            capacity_for_file_size(self.current_file_size, self.header_size, self.entry_stride)?;
+        let max_capacity =
+            capacity_for_file_size(self.max_file_size, self.header_size, self.entry_stride)?;
+        if target_capacity <= current_capacity {
+            return Ok(());
+        }
+        if target_capacity > max_capacity {
+            return Err(TmslError::InvalidData(format!(
+                "index segment capacity {target_capacity} exceeds max_file_size ({})",
+                self.max_file_size
+            )));
+        }
         let target = self.header_size + target_capacity as u64 * self.entry_stride as u64;
-
-        // Unmap
         let file = OpenOptions::new().read(true).write(true).open(&self.path)?;
-        self.mmap = None;
-
-        // Resize
         file.set_len(target)?;
-
-        // Remap
         let new_mmap = unsafe { MmapMut::map_mut(&file)? };
         self.mmap = Some(new_mmap);
-
-        // Recalculate entries_capacity
         self.current_file_size = target;
         self.entries_capacity = target_capacity;
         self.mark_dirty();
-
         Ok(())
+    }
+
+    pub(crate) fn max_entries_capacity(&self) -> Result<usize> {
+        capacity_for_file_size(self.max_file_size, self.header_size, self.entry_stride)
+    }
+
+    /// Ensure the physical file can hold at least `required` entries.
+    pub(crate) fn ensure_min_capacity(&mut self, required: usize) -> Result<()> {
+        let current_capacity =
+            capacity_for_file_size(self.current_file_size, self.header_size, self.entry_stride)?;
+        if required <= current_capacity {
+            return Ok(());
+        }
+        let max_capacity = self.max_entries_capacity()?;
+        if required > max_capacity {
+            return Err(TmslError::InvalidData(format!(
+                "index segment needs {required} entries but max capacity is {max_capacity}"
+            )));
+        }
+        let doubled = current_capacity.saturating_mul(2).max(required);
+        self.expand_to_capacity(doubled.min(max_capacity))
     }
 
     /// Seal the segment.
@@ -1199,6 +1466,7 @@ pub(crate) struct IndexSegmentMeta {
     pub header_size: u64,
     pub base_block_offset: u64,
     pub index_data_size: u32,
+    pub first_timestamp: Option<i64>,
     pub last_timestamp: Option<i64>,
 }
 
@@ -1221,6 +1489,7 @@ impl IndexSegmentMeta {
             header_size,
             base_block_offset,
             index_data_size,
+            first_timestamp: None,
             last_timestamp: None,
         }
     }
@@ -1244,25 +1513,53 @@ impl IndexSegmentMeta {
             header_size,
             base_block_offset,
             index_data_size,
+            first_timestamp: None,
+            last_timestamp,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_timestamp_range(
+        path: std::path::PathBuf,
+        start_timestamp: i64,
+        entries_capacity: usize,
+        wrote_count: usize,
+        header_size: u64,
+        base_block_offset: u64,
+        index_data_size: u32,
+        first_timestamp: Option<i64>,
+        last_timestamp: Option<i64>,
+    ) -> Self {
+        Self {
+            path,
+            start_timestamp,
+            entries_capacity,
+            wrote_count,
+            header_size,
+            base_block_offset,
+            index_data_size,
+            first_timestamp,
             last_timestamp,
         }
     }
 }
 
+pub(crate) type IndexFileInspection = (usize, u64, Option<i64>, Option<i64>, u64);
+
 /// Strictly inspect an index file without opening a mutable segment.
 ///
-/// Returns `(wrote_count, header_size, last_timestamp, base_block_offset)`.
-/// Any malformed discovered file is reported as an error.
+/// Returns an [`IndexFileInspection`]. Any malformed discovered file is
+/// reported as an error.
 pub(crate) fn inspect_index_file(
     path: &Path,
     expected_start_timestamp: i64,
     expected_index_data_size: u32,
     expected_max_file_size: u64,
     index_continuous: bool,
-) -> Result<(usize, u64, Option<i64>, u64)> {
+) -> Result<IndexFileInspection> {
     let file = OpenOptions::new().read(true).open(path)?;
     let mmap = unsafe { memmap2::MmapOptions::new().map(&file)? };
-    let (metadata, wrote_count, last_timestamp) = validate_index_file(
+    let (metadata, wrote_count, first_timestamp, last_timestamp) = validate_index_file(
         &mmap,
         Some(expected_start_timestamp),
         Some(expected_index_data_size),
@@ -1272,6 +1569,7 @@ pub(crate) fn inspect_index_file(
     Ok((
         wrote_count,
         metadata.header_size,
+        first_timestamp,
         last_timestamp,
         metadata.base_block_offset,
     ))
@@ -1288,7 +1586,7 @@ pub fn last_entry_timestamp(path: &Path) -> Result<Option<i64>> {
         return Ok(None);
     }
     let mmap = unsafe { memmap2::MmapOptions::new().map(&file)? };
-    let (_, _, last_timestamp) = validate_index_file(&mmap, None, None, None, false)?;
+    let (_, _, _, last_timestamp) = validate_index_file(&mmap, None, None, None, false)?;
     Ok(last_timestamp)
 }
 
@@ -1739,5 +2037,166 @@ mod tests {
         // A different aligned capacity (128 + 166 * 24 = 4112) is rejected.
         rewrite_header_file_size(&path, 4112);
         assert!(inspect_index_file(&path, 0, 3, 4097, false).is_err());
+    }
+
+    // ─── Phase 50 sparse insertion primitives ───────────────────────────
+
+    fn segment_capacity_size(capacity: usize) -> u64 {
+        INDEX_HEADER_SIZE + capacity as u64 * 16
+    }
+
+    #[test]
+    fn test_insert_raw_slot_shifts_and_preserves_custom_bytes() {
+        let dir = temp_dir();
+        let sub = dir.join("insert_raw_slot_shift");
+        let _ = std::fs::remove_dir_all(&sub);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut seg = IndexSegment::create(&sub, 100, 4096, 4096, 1_000, 3).unwrap();
+        assert_eq!(seg.entry_stride, 24);
+        let entries = [
+            IndexEntry::new(100, 1_000, 0),
+            IndexEntry::new(110, 1_100, 1),
+            IndexEntry::new(130, 1_300, 2),
+        ];
+        for entry in entries {
+            seg.append_entry(&entry).unwrap();
+        }
+        // Mark the second slot's custom region so the shift has to move it.
+        let second = seg.header_size as usize + seg.entry_stride;
+        seg.mmap.as_mut().unwrap()[second + 16..second + 19].copy_from_slice(&[1, 2, 3]);
+
+        let new_entry = IndexEntry::new(105, 1_050, 7);
+        let bytes = new_entry
+            .to_bytes_for_disk(1_000, seg.entry_stride, 3, &[0, 0, 0])
+            .unwrap();
+        seg.insert_raw_slot_at(1, &bytes).unwrap();
+
+        assert_eq!(seg.wrote_count, 4);
+        let timestamps: Vec<i64> = (0..4)
+            .map(|i| seg.read_entry_at_index(i).unwrap().timestamp)
+            .collect();
+        assert_eq!(timestamps, vec![100, 105, 110, 130]);
+        let moved = seg.header_size as usize + 2 * seg.entry_stride;
+        assert_eq!(
+            &seg.mmap.as_ref().unwrap()[moved + 16..moved + 19],
+            &[1, 2, 3]
+        );
+        // New entry custom region starts zeroed.
+        let inserted = seg.header_size as usize + seg.entry_stride;
+        assert!(seg.mmap.as_ref().unwrap()[inserted + 16..inserted + 19]
+            .iter()
+            .all(|b| *b == 0));
+        assert_eq!(seg.find_exact(105).unwrap(), new_entry);
+    }
+
+    #[test]
+    fn test_insert_raw_slot_expands_physical_capacity() {
+        let dir = temp_dir();
+        let sub = dir.join("insert_raw_slot_expand");
+        let _ = std::fs::remove_dir_all(&sub);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let initial = segment_capacity_size(2);
+        let max = segment_capacity_size(4);
+        let mut seg = IndexSegment::create(&sub, 100, initial, max, 1_000, 0).unwrap();
+        seg.append_entry(&IndexEntry::new(100, 1_000, 0)).unwrap();
+        seg.append_entry(&IndexEntry::new(110, 1_100, 1)).unwrap();
+        let before_capacity = seg.entries_capacity;
+
+        let new_entry = IndexEntry::new(105, 1_050, 7);
+        let bytes = new_entry
+            .to_bytes_for_disk(1_000, seg.entry_stride, 0, &[])
+            .unwrap();
+        seg.insert_raw_slot_at(1, &bytes).unwrap();
+
+        assert!(seg.entries_capacity > before_capacity);
+        assert_eq!(seg.wrote_count, 3);
+        assert_eq!(seg.find_exact(100).unwrap().block_offset, 1_000);
+        assert_eq!(seg.find_exact(105).unwrap(), new_entry);
+        assert_eq!(seg.find_exact(110).unwrap().block_offset, 1_100);
+    }
+
+    #[test]
+    fn test_expand_failure_preserves_existing_mapping_and_entries() {
+        let dir = temp_dir();
+        let sub = dir.join("expand_failure_mapping");
+        let _ = std::fs::remove_dir_all(&sub);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let max = segment_capacity_size(2);
+        let mut seg = IndexSegment::create(&sub, 100, max, max, 1_000, 0).unwrap();
+        seg.append_entry(&IndexEntry::new(100, 1_000, 0)).unwrap();
+        assert!(seg.mmap.is_some());
+
+        assert!(seg.expand_to_capacity(3).is_err());
+        assert!(seg.mmap.is_some());
+        assert_eq!(seg.wrote_count, 1);
+        assert_eq!(seg.find_exact(100).unwrap().block_offset, 1_000);
+    }
+
+    #[test]
+    fn test_truncate_entries_committed_zeroes_tail_slots() {
+        let dir = temp_dir();
+        let sub = dir.join("truncate_entries");
+        let _ = std::fs::remove_dir_all(&sub);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut seg = IndexSegment::create(&sub, 100, 4096, 4096, 1_000, 3).unwrap();
+        for ts in [100, 110, 120, 130] {
+            seg.append_entry(&IndexEntry::new(ts, 1_000 + ts as u64, 0))
+                .unwrap();
+        }
+        seg.truncate_entries_committed(2);
+
+        assert_eq!(seg.wrote_count, 2);
+        assert!(seg.read_entry_at_index(2).is_err());
+        let start = seg.header_size as usize + 2 * seg.entry_stride;
+        let end = seg.header_size as usize + 4 * seg.entry_stride;
+        assert!(seg.mmap.as_ref().unwrap()[start..end]
+            .iter()
+            .all(|b| *b == 0));
+        assert_eq!(seg.find_exact(100).unwrap().timestamp, 100);
+        assert_eq!(seg.find_exact(110).unwrap().timestamp, 110);
+        assert!(seg.find_exact(120).is_none());
+    }
+
+    #[test]
+    fn test_create_exclusive_refuses_existing_file() {
+        let dir = temp_dir();
+        let sub = dir.join("create_exclusive");
+        let _ = std::fs::remove_dir_all(&sub);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let seg =
+            IndexSegment::create_exclusive_with_compression(&sub, 100, 4096, 4096, 6, 0, 1_000, 0)
+                .unwrap();
+        let path = seg.path.clone();
+        drop(seg);
+        assert!(path.exists());
+        assert!(IndexSegment::create_exclusive_with_compression(
+            &sub, 100, 4096, 4096, 6, 0, 1_000, 0
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_open_allows_sparse_segment_first_entry_after_start() {
+        let dir = temp_dir();
+        let sub = dir.join("open_sparse_first_after_start");
+        let _ = std::fs::remove_dir_all(&sub);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut seg = IndexSegment::create(&sub, 68, 4096, 4096, 1_000, 0).unwrap();
+        seg.append_entry(&IndexEntry::new(85, 1_000, 0)).unwrap();
+        let path = seg.path.clone();
+        seg.sync().unwrap();
+        drop(seg);
+
+        assert!(inspect_index_file(&path, 68, 0, 4096, false).is_ok());
+        let reopened = IndexSegment::open(&path, 68, 4096, 0).unwrap();
+        assert_eq!(reopened.start_timestamp, 68);
+        assert_eq!(reopened.wrote_count, 1);
+        assert_eq!(reopened.find_exact(85).unwrap().timestamp, 85);
     }
 }

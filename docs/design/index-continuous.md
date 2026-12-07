@@ -12,9 +12,9 @@
 - 如果后续写入落在逻辑空洞中, 才按需创建该 timestamp 所属 segment, 并只物化该 segment 内到目标 timestamp 为止的必要 filler。
 
 当 `index_continuous=false` 时:
-- 索引按实际写入时间戳顺序 append, 无填充。
-- 逆序写入 (timestamp < 最新已写入时间戳) 且索引中**存在**该时间戳条目 → **乱序写入** (追加数据到最新段 + 原地更新索引 + 旧段 `invalid_record_count++`)。
-- 逆序写入且索引中**不存在**该时间戳条目 → **拒绝** (Error)。
+- 正序写入按时间戳追加索引，不填充缺失时间戳。
+- 逆序写入命中已有条目时，追加数据到最新段并原地更新索引；只有替换真实数据才递增旧段的 `invalid_record_count`，复活删除条目不递增。
+- 逆序写入未命中时，按[稀疏补点](time-index.md#79-稀疏索引乱序补点)插入索引，不影响连续模式。
 - 相同时间戳 (timestamp == 最新已写入时间戳) → **纠正写入**。
 
 ## 23.2 连续模式坐标系
@@ -86,7 +86,7 @@ DataSet::write(timestamp, data):
   ├─ 情况B: latest_written_timestamp = Some(latest) and timestamp < latest (乱序/回填)
   │    │
   │    ├─ index_continuous=false:
-  │    │    └─ 要求已有 entry, 否则 Error
+   │    │    └─ 命中则覆盖；未命中则插入索引
   │    │
   │    └─ index_continuous=true:
   │         ├─ if timestamp < base_timestamp: Error

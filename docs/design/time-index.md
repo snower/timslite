@@ -17,7 +17,7 @@ struct TimeIndex {
 
 struct IndexSegmentMeta {
     path: PathBuf,
-    start_timestamp: i64,   // 连续模式下为逻辑分段起点
+    start_timestamp: i64,   // 连续：网格起点；稀疏：路由下界（允许早于首条索引）
     entries_capacity: usize,
     wrote_count: usize,     // 已物化 entry 数; 后续位置可为逻辑空洞
 }
@@ -136,8 +136,8 @@ impl IndexSegment {
 - `append_entry()` / `overwrite_entry()` 写 mmap 后置 `is_flushed=false`。
 - `TimeIndex` 安装 Store 级 dirty sink 后, dirty 状态首次从 true 变 false 时, `IndexSegment` 用自身 `start_timestamp` 将精确 `{ dataset_key, Index { start_timestamp } }` target 加入 Store 级共享 `flush_queue`; 写路径不遍历所有 open index segment。
 - `TimeIndex::add_entry()` / `update_entry()` 直接写 mmap-backed index segment, 不再维护 in-memory index buffer; 写入、更新和 flush 路径均不执行 pure-filler cleanup, 现阶段保留已有 pure-filler segment。
-- 创建新的 index segment 前, 对前一个已经完结或跨 grid 的 index segment 直接 `sync()`。
-- `TimeIndex` 创建新 index segment 前, 通过窄 state sink 将当前已有 index segment 的 timestamp 范围同步到 dataset state; 这等价于创建后计算排除新 active segment 的 archived timestamp range。
+- 正序滚段前，对前一个已经完结或跨 grid 的 index segment 直接 `sync()`。Phase 50 的前置段与历史分裂不属于正序滚段，见 §7.9。
+- 正序滚段前，`TimeIndex` 通过窄 state sink 将当前已有 index segment 的 timestamp 范围同步到 dataset state；这等价于创建后排除新 active segment 的 archived timestamp range。Phase 50 的前置段与历史分裂则按最终布局刷新范围。
 
 ### 7.5 索引文件布局
 
@@ -249,6 +249,37 @@ reclaim_expired_segments(expiration_threshold: i64):
 - 索引回收不检查 entry 指向的数据段是否仍存在; 查询入口会先按 retention threshold 钳制, 再通过 data segment 边界校验避免读取异常
 - 索引回收不调用 public lifecycle `DataSet::close()`, 不关闭 queue, 不移除 Store registry 中的 dataset, 也不使现有 handle 失效
 - 数据段和索引段按各自分段时间范围独立回收, 不要求成对删除同一时间窗口
+
+### 7.9 稀疏索引乱序补点
+
+目标是让 `index_continuous == 0` 的 `write(ts, data)` 能插入从未写过的历史时间点，主要服务于尾部附近偶发迟到。沿用有序分段和段内二分查找：不移动业务 payload，不增加旁路索引，不把溢出项逐段向后推。连续模式的固定网格、filler 和 `append()` 契约不变。
+
+#### 段尾预留
+
+- `DataSetConfig.index_reserved_size: u64` 以字节为单位，创建时按最终索引模式解析默认值：稀疏 `1024`，连续 `0`；连续模式拒绝显式非零值。配置存入 dataset meta；当前格式的旧 meta 缺字段时按 `0` 读取，保持已有 dataset 的滚段策略。`0` 只关闭预留，不关闭补点。
+- 设 `C` 为归一化的最大索引段容量（扣除 header 后按实际 `entry_stride` 计算）；预留槽数 `R = min(index_reserved_size / entry_stride, C - 1)`。正序追加到 `C - R` 条即停止向该段追加；滚段前确保预留槽已在旧段文件长度内。补点可使用全部 `C` 个槽，必要时沿用现有扩容；不增加 `index_segment_size`。默认 16 字节一槽且容量足够时，预留 64 槽。
+
+#### 段内插入与分裂
+
+1. 先检查写权限、record 长度和 retention。按稀疏段起点定位候选段，再用 `lower_bound` 找位置。同时间戳覆盖或复活原槽；不存在的时间戳才进入插入路径。业务 payload 仍追加到 data tail，之后才发布索引。
+2. 目标段未达 `C` 时，先完成新条目的编码校验和必要扩容，再重叠安全地右移插入点之后的完整槽位（包括扩展区和 padding），写入新条目并更新 `wrote_count`、`wrote_position` 和 dirty 状态。新条目的扩展区初始化为零。
+3. 目标段已满时，将新条目纳入排序后的 `C + 1` 条：旧段留前 `floor((C + 1) / 2)` 条，新右段留其余。旧段起点不变，新右段以自身首条索引时间戳为起点，不动已有后继段。右段沿用旧段的 `base_block_offset`，迁移槽位按完整 stride 复制；新条目仍须通过同一 base 的差值校验。覆盖、删除和迁移不混淆：移动既有槽不会使原 payload 失效。
+4. 在 dataset 锁内先校验目标 key、范围和编码，以独占创建方式准备并完整写入未注册的右段；准备失败只清理本次创建的文件，不改旧索引有效范围。提交时更新旧段有效边界，再清零旧段 `[新 wrote_count, 原 wrote_count)` 的完整槽位并标记 dirty，不缩文件、不清扫其他预留空间。从旧段修改到右段注册之间不能有可返回错误的 I/O。统计按最终布局更新；索引发布后，归档快照刷新失败不等同于补点失败，查询和 inspect 以已发布索引为准。暂不引入独立恢复记录；原地移动、分裂和清零不是崩溃原子操作，中途崩溃不保证可恢复打开，业务 Journal 不承担恢复职责。
+
+#### 前置段与范围语义
+
+当 `ts < 旧首段起点` 时，创建一个前置段，不重命名原首段：
+
+```text
+span = max(1, C / 2)
+前置段起点 = min(ts, 旧首段起点.saturating_sub(span))
+```
+
+减法按 `i64` 时间戳范围饱和，容量转为跨度时不得截断溢出。容量的一半只是一项时间跨度启发式，不是采样率或容量保证。新段以该下界作为文件名和文件头起点，以本次真实 entry 的 block offset 为 base，首次只写本次条目；**不预填 `timestamp = 0` 或其他占位项**。后续落在该下界与下一段起点之间的补点复用它。若继续写到该下界之前，可再建前置段。
+
+稀疏段统一以起点作为路由下界：重开校验文件名与文件头一致、`段起点 ≤ 首条已写时间戳`、段内严格递增以及 `末条时间戳 < 下一段起点`；连续模式保持原校验。旧格式的合法稀疏段仍可读，但旧程序不能打开首条时间戳大于段起点的文件，不承诺向下兼容。点读和范围路由继续用段起点；实际写入时间范围（含 archived 范围）用首末已物化条目，不用人工下界；历史段创建/分裂后的状态按最终布局刷新，不沿用正序滚段的归档快照假设。
+
+相关变更：[写入行为](dataset-operations.md#稀疏索引补点)、[查询游标](query-iterator.md#七稀疏索引结构变更)、[实施清单](../plan/phase-50-sparse-index-backfill.md)。
 
 ---
 

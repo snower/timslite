@@ -220,14 +220,14 @@ DataSet::write(timestamp, data):
     │    │      │    ├─ invalidate 旧索引对应的全局 BlockCache key
     │    │      │    └─ 该段 invalid_record_count += 1
     │    │      │
-    │    │      ├─ 条目存在且为 filler (仅连续模式):
+    │    │      ├─ 条目存在且为 filler/delete 标记（稀疏模式也有删除标记）:
     │    │      │    └─ 原地覆盖为真实条目 (invalid_record_count 不变)
     │    │      │
     │    │      ├─ 连续模式逻辑空洞:
     │    │      │    └─ 按需创建/扩展目标 index segment, 物化前缀 filler 后写入真实条目
     │    │      │
     │    │      └─ 非连续模式条目不存在:
-    │    │           └─ Error("out-of-order write requires existing index entry")
+    │    │           └─ 插入索引（见下方「稀疏索引补点」）
     │    │
     │    └─ 成功 → return Ok(())
     │       (latest_written_timestamp 不变)
@@ -250,7 +250,7 @@ DataSet::write(timestamp, data):
 
 **纠正写入**: 当 `latest_written_timestamp == Some(timestamp)` 时, 允许覆盖之前写入的同时间戳数据 (数据纠正场景)。
 
-**乱序写入**: 当 `latest_written_timestamp = Some(latest)` 且 `timestamp < latest` 时, 数据追加到最新数据段 (正常写入到 pending block), 同时更新该时间戳对应的索引位置。非连续模式要求索引中已有真实条目; 连续模式允许目标位置是已有真实 entry、已物化 filler 或逻辑空洞。逻辑空洞会按需创建目标 index segment, 只物化该分段内到目标 timestamp 前一位的 filler, 再写入真实 entry。
+**乱序写入**: 当 `latest_written_timestamp = Some(latest)` 且 `timestamp < latest` 时，数据追加到最新数据段。稀疏模式可覆盖已有条目（包括复活删除条目），也可插入从未建立索引的时间点。连续模式允许覆盖真实条目、替换已物化 filler 或回填逻辑空洞；回填只物化目标段内必要的前缀 filler。
 
 **retention 写入约束**: 当 `retention_window > 0` 时, `timestamp < effective expiration threshold` 的乱序写入被视为过期写入, 不允许回填、替换 filler 或覆盖旧 entry, 返回 `Expired` 错误。scale 为 `0` 的 legacy threshold 由 `latest.saturating_sub(retention_window as i64)` 计算; 非零 scale 使用 wall-clock monotonic floor。`retention_window` 在 builder、FFI、create/open/meta decode 阶段必须已校验为 `0..=i64::MAX`, 因此该 cast 不允许发生 wrap。正序写入仍允许推进 `latest_written_timestamp`。
 
@@ -312,7 +312,7 @@ DataSet::write(timestamp, data):
 
 **乱序写入机制 (Out-of-Order Write)**:
 
-当 `latest_written_timestamp = Some(latest)` 且 `timestamp < latest` 时, 数据不会写入到其时间戳对应的位置, 而是**追加到最新数据段**的最新位置, 同时原地更新索引中的现有条目:
+当 `latest_written_timestamp = Some(latest)` 且 `timestamp < latest` 时，数据**追加到最新数据段**，再覆盖已有索引或插入缺失时间点：
 
 ```
 // DataSegmentSet::append_record + TimeIndex::update_entry / upsert_sparse_continuous_entry:
@@ -326,7 +326,7 @@ DataSet::write(timestamp, data):
 //        cache.invalidate(cache_key(old_entry.block_offset))
 //        old_segment = segments.locate_segment(old_entry.block_offset)
 //        old_segment.invalid_record_count += 1
-//      else if old_entry 存在且为 filler (仅连续模式):
+//      else if old_entry 存在且为 filler/delete 标记:
 //        // 无实际数据被替代, invalid_record_count 不变
 //      else (连续模式逻辑空洞):
 //        // 无旧索引和旧数据, invalid_record_count 不变
@@ -334,12 +334,16 @@ DataSet::write(timestamp, data):
 
 > **索引原地更新**: 索引条目 16 字节核心通过 mmap 更新（保留扩展区，delete 清零）, 不改变条目总数。
 > - **连续模式**: 先用 `base_timestamp` 计算逻辑 `seg_start_ts` 和 `entry_index`; 如果 segment 不存在或 `entry_index >= wrote_count`, 该位置是逻辑空洞
-> - **非连续模式**: 在 IndexSegment 中二分查找; 若目标在 closed segment 中, 临时打开 → 覆盖 → idle_close
+> - **非连续模式**: 段内二分查找，命中才原地覆盖；未命中时的插入行为见下方「稀疏索引补点」。
 > - **崩溃边界**: 索引条目不是原子事务写入。本库不保证 crash 后保留该次更新; reopen/query 必须依靠 entry 边界、padding zero 校验、filler sentinel 和 record timestamp 校验避免返回错位数据。
 >
 > **invalid_record_count 更新**: 通过 `block_offset` 计算旧数据所在数据段 (段路由: `segment.file_offset = (block_offset / segment_size) × segment_size`), 再对该段 `invalid_record_count` 字段 +1。段可能已关闭, 需通过 `lazy_open` 临时打开以更新 mmap state 字段。
 >
 > **缓存一致性**: 全局 `BlockCache` 只允许缓存 `SEALED|COMPRESSED` block 的解压结果。乱序写入覆盖旧索引、纠正写回退到乱序写入、删除记录时, 都必须根据旧 `block_offset` 换算出 `(segment.file_offset, block_offset - segment.file_offset)` 后调用 `BlockCache::invalidate`。pending raw block 正常不会存在于全局缓存, 但 invalidate 是幂等操作, 可作为防御性清理。
+
+#### 稀疏索引补点
+
+`write(ts, data)` 在 `ts < latest_written_timestamp` 且目标从未建索引时，允许按[稀疏索引补点设计](time-index.md#79-稀疏索引乱序补点)插入。payload 仍写 data tail；原有历史点覆盖、删除后复活、只读和 retention 校验不变。仅替换实际旧记录时才递增失效计数并失效旧 cache；新插入和其他索引槽搬移不产生数据失效。成功补点不推进 `latest_written_timestamp`，不补投普通 dataset queue，启用 Journal 时仍记录一次 dataset write。索引发布失败可能留下不可见的孤儿 payload，不写成功 Journal。`append()` 仍拒绝比 latest 更早的时间戳。
 
 ### 9.2 Flush 行为 (mmap sync only)
 

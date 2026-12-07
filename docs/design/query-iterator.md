@@ -84,6 +84,12 @@ dataset.query_iter(start_ts, end_ts)?
 - 不得再声明 Rust iterator 使用旧的 source-list 查询模型。
 - 不得把 FFI 当前实现描述为 zero-copy 或严格常量内存。
 
+## 七、稀疏索引结构变更
+
+稀疏补点可能移动当前槽位或把条目迁往新段。`IndexEntryPosition` 增加槽位当时的 `timestamp: i64`，保留 `segment_start_timestamp` 和 `entry_index`。正反向推进都在持有 dataset 锁期间校验：原段存在、槽位仍有效且该槽时间戳等于游标记录时，沿用原位置；否则丢弃物理游标，按当前 `[start_ts, end_ts]` 从全局段注册表重新定位，不要求原条目仍存在。
+
+现有时间边界已经排除越过的时间戳（正向 `checked_add(1)`、反向 `checked_sub(1)`）；重定位不回头、不重复返回已越过的条目。迭代仍非快照，尚未越过的补点可以被读到；`reverse()`、`skip()` 原有的游标重置行为不变。连续模式无需新增槽位校验成本。
+
 ---
 
 **相关**: [数据集操作](dataset-operations.md) | [时间索引](time-index.md) | [后台任务与缓存](background-and-cache.md)
