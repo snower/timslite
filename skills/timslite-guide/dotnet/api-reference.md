@@ -357,7 +357,7 @@ Queries existence flags for a timestamp range.
 - `startTs`: Start timestamp (inclusive)
 - `endTs`: End timestamp (inclusive)
 
-**Returns**: Byte array where each byte is `1` if record exists, `0` otherwise.
+**Returns**: Packed bitmap. Bit `i % 8` of `bitmap[i / 8]` indicates whether a visible record exists at `startTs + i`.
 
 #### `Dataset.QueryLength(long startTs, long endTs) -> IReadOnlyList<LengthEntry>`
 
@@ -390,6 +390,20 @@ Returns a lazy iterator for query lengths.
 **Returns**: `QueryLengthIterator` (implements `IEnumerator<LengthEntry>`, `IEnumerable<LengthEntry>`).
 
 ---
+
+### Compiled Index Filters
+
+`Dataset.CompileIndexFilter(IReadOnlyDictionary<string, object?> indexFilter) -> CompiledIndexFilter` accepts a dictionary with nested dictionaries, sequences, and numeric operands. The filter is `IDisposable`; use `using` or call `Dispose()`. See [syntax and examples](../index-filter-query.md).
+
+Each method below takes `(long startTs, long endTs, CompiledIndexFilter indexFilter)`.
+
+| Method | Returns |
+|---|---|
+| `QueryWithIndexFilter` | `IReadOnlyList<Record>` |
+| `QueryExistWithIndexFilter` | `byte[]` packed bitmap |
+| `QueryLengthWithIndexFilter` | `IReadOnlyList<LengthEntry>` |
+| `QueryIterWithIndexFilter` | `QueryIterator` |
+| `QueryLengthIterWithIndexFilter` | `QueryLengthIterator` |
 
 ## 3. QueryIterator
 

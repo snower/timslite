@@ -397,6 +397,20 @@ Returns the highest written timestamp (`None` if empty). Not the latest valid re
 
 ---
 
+### Compiled Index Filters
+
+`DataSet::compile_index_filter(&self, index_filter: &IndexFilter) -> Result<CompiledIndexFilter>` compiles a document for the dataset's index width. `IndexFilter` is `Vec<(String, IndexFilterValue)>`; value variants are `Object(IndexFilter)`, `Array(Vec<IndexFilterValue>)`, `I64(i64)`, `U64(u64)`, and `F64(f64)`. `CompiledIndexFilter` is opaque and cloneable. All three types are exported by `timslite`. See [syntax and examples](../index-filter-query.md).
+
+Each method below takes `(&self, start_ts: i64, end_ts: i64, index_filter: &CompiledIndexFilter)`.
+
+| Method | Returns |
+|---|---|
+| `query_with_index_filter` | `Result<Vec<(i64, Vec<u8>)>>` |
+| `query_exist_with_index_filter` | `Result<Vec<u8>>` packed bitmap |
+| `query_length_with_index_filter` | `Result<Vec<(i64, u32)>>` |
+| `query_iter_with_index_filter` | `Result<QueryIterator>` |
+| `query_length_iter_with_index_filter` | `Result<QueryLengthIterator>` |
+
 ## 3. Iterators
 
 ### 3.1 QueryIterator

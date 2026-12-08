@@ -261,6 +261,20 @@ Returns whether the dataset handle has been closed.
 
 ---
 
+### Compiled Index Filters
+
+`dataset.compileIndexFilter(indexFilter: IndexFilter): CompiledIndexFilter` accepts a plain object with nested objects, arrays, and `number` or `bigint` operands. See [syntax and examples](../index-filter-query.md).
+
+Each method below takes `(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter)`.
+
+| Method | Returns |
+|---|---|
+| `queryWithIndexFilter` | `QueryIterator` |
+| `queryAllWithIndexFilter` | `Array<[bigint, Buffer]>` |
+| `queryExistWithIndexFilter` | `Buffer` packed bitmap |
+| `queryLengthWithIndexFilter` | `QueryLengthIterator` |
+| `queryLengthAllWithIndexFilter` | `Array<[bigint, number]>` |
+
 ## 4. QueryIterator
 
 ```js

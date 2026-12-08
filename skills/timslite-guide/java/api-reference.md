@@ -315,6 +315,20 @@ Returns whether this dataset has been closed.
 
 ---
 
+### Compiled Index Filters
+
+`dataset.compileIndexFilter(Map<String, ?> indexFilter) -> CompiledIndexFilter` accepts a map with nested maps, collections or arrays, and numeric operands. The compiled filter is `AutoCloseable`; use try-with-resources or call `close()`. See [syntax and examples](../index-filter-query.md).
+
+Each method below takes `(long startTs, long endTs, CompiledIndexFilter indexFilter)`.
+
+| Method | Returns |
+|---|---|
+| `queryWithIndexFilter` | `List<Record>` |
+| `queryExistWithIndexFilter` | `byte[]` packed bitmap |
+| `queryLengthWithIndexFilter` | `List<LengthEntry>` |
+| `queryIterWithIndexFilter` | `QueryIterator` |
+| `queryLengthIterWithIndexFilter` | `QueryLengthIterator` |
+
 ## 5. CreateDatasetOptions
 
 Use `CreateDatasetOptionsBuilder` to create options:

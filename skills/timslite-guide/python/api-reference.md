@@ -277,6 +277,20 @@ Returns `DataSetInspectResult` with dataset metadata and runtime statistics.
 
 ---
 
+### Compiled Index Filters
+
+`ds.compile_index_filter(index_filter: dict) -> CompiledIndexFilter` accepts a dict with string keys and nested dicts, lists, and numeric operands. Reuse the returned object across queries. See [syntax and examples](../index-filter-query.md).
+
+Each method below takes `(start_ts: int, end_ts: int, index_filter: CompiledIndexFilter)`.
+
+| Method | Returns |
+|---|---|
+| `query_with_index_filter` | `QueryIterator` yielding `(timestamp, bytes)` |
+| `query_all_with_index_filter` | `list[tuple[int, bytes]]` |
+| `query_exist_with_index_filter` | `bytes` packed bitmap |
+| `query_length_with_index_filter` | `QueryLengthIterator` yielding `(timestamp, length)` |
+| `query_length_all_with_index_filter` | `list[tuple[int, int]]` |
+
 ## 4. QueryIterator
 
 Lazy iterator returned by `query()`.

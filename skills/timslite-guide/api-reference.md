@@ -252,6 +252,10 @@ Range query returning `(timestamp, data_length)` pairs. Reads only record header
 
 Lazy iterator over `(timestamp, data_length)` pairs. Memory-efficient for large ranges.
 
+### Compiled Index Filters
+
+Compile once with `ds.compile_index_filter(&IndexFilter) -> Result<CompiledIndexFilter>`. Pass the compiled value by reference as the third argument to `query_with_index_filter`, `query_exist_with_index_filter`, `query_length_with_index_filter`, `query_iter_with_index_filter`, or `query_length_iter_with_index_filter`. Each keeps the return type of its unfiltered counterpart. See the [Rust signatures](rust/api-reference.md#compiled-index-filters) and the [filter syntax and examples](index-filter-query.md).
+
 ### 2.3 State & Info
 
 #### `ds.latest_timestamp(&self) -> Result<Option<i64>>`
@@ -616,6 +620,21 @@ Set `TmslDatasetConfigFFI.index_data_size` in the config passed to `tmsl_dataset
 | `tmsl_dataset_read_latest_with_index_data` | `out_ts, out_data, out_data_len, out_index_data, out_index_data_len` |
 
 Reads return `0` when found, `1` when missing, deleted, or expired, and `-1` on error. Pass valid, separate output locations even for zero-length buffers. On `0`, release each non-null buffer independently with `tmsl_data_free(out_data)` and `tmsl_data_free(out_index_data)`; an empty buffer is returned as `NULL` with length `0`. A return of `1` or `-1` does not modify the result outputs or transfer ownership. See the [common contract](SKILL.md#fixed-length-index-data).
+
+### C ABI Compiled Index Filters
+
+`tmsl_dataset_compile_index_filter(dataset, json, json_len, err_buf, err_buf_len)` takes UTF-8 JSON bytes with an explicit byte count (excluding any terminating NUL). It returns an opaque `void*` filter, or `NULL` on error. Release it with `tmsl_compiled_index_filter_free(index_filter)`; iterators already created retain their own reference. See [syntax and examples](index-filter-query.md).
+
+Each filtered query starts with `(dataset, start_ts, end_ts, index_filter)` and ends with `(err_buf, err_buf_len)`.
+
+| Function | Output arguments before the error buffer | Returns |
+|---|---|---|
+| `tmsl_dataset_query_with_index_filter` | — | Body iterator or `NULL` on error |
+| `tmsl_dataset_query_exist_with_index_filter` | `out_bitmap, out_bitmap_len` | `0` on success, `-1` on error |
+| `tmsl_dataset_query_length_with_index_filter` | `out_array, out_array_len` | `0` on success, `-1` on error |
+| `tmsl_dataset_query_length_iter_with_index_filter` | — | Length iterator or `NULL` on error |
+
+Free successful bitmap and length-array allocations with `tmsl_data_free`; the length-array count is in elements, not bytes. Close iterators with `tmsl_iter_close` or `tmsl_length_iter_close`, respectively.
 
 ### 8.1 Core FFI Functions
 

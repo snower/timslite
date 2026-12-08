@@ -247,10 +247,10 @@ Console.WriteLine($"Collected {allRecords.Count} records");
 ### Query Existence
 
 ```csharp
-byte[] existFlags = ds.QueryExist(1, 100);
-for (int i = 0; i < existFlags.Length; i++)
+byte[] bitmap = ds.QueryExist(1, 100);
+for (int i = 0; i < 100 && i / 8 < bitmap.Length; i++)
 {
-    if (existFlags[i] == 1)
+    if ((bitmap[i / 8] & (1 << (i % 8))) != 0)
     {
         Console.WriteLine($"Record at ts={i + 1} exists");
     }

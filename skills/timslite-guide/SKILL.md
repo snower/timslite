@@ -140,9 +140,11 @@ Build the `timslitecffi` shared library with `cargo build --manifest-path wrappe
 
 ## Fixed-Length Index Data
 
+To select records by numeric fields in `index_data`, compile a filter and pass it to a filtered range query. See [Index Filter Queries](index-filter-query.md) for syntax, examples, and language-specific APIs.
+
 Set `index_data_size` at dataset creation to store small, caller-encoded fields in each index slot. Explicit writes and appends require exactly that many index bytes (`0` accepts only an empty index byte sequence); a length mismatch fails before changing the record. Explicit writes and successful appends with a nonempty payload replace the index bytes. An append with an empty payload still validates the index byte length but does not modify the record. Ordinary write and append preserve existing bytes and zero-fill new records. Delete clears the bytes; a later reinsertion is a new record.
 
-Extended point reads return the payload and index bytes; they still read the payload and may decompress a block. They do not filter, and `query` does not filter on index data. Missing, deleted, or expired records return the language's usual empty result. Latest reads do not fall back to earlier records. Journal events do not include the custom bytes.
+Extended point reads return the payload and index bytes and may decompress a block. Point reads and ordinary range queries do not apply filters. Missing, deleted, or expired records return the language's usual empty result. Latest reads do not fall back to earlier records. Journal events do not include the custom bytes.
 
 Setup and signatures: [Rust](rust/api-reference.md#fixed-length-index-data), [Python](python/api-reference.md#fixed-length-index-data), [Node.js](nodejs/api-reference.md#fixed-length-index-data), [Java](java/api-reference.md#fixed-length-index-data), [.NET](dotnet/api-reference.md#fixed-length-index-data), [C ABI](api-reference.md#c-abi-fixed-length-index-data).
 
