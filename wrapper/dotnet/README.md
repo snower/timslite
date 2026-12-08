@@ -96,6 +96,56 @@ Index data length must match `IndexDataSize` (including `0`), and a mismatch
 fails before mutating the dataset. Missing reads return `null`, matching the
 ordinary point-read convention.
 
+## Index Filtering
+
+Datasets with a fixed `IndexDataSize` can filter queries by predicates over the
+fixed-length index bytes. Compile a typed filter document once, then reuse the
+opaque result across the filtered query counterparts:
+
+```csharp
+using System.Buffers.Binary;
+using System.Collections.Generic;
+using Timslite;
+
+using var store = Store.Open("/path/to/data");
+store.CreateDataset("indexed", "test", new CreateDatasetOptions
+{
+    Config = new DatasetConfig { IndexDataSize = 8 },
+});
+
+using var ds = store.OpenDataset("indexed", "test");
+var max = new byte[8];
+BinaryPrimitives.WriteUInt64LittleEndian(max, ulong.MaxValue);
+ds.WriteWithIndexData(100, new byte[] { 0x01 }, max);
+
+// Field keys are "<endian><type><offset>"; "<Q0" is a little-endian u64 at offset 0.
+using var filter = ds.CompileIndexFilter(
+    new Dictionary<string, object?> { ["<Q0"] = ulong.MaxValue }
+);
+
+foreach (var record in ds.QueryWithIndexFilter(0, 200, filter))
+{
+    Console.WriteLine(record.Timestamp);
+}
+```
+
+The filtered counterparts are `QueryWithIndexFilter`, `QueryExistWithIndexFilter`,
+`QueryLengthWithIndexFilter`, `QueryIterWithIndexFilter` and
+`QueryLengthIterWithIndexFilter`. They keep the return shapes and iterator
+lifecycle of the unfiltered methods. An iterator keeps its own compiled copy, so
+the caller may dispose or drop the original `CompiledIndexFilter` afterwards.
+
+Filter documents mirror the Rust `IndexFilter` type: objects are
+`IReadOnlyDictionary<string, object?>`, list operands such as `$in` are
+`IEnumerable`, and scalar literals are integers or floating-point values.
+Integer values preserve the full `long`/`ulong` range (including `ulong.MaxValue`
+and `BigInteger` within range); floating values keep a floating token shape even
+when integral (`5.0`, not `5`). Unsupported value types, non-finite numbers,
+out-of-range integers, duplicate keys, reference cycles and nesting deeper than
+the native limit are rejected before compilation. A `CompiledIndexFilter` is
+bound to its dataset's `IndexDataSize`; reusing it against a dataset with a
+different width fails with `InvalidData`.
+
 ## Queue Example
 
 ```csharp

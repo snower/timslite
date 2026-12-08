@@ -165,6 +165,43 @@ try (QueryLengthIterator it = ds.queryLengthIter(startTs, endTs)) {
 }
 ```
 
+### Filtering by Index Data
+
+Compile a reusable index filter against the dataset's configured
+`indexDataSize`, then pass it to the filtered query variants:
+
+```java
+import java.math.BigInteger;
+import java.util.HashMap;
+import java.util.Map;
+
+Map<String, Object> document = new HashMap<>();
+document.put("<Q0", new BigInteger("18446744073709551615")); // 8-byte LE u64 at offset 0
+
+try (Dataset ds = store.openDataset("metrics", "indexed");
+     CompiledIndexFilter filter = ds.compileIndexFilter(document)) {
+    List<Record> hits = ds.queryWithIndexFilter(startTs, endTs, filter);
+    byte[] bitmap = ds.queryExistWithIndexFilter(startTs, endTs, filter);
+    List<LengthEntry> lengths = ds.queryLengthWithIndexFilter(startTs, endTs, filter);
+
+    try (QueryIterator it = ds.queryIterWithIndexFilter(startTs, endTs, filter)) {
+        while (it.hasNext()) {
+            Record rec = it.next();
+            // matching record
+        }
+    }
+}
+```
+
+The document may contain nested maps, list/array operands, integer primitives,
+`BigInteger` for the full signed/unsigned 64-bit range, and floating point
+primitives or `BigDecimal`. Invalid values, non-finite numbers, out-of-range
+integers, cycles and excessive nesting throw
+`io.github.snower.timslite.errors.InvalidDataException`. A compiled filter is
+bound to the index width; reusing it on a dataset with a different
+`indexDataSize` is rejected. Iterators keep their filter after the
+`CompiledIndexFilter` handle is closed.
+
 ## Queue
 
 Queues provide durable, persistent message delivery backed by a dataset.

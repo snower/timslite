@@ -21,6 +21,7 @@
 | NODE-9 | CI/prebuild 发布准备 | ✅ 完成 | root npm package, prebuilt artifacts, source fallback |
 | NODE-10 | 集成测试 | ✅ 完成 | 77 tests, 6 test files |
 | NODE-11 | 稀疏索引预留与乱序补点 | ✅ 完成 | `indexReservedSize`, backfill 回归 |
+| NODE-12 | 索引过滤查询 | ✅ 完成 | `compileIndexFilter`, filtered query/bitmap/length/iterators |
 
 实现与集成测试完成。
 
@@ -477,6 +478,53 @@ wrapper/nodejs/
 - 发布前有明确 prebuild 策略。
 - npm 包可在支持平台直接加载预编译 binding。
 - 未预编译平台可在 Rust toolchain 可用时从 crates.io 同版本源码构建。
+
+---
+
+## Phase NODE-12: 索引过滤查询
+
+文件:
+
+- Create: `wrapper/nodejs/src/filter.rs`
+- Modify: `wrapper/nodejs/src/dataset.rs`
+- Modify: `wrapper/nodejs/src/lib.rs`
+- Modify: `wrapper/nodejs/index.d.ts`
+- Modify: `wrapper/nodejs/auto-generated.d.ts`
+- Create: `wrapper/nodejs/tests/index-filter.test.ts`
+- Modify: `wrapper/nodejs/README.md`
+- Modify: `wrapper/nodejs/design.md`
+
+任务:
+
+- [x] 导出不透明 `CompiledIndexFilter` 原生类。
+- [x] 实现 `Dataset.compileIndexFilter(indexFilter)`。
+  - 接受 plain object/array 原生文档, 不经过 serde。
+  - safe integral `number` 作为整数, fractional finite `number` 作为浮点。
+  - 超出 safe range 的整数要求 `bigint`。
+  - `bigint` 保留完整 `i64`/`u64` 范围。
+  - 拒绝 null/undefined/hole/string/boolean/symbol/function/Date/循环/过深嵌套。
+- [x] 实现五个过滤查询:
+  - `queryWithIndexFilter`, `queryAllWithIndexFilter`
+  - `queryExistWithIndexFilter`
+  - `queryLengthWithIndexFilter`, `queryLengthAllWithIndexFilter`
+  - 保持原方法返回类型、bitmap 布局和 timestamp 约定。
+- [x] 添加测试:
+  - 8 字节 index field 等于 `u64::MAX` 时命中断言。
+  - 同一 compiled filter 复用五个投影。
+  - cross-width 复用即使空范围也报错。
+  - 迭代器在原始 filter 释放后仍可继续读取。
+  - 无效值、循环、过深嵌套、array hole。
+- [x] 验证:
+  - `cargo check --manifest-path wrapper/nodejs/Cargo.toml`
+  - `cargo clippy --manifest-path wrapper/nodejs/Cargo.toml --all-targets -- -D warnings`
+  - `cargo test --manifest-path wrapper/nodejs/Cargo.toml -- --test-threads=1`
+  - `cargo fmt --manifest-path wrapper/nodejs/Cargo.toml -- --check`
+  - `npm test --prefix wrapper/nodejs`
+
+验收标准:
+
+- Node 用户可直接用原生对象/数组构造过滤器, 不丢失 64 位整数精度。
+- 过滤查询与未过滤查询共享相同的投影类型和生命周期语义。
 
 ---
 

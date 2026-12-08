@@ -675,6 +675,20 @@ impl JournalQueueConsumerBridge {
     }
 }
 
+pub struct CompiledIndexFilterBridge {
+    filter: timslite::CompiledIndexFilter,
+}
+
+impl CompiledIndexFilterBridge {
+    pub fn new(filter: timslite::CompiledIndexFilter) -> Self {
+        Self { filter }
+    }
+
+    pub fn filter(&self) -> &timslite::CompiledIndexFilter {
+        &self.filter
+    }
+}
+
 pub struct DatasetBridge {
     inner: Arc<timslite::DataSet>,
     identifier: u64,
@@ -860,6 +874,86 @@ impl DatasetBridge {
         end_ts: i64,
     ) -> Result<Arc<QueryLengthIteratorBridge>, TmslError> {
         let iter = self.inner.query_length_iter(start_ts, end_ts)?;
+        Ok(Arc::new(QueryLengthIteratorBridge::new(iter)))
+    }
+
+    pub fn compile_index_filter(
+        &self,
+        json: String,
+    ) -> Result<Arc<CompiledIndexFilterBridge>, TmslError> {
+        let index_filter = timslite_index_filter_json::parse_index_filter(&json)?;
+        let compiled = self.inner.compile_index_filter(&index_filter)?;
+        Ok(Arc::new(CompiledIndexFilterBridge::new(compiled)))
+    }
+
+    pub fn query_with_index_filter(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: Arc<CompiledIndexFilterBridge>,
+    ) -> Result<Vec<Record>, TmslError> {
+        let results = self
+            .inner
+            .query_with_index_filter(start_ts, end_ts, index_filter.filter())?;
+        Ok(results
+            .into_iter()
+            .map(|(ts, data)| Record {
+                timestamp: ts,
+                data,
+            })
+            .collect())
+    }
+
+    pub fn query_exist_with_index_filter(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: Arc<CompiledIndexFilterBridge>,
+    ) -> Result<Vec<u8>, TmslError> {
+        Ok(self
+            .inner
+            .query_exist_with_index_filter(start_ts, end_ts, index_filter.filter())?)
+    }
+
+    pub fn query_length_with_index_filter(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: Arc<CompiledIndexFilterBridge>,
+    ) -> Result<Vec<LengthEntry>, TmslError> {
+        let results = self
+            .inner
+            .query_length_with_index_filter(start_ts, end_ts, index_filter.filter())?;
+        Ok(results
+            .into_iter()
+            .map(|(ts, len)| LengthEntry {
+                timestamp: ts,
+                length: len,
+            })
+            .collect())
+    }
+
+    pub fn query_iter_with_index_filter(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: Arc<CompiledIndexFilterBridge>,
+    ) -> Result<Arc<QueryIteratorBridge>, TmslError> {
+        let iter = self
+            .inner
+            .query_iter_with_index_filter(start_ts, end_ts, index_filter.filter())?;
+        Ok(Arc::new(QueryIteratorBridge::new(iter)))
+    }
+
+    pub fn query_length_iter_with_index_filter(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: Arc<CompiledIndexFilterBridge>,
+    ) -> Result<Arc<QueryLengthIteratorBridge>, TmslError> {
+        let iter = self
+            .inner
+            .query_length_iter_with_index_filter(start_ts, end_ts, index_filter.filter())?;
         Ok(Arc::new(QueryLengthIteratorBridge::new(iter)))
     }
 

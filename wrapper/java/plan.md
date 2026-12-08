@@ -20,6 +20,7 @@
 | JAVA-8 | 集成测试与回归验证 | ✅ 完成 | 114 tests, all verification checks pass |
 | JAVA-9 | Maven/CI/native 发布准备 | ✅ 完成 | Maven Central config, CI workflows, all-platform JAR |
 | JAVA-10 | 跨层文档同步 | ✅ 完成 | root README/design/plan, wrapper design/plan updates |
+| JAVA-11 | Index filter 查询 | ✅ 完成 | `compileIndexFilter` + 5 filtered queries, 123 tests |
 
 当前所有阶段已完成。114 Java tests pass，所有验证检查通过。
 
@@ -547,6 +548,42 @@ wrapper/java/
 
 - 项目入口文档可以发现 Java wrapper。
 - Java wrapper 文档与 root 状态文档不冲突。
+
+---
+
+## Phase JAVA-11: Index filter 查询
+
+文件:
+
+- Create: `src/main/java/io/github/snower/timslite/CompiledIndexFilter.java`
+- Create: `src/main/java/io/github/snower/timslite/IndexFilterJson.java`
+- Modify: `src/main/java/io/github/snower/timslite/Dataset.java`
+- Modify: `native/src/bridge.rs`
+- Modify: `native/src/lib.rs`
+- Modify: `native/src/timslite.udl`
+- Modify: `native/Cargo.toml`
+- Regenerate: `generated/uniffi/**`
+- Create: `src/test/java/io/github/snower/timslite/IndexFilterTest.java`
+- Modify: `design.md`, `plan.md`, `README.md`
+
+任务:
+
+- [x] 先写失败测试: 8 字节索引字段等于 `u64::MAX`，同一 compiled filter 重复执行五种查询，断言 bitmap/body/length 结果。
+- [x] 新增 `compileIndexFilter(Map<String, ?>)` 和 `CompiledIndexFilter` 生命周期对象。
+- [x] 新增 `queryWithIndexFilter`、`queryExistWithIndexFilter`、`queryLengthWithIndexFilter`、`queryIterWithIndexFilter`、`queryLengthIterWithIndexFilter`。
+- [x] Java 侧校验 JSON 兼容值、拒绝 cycle/深度/非有限浮点/越界整数，保持 `BigInteger` 精度和浮点 token shape。
+- [x] 私有 UDL 通过 JSON 字符串调用共享 `timslite-index-filter-json` parser；查询不重复解析。
+- [x] 覆盖 invalid input、cross-width reuse、iterator 在 filter close 后仍可读。
+- [x] 重新生成 tracked Kotlin bindings。
+- [x] 运行 Java 全套测试、native crate 测试和 Javadoc。
+- [x] 更新本地 API 文档。
+
+验收标准:
+
+- 123 个 Java 测试全部通过。
+- `cargo test --manifest-path wrapper/java/native/Cargo.toml` 通过。
+- `mvn -f wrapper/java/pom.xml javadoc:javadoc` 通过。
+- 旧查询签名与返回类型保持不变。
 
 ---
 

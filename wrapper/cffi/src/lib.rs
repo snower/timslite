@@ -191,6 +191,10 @@ struct FfiLengthIter {
     iter: Option<timslite::QueryLengthIterator>,
 }
 
+struct FfiCompiledIndexFilter {
+    filter: timslite::CompiledIndexFilter,
+}
+
 struct FfiQueue {
     kind: QueueKind,
 }
@@ -407,6 +411,42 @@ fn write_alloc_bytes_pair(
         *out_data_len = data.len();
         *out_index_data = index_alloc;
         *out_index_data_len = index_data.len();
+    }
+    Ok(())
+}
+
+fn write_length_entries(
+    rows: Vec<(i64, u32)>,
+    out_array: *mut *mut TmslLengthEntry,
+    out_array_len: *mut usize,
+) -> timslite::Result<()> {
+    if out_array.is_null() || out_array_len.is_null() {
+        return Err(invalid_data("output pointer is null"));
+    }
+    if rows.is_empty() {
+        unsafe {
+            *out_array = ptr::null_mut();
+            *out_array_len = 0;
+        }
+        return Ok(());
+    }
+    let entry_size = std::mem::size_of::<TmslLengthEntry>();
+    let bytes = rows.len() * entry_size;
+    let array = unsafe { malloc(bytes) }.cast::<TmslLengthEntry>();
+    if array.is_null() {
+        return Err(invalid_data("malloc failed"));
+    }
+    for (idx, (timestamp, data_len)) in rows.into_iter().enumerate() {
+        unsafe {
+            *array.add(idx) = TmslLengthEntry {
+                timestamp,
+                data_len,
+            };
+        }
+    }
+    unsafe {
+        *out_array = array;
+        *out_array_len = bytes / entry_size;
     }
     Ok(())
 }
@@ -685,6 +725,36 @@ fn with_dataset<T>(
     }
     let ffi_dataset = unsafe { &*(dataset as *const FfiDataset) };
     f(&ffi_dataset.dataset)
+}
+
+fn with_compiled_index_filter<T>(
+    index_filter: *mut c_void,
+    f: impl FnOnce(&timslite::CompiledIndexFilter) -> timslite::Result<T>,
+) -> timslite::Result<T> {
+    if index_filter.is_null() {
+        return Err(invalid_data("compiled index filter is null"));
+    }
+    let ffi_filter = unsafe { &*(index_filter as *const FfiCompiledIndexFilter) };
+    f(&ffi_filter.filter)
+}
+
+/// Borrow caller-supplied UTF-8 bytes for a JSON document.
+///
+/// A zero length accepts a null pointer and yields an empty slice; the parser
+/// still rejects the empty document as malformed JSON.
+fn checked_json_text<'a>(json: *const c_char, json_len: usize) -> timslite::Result<&'a str> {
+    if json_len == 0 {
+        return Ok("");
+    }
+    if json.is_null() {
+        return Err(invalid_data("index filter JSON is null"));
+    }
+    if json_len > isize::MAX as usize {
+        return Err(invalid_data("index filter JSON length exceeds isize::MAX"));
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(json.cast::<u8>(), json_len) };
+    std::str::from_utf8(bytes)
+        .map_err(|err| invalid_data(format!("index filter JSON is not valid UTF-8: {err}")))
 }
 
 fn next_queue_id() -> timslite::Result<usize> {
@@ -1447,6 +1517,33 @@ pub extern "C" fn tmsl_dataset_read_latest_with_index_data(
 }
 
 #[no_mangle]
+pub extern "C" fn tmsl_dataset_compile_index_filter(
+    dataset: *mut c_void,
+    json: *const c_char,
+    json_len: usize,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> *mut c_void {
+    run_ptr(err_buf, err_buf_len, || {
+        let text = checked_json_text(json, json_len)?;
+        let index_filter = timslite_index_filter_json::parse_index_filter(text)?;
+        with_dataset(dataset, |dataset| {
+            let filter = dataset.compile_index_filter(&index_filter)?;
+            Ok(Box::into_raw(Box::new(FfiCompiledIndexFilter { filter })) as *mut c_void)
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tmsl_compiled_index_filter_free(index_filter: *mut c_void) {
+    if !index_filter.is_null() {
+        unsafe {
+            drop(Box::from_raw(index_filter as *mut FfiCompiledIndexFilter));
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn tmsl_dataset_query(
     dataset: *mut c_void,
     start_ts: c_longlong,
@@ -1458,6 +1555,25 @@ pub extern "C" fn tmsl_dataset_query(
         with_dataset(dataset, |dataset| {
             let iter = dataset.query_iter(start_ts, end_ts)?;
             Ok(Box::into_raw(Box::new(FfiDataIter { iter: Some(iter) })) as *mut c_void)
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_query_with_index_filter(
+    dataset: *mut c_void,
+    start_ts: c_longlong,
+    end_ts: c_longlong,
+    index_filter: *mut c_void,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> *mut c_void {
+    run_ptr(err_buf, err_buf_len, || {
+        with_compiled_index_filter(index_filter, |index_filter| {
+            with_dataset(dataset, |dataset| {
+                let iter = dataset.query_iter_with_index_filter(start_ts, end_ts, index_filter)?;
+                Ok(Box::into_raw(Box::new(FfiDataIter { iter: Some(iter) })) as *mut c_void)
+            })
         })
     })
 }
@@ -1545,6 +1661,29 @@ pub extern "C" fn tmsl_dataset_query_exist(
 }
 
 #[no_mangle]
+pub extern "C" fn tmsl_dataset_query_exist_with_index_filter(
+    dataset: *mut c_void,
+    start_ts: c_longlong,
+    end_ts: c_longlong,
+    index_filter: *mut c_void,
+    out_bitmap: *mut *mut c_uchar,
+    out_bitmap_len: *mut usize,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> c_int {
+    run_int(err_buf, err_buf_len, || {
+        with_compiled_index_filter(index_filter, |index_filter| {
+            with_dataset(dataset, |dataset| {
+                let bitmap =
+                    dataset.query_exist_with_index_filter(start_ts, end_ts, index_filter)?;
+                write_alloc_bytes(&bitmap, out_bitmap, out_bitmap_len)?;
+                Ok(0)
+            })
+        })
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn tmsl_dataset_read_length(
     dataset: *mut c_void,
     timestamp: c_longlong,
@@ -1584,31 +1723,34 @@ pub extern "C" fn tmsl_dataset_query_length(
         }
         with_dataset(dataset, |dataset| {
             let rows = dataset.query_length(start_ts, end_ts)?;
-            if rows.is_empty() {
-                unsafe {
-                    *out_array = ptr::null_mut();
-                    *out_array_len = 0;
-                }
-                return Ok(0);
-            }
-            let bytes = rows.len() * std::mem::size_of::<TmslLengthEntry>();
-            let array = unsafe { malloc(bytes) }.cast::<TmslLengthEntry>();
-            if array.is_null() {
-                return Err(invalid_data("malloc failed"));
-            }
-            for (idx, (timestamp, data_len)) in rows.into_iter().enumerate() {
-                unsafe {
-                    *array.add(idx) = TmslLengthEntry {
-                        timestamp,
-                        data_len,
-                    };
-                }
-            }
-            unsafe {
-                *out_array = array;
-                *out_array_len = bytes / std::mem::size_of::<TmslLengthEntry>();
-            }
+            write_length_entries(rows, out_array, out_array_len)?;
             Ok(0)
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_query_length_with_index_filter(
+    dataset: *mut c_void,
+    start_ts: c_longlong,
+    end_ts: c_longlong,
+    index_filter: *mut c_void,
+    out_array: *mut *mut TmslLengthEntry,
+    out_array_len: *mut usize,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> c_int {
+    run_int(err_buf, err_buf_len, || {
+        if out_array.is_null() || out_array_len.is_null() {
+            return Err(invalid_data("output pointer is null"));
+        }
+        with_compiled_index_filter(index_filter, |index_filter| {
+            with_dataset(dataset, |dataset| {
+                let rows =
+                    dataset.query_length_with_index_filter(start_ts, end_ts, index_filter)?;
+                write_length_entries(rows, out_array, out_array_len)?;
+                Ok(0)
+            })
         })
     })
 }
@@ -1625,6 +1767,26 @@ pub extern "C" fn tmsl_dataset_query_length_iter(
         with_dataset(dataset, |dataset| {
             let iter = dataset.query_length_iter(start_ts, end_ts)?;
             Ok(Box::into_raw(Box::new(FfiLengthIter { iter: Some(iter) })) as *mut c_void)
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_query_length_iter_with_index_filter(
+    dataset: *mut c_void,
+    start_ts: c_longlong,
+    end_ts: c_longlong,
+    index_filter: *mut c_void,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> *mut c_void {
+    run_ptr(err_buf, err_buf_len, || {
+        with_compiled_index_filter(index_filter, |index_filter| {
+            with_dataset(dataset, |dataset| {
+                let iter =
+                    dataset.query_length_iter_with_index_filter(start_ts, end_ts, index_filter)?;
+                Ok(Box::into_raw(Box::new(FfiLengthIter { iter: Some(iter) })) as *mut c_void)
+            })
         })
     })
 }

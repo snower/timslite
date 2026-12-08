@@ -627,7 +627,15 @@ version = "0.1.8"
 dependencies = [
  "thiserror 1.0.69",
  "timslite",
+ "timslite-index-filter-json",
  "uniffi",
+]
+
+[[package]]
+name = "timslite-index-filter-json"
+version = "0.1.8"
+dependencies = [
+ "timslite",
 ]
 
 [[package]]

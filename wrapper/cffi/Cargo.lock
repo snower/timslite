@@ -190,12 +190,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "timslite-index-filter-json"
+version = "0.1.8"
+dependencies = [
+ "timslite",
+]
+
+[[package]]
 name = "timslitecffi"
 version = "0.1.8"
 dependencies = [
  "libc",
  "tempfile",
  "timslite",
+ "timslite-index-filter-json",
 ]
 
 [[package]]

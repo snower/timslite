@@ -345,6 +345,169 @@ public sealed class Dataset : IDisposable
         }
     }
 
+    /// <summary>
+    /// Compile an index filter against this dataset's fixed index-data width.
+    /// </summary>
+    /// <param name="indexFilter">
+    /// Typed filter document. Keys named <c>$...</c> are query/field operators. Integer values
+    /// must fit <see cref="long"/> or <see cref="ulong"/>; floating values keep floating token
+    /// shape. Nested objects implement <see cref="IReadOnlyDictionary{TKey,TValue}"/> and list
+    /// operands implement <see cref="System.Collections.IEnumerable"/>.
+    /// </param>
+    /// <returns>An opaque filter reusable across queries on this dataset.</returns>
+    /// <exception cref="ArgumentException">
+    /// The value contains an unsupported type, a non-finite float, an out-of-range integer,
+    /// duplicate keys, an excessive nesting depth or a reference cycle.
+    /// </exception>
+    /// <exception cref="TmslException">The native filter compiler rejected the document.</exception>
+    public CompiledIndexFilter CompileIndexFilter(IReadOnlyDictionary<string, object?> indexFilter)
+    {
+        CheckNotClosed();
+        if (indexFilter is null)
+        {
+            throw new ArgumentNullException(nameof(indexFilter));
+        }
+        string json = IndexFilterJsonWriter.Serialize(indexFilter);
+        try
+        {
+            var bridge = _bridge!.CompileIndexFilter(json);
+            return new CompiledIndexFilter(bridge);
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
+    /// <summary>Query records matching a compiled index filter.</summary>
+    public IReadOnlyList<Record> QueryWithIndexFilter(
+        long startTs,
+        long endTs,
+        CompiledIndexFilter indexFilter
+    )
+    {
+        CheckNotClosed();
+        if (indexFilter is null)
+        {
+            throw new ArgumentNullException(nameof(indexFilter));
+        }
+        try
+        {
+            var results = _bridge!.QueryWithIndexFilter(startTs, endTs, indexFilter.Bridge);
+            var records = new Record[results.Length];
+            for (int i = 0; i < results.Length; i++)
+            {
+                records[i] = ConvertRecord(results[i]);
+            }
+            return records;
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
+    /// <summary>Query the existence bitmap matching a compiled index filter.</summary>
+    public byte[] QueryExistWithIndexFilter(
+        long startTs,
+        long endTs,
+        CompiledIndexFilter indexFilter
+    )
+    {
+        CheckNotClosed();
+        if (indexFilter is null)
+        {
+            throw new ArgumentNullException(nameof(indexFilter));
+        }
+        try
+        {
+            return _bridge!.QueryExistWithIndexFilter(startTs, endTs, indexFilter.Bridge);
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
+    /// <summary>Query record lengths matching a compiled index filter.</summary>
+    public IReadOnlyList<LengthEntry> QueryLengthWithIndexFilter(
+        long startTs,
+        long endTs,
+        CompiledIndexFilter indexFilter
+    )
+    {
+        CheckNotClosed();
+        if (indexFilter is null)
+        {
+            throw new ArgumentNullException(nameof(indexFilter));
+        }
+        try
+        {
+            var results = _bridge!.QueryLengthWithIndexFilter(startTs, endTs, indexFilter.Bridge);
+            var entries = new LengthEntry[results.Length];
+            for (int i = 0; i < results.Length; i++)
+            {
+                var r = results[i];
+                entries[i] = new LengthEntry(r.Timestamp, r.Length);
+            }
+            return entries;
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
+    /// <summary>Create a live record iterator matching a compiled index filter.</summary>
+    public QueryIterator QueryIterWithIndexFilter(
+        long startTs,
+        long endTs,
+        CompiledIndexFilter indexFilter
+    )
+    {
+        CheckNotClosed();
+        if (indexFilter is null)
+        {
+            throw new ArgumentNullException(nameof(indexFilter));
+        }
+        try
+        {
+            var bridge = _bridge!.QueryIterWithIndexFilter(startTs, endTs, indexFilter.Bridge);
+            return new QueryIterator(bridge);
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
+    /// <summary>Create a live length iterator matching a compiled index filter.</summary>
+    public QueryLengthIterator QueryLengthIterWithIndexFilter(
+        long startTs,
+        long endTs,
+        CompiledIndexFilter indexFilter
+    )
+    {
+        CheckNotClosed();
+        if (indexFilter is null)
+        {
+            throw new ArgumentNullException(nameof(indexFilter));
+        }
+        try
+        {
+            var bridge = _bridge!.QueryLengthIterWithIndexFilter(
+                startTs,
+                endTs,
+                indexFilter.Bridge
+            );
+            return new QueryLengthIterator(bridge);
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
     private static Record ConvertRecord(uniffi.timslite.Record r)
     {
         return new Record(r.Timestamp, r.Data);

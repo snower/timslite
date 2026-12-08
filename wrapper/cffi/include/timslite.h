@@ -630,6 +630,34 @@ int tmsl_dataset_read_latest_with_index_data(void* dataset,
                                              char* err_buf, size_t err_buf_len);
 
 /**
+ * Compile a UTF-8 JSON index filter against a dataset.
+ *
+ * The JSON document is the shared wrapper index-filter grammar. Compilation is
+ * explicit and dataset-bound: the returned opaque filter records the dataset's
+ * index_data_size, so it can be reused across queries (and same-width datasets)
+ * without reparsing. The filter does not borrow the dataset; the caller owns it
+ * and must release it with tmsl_compiled_index_filter_free.
+ *
+ * @param dataset      Opaque dataset pointer.
+ * @param json         Pointer to UTF-8 JSON bytes; may be NULL only when json_len is 0.
+ * @param json_len     Byte count of the JSON document.
+ * @param err_buf      Buffer for error message.
+ * @param err_buf_len  Length of error buffer.
+ * @return Opaque compiled filter pointer, or NULL on invalid JSON, width, or input.
+ */
+void* tmsl_dataset_compile_index_filter(void* dataset, const char* json, size_t json_len,
+                                        char* err_buf, size_t err_buf_len);
+
+/**
+ * Release a compiled index filter returned by tmsl_dataset_compile_index_filter.
+ *
+ * Safe to call with NULL. Query iterators keep their own reference, so freeing
+ * the filter does not affect an iterator that has already been created.
+ * @param index_filter Opaque compiled filter pointer.
+ */
+void tmsl_compiled_index_filter_free(void* index_filter);
+
+/**
  * Query records in a time range.
  *
  * The iterator owns a snapshot of matching index entries captured at query
@@ -643,6 +671,26 @@ int tmsl_dataset_read_latest_with_index_data(void* dataset,
  */
 void* tmsl_dataset_query(void* dataset, int64_t start_ts, int64_t end_ts,
                          char* err_buf, size_t err_buf_len);
+
+/**
+ * Query records in a time range, keeping only entries whose index_data matches.
+ *
+ * Same projection, ordering and lazy-read contract as tmsl_dataset_query, but
+ * only matching entries are returned. The filter must have been compiled for
+ * this dataset's index_data_size; a width mismatch is an error even for an empty
+ * range. The iterator retains its own filter reference, so the caller may free
+ * the compiled filter right after this call returns.
+ * @param dataset      Opaque dataset pointer.
+ * @param start_ts     Start timestamp (inclusive).
+ * @param end_ts       End timestamp (inclusive).
+ * @param index_filter Opaque compiled filter from tmsl_dataset_compile_index_filter.
+ * @param err_buf      Buffer for error message.
+ * @param err_buf_len  Length of error buffer.
+ * @return Opaque iterator pointer, or NULL on error.
+ */
+void* tmsl_dataset_query_with_index_filter(void* dataset, int64_t start_ts, int64_t end_ts,
+                                           void* index_filter,
+                                           char* err_buf, size_t err_buf_len);
 
 /**
  * Get the next record from the iterator.
@@ -765,6 +813,28 @@ int tmsl_dataset_query_exist(void* dataset, int64_t start_ts, int64_t end_ts,
                              char* err_buf, size_t err_buf_len);
 
 /**
+ * Query existence for timestamps in [start_ts, end_ts], keeping only entries
+ * whose index_data matches.
+ *
+ * Uses the same bitmap layout as tmsl_dataset_query_exist: bit i still maps to
+ * start_ts + i; non-matching entries stay 0. A filter compiled for a different
+ * index_data_size is an error, even for an empty range.
+ * @param dataset      Opaque dataset pointer.
+ * @param start_ts     Start timestamp (inclusive).
+ * @param end_ts       End timestamp (inclusive).
+ * @param index_filter Opaque compiled filter from tmsl_dataset_compile_index_filter.
+ * @param out_bitmap   Output: pointer to bitmap data.
+ * @param out_bitmap_len Output: bitmap byte count.
+ * @param err_buf      Buffer for error message.
+ * @param err_buf_len  Length of error buffer.
+ * @return 0 on success, -1 on error.
+ */
+int tmsl_dataset_query_exist_with_index_filter(void* dataset, int64_t start_ts, int64_t end_ts,
+                                               void* index_filter,
+                                               unsigned char** out_bitmap, size_t* out_bitmap_len,
+                                               char* err_buf, size_t err_buf_len);
+
+/**
  * Read the logical data length for a timestamp.
  * The timestamp is exact; negative values are valid business timestamps.
  * @param dataset      Opaque dataset pointer.
@@ -800,6 +870,28 @@ int tmsl_dataset_query_length(void* dataset, int64_t start_ts, int64_t end_ts,
                               char* err_buf, size_t err_buf_len);
 
 /**
+ * Query record lengths in [start_ts, end_ts], keeping only entries whose
+ * index_data matches.
+ *
+ * Same result shape and ordering as tmsl_dataset_query_length. Only matching
+ * entries read record lengths. A filter compiled for a different
+ * index_data_size is an error, even for an empty range.
+ * @param dataset      Opaque dataset pointer.
+ * @param start_ts     Start timestamp (inclusive).
+ * @param end_ts       End timestamp (inclusive).
+ * @param index_filter Opaque compiled filter from tmsl_dataset_compile_index_filter.
+ * @param out_array    Output: pointer to TmslLengthEntry array.
+ * @param out_array_len Output: element count.
+ * @param err_buf      Buffer for error message.
+ * @param err_buf_len  Length of error buffer.
+ * @return 0 on success, -1 on error.
+ */
+int tmsl_dataset_query_length_with_index_filter(void* dataset, int64_t start_ts, int64_t end_ts,
+                                                void* index_filter,
+                                                TmslLengthEntry** out_array, size_t* out_array_len,
+                                                char* err_buf, size_t err_buf_len);
+
+/**
  * Create a query length iterator for lazy data length iteration.
  * @param dataset      Opaque dataset pointer.
  * @param start_ts     Start timestamp (inclusive).
@@ -810,6 +902,24 @@ int tmsl_dataset_query_length(void* dataset, int64_t start_ts, int64_t end_ts,
  */
 void* tmsl_dataset_query_length_iter(void* dataset, int64_t start_ts, int64_t end_ts,
                                      char* err_buf, size_t err_buf_len);
+
+/**
+ * Create a filtered lazy data length iterator.
+ *
+ * Same lifecycle and iteration contract as tmsl_dataset_query_length_iter, but
+ * only matching entries are yielded. The iterator retains its own filter
+ * reference, so the caller may free the compiled filter after this call.
+ * @param dataset      Opaque dataset pointer.
+ * @param start_ts     Start timestamp (inclusive).
+ * @param end_ts       End timestamp (inclusive).
+ * @param index_filter Opaque compiled filter from tmsl_dataset_compile_index_filter.
+ * @param err_buf      Buffer for error message.
+ * @param err_buf_len  Length of error buffer.
+ * @return Opaque iterator pointer, or NULL on error.
+ */
+void* tmsl_dataset_query_length_iter_with_index_filter(void* dataset, int64_t start_ts, int64_t end_ts,
+                                                       void* index_filter,
+                                                       char* err_buf, size_t err_buf_len);
 
 /**
  * Get next data length from query length iterator.

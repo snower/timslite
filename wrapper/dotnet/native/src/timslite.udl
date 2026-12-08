@@ -253,7 +253,22 @@ interface DatasetBridge {
     [Throws=TmslError]
     QueryLengthIteratorBridge query_length_iter(i64 start_ts, i64 end_ts);
     [Throws=TmslError]
+    CompiledIndexFilterBridge compile_index_filter(string json);
+    [Throws=TmslError]
+    sequence<Record> query_with_index_filter(i64 start_ts, i64 end_ts, CompiledIndexFilterBridge index_filter);
+    [Throws=TmslError]
+    sequence<u8> query_exist_with_index_filter(i64 start_ts, i64 end_ts, CompiledIndexFilterBridge index_filter);
+    [Throws=TmslError]
+    sequence<LengthEntry> query_length_with_index_filter(i64 start_ts, i64 end_ts, CompiledIndexFilterBridge index_filter);
+    [Throws=TmslError]
+    QueryIteratorBridge query_iter_with_index_filter(i64 start_ts, i64 end_ts, CompiledIndexFilterBridge index_filter);
+    [Throws=TmslError]
+    QueryLengthIteratorBridge query_length_iter_with_index_filter(i64 start_ts, i64 end_ts, CompiledIndexFilterBridge index_filter);
+    [Throws=TmslError]
     void flush();
+};
+
+interface CompiledIndexFilterBridge {
 };
 
 interface QueryIteratorBridge {

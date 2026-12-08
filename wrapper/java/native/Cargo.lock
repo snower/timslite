@@ -602,10 +602,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "timslite-index-filter-json"
+version = "0.1.8"
+dependencies = [
+ "timslite",
+]
+
+[[package]]
 name = "timslite-java"
 version = "0.1.8"
 dependencies = [
  "timslite",
+ "timslite-index-filter-json",
  "uniffi",
 ]
 

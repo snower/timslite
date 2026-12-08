@@ -5,6 +5,7 @@
 mod config;
 mod dataset;
 mod exceptions;
+mod index_filter;
 mod query;
 mod queue;
 mod store;
@@ -23,6 +24,7 @@ fn timslite(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<store::PyDataSetInspectResult>()?;
     m.add_class::<config::PyStoreConfig>()?;
     m.add_class::<dataset::PyDataset>()?;
+    m.add_class::<index_filter::PyCompiledIndexFilter>()?;
     m.add_class::<query::PyQueryIterator>()?;
     m.add_class::<queue::PyDatasetQueue>()?;
     m.add_class::<queue::PyDatasetQueueConsumer>()?;

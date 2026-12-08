@@ -94,6 +94,36 @@ mismatches raise `TmslInvalidDataError`. The write/append variants are
 `write_with_index_data`, `write_now_with_index_data`,
 `append_with_index_data` and `append_now_with_index_data`.
 
+### Filtered Queries
+
+Compile a reusable filter against the dataset's fixed-length index data and pass
+it to the filtered counterparts of the existing query methods:
+
+```python
+store.create_dataset("sensor", "waveform", index_data_size=8)
+ds = store.open_dataset("sensor", "waveform")
+ds.write_with_index_data(100, b"a", (1).to_bytes(8, "little"))
+ds.write_with_index_data(101, b"b", (2).to_bytes(8, "little"))
+
+# <Q0 = little-endian unsigned 64-bit integer at offset 0.
+compiled = ds.compile_index_filter({"<Q0": 1})
+
+assert ds.query_all_with_index_filter(100, 101, compiled) == [(100, b"a")]
+for ts, data in ds.query_with_index_filter(100, 101, compiled):
+    ...
+assert list(ds.query_length_with_index_filter(100, 101, compiled)) == [(100, 1)]
+assert ds.query_length_all_with_index_filter(100, 101, compiled) == [(100, 1)]
+assert ds.query_exist_with_index_filter(100, 101, compiled) == b"\x01"
+```
+
+Filters use native Python `dict`/`list` documents. Integers keep their exact
+`i64`/`u64` value (including `2**64 - 1`, which cannot be represented as a
+float); floats are finite `float` values. Booleans, other value types, cycles,
+non-finite floats and over-deep documents raise `TmslInvalidDataError` with a
+document path such as `$or[0]` or `<Q0`. A compiled filter is opaque and can be
+reused across queries; iterators keep their filter alive even if the Python
+object is released.
+
 ### Manual Background Tasks
 
 When `enable_background_thread=False`, the store does not spawn an internal

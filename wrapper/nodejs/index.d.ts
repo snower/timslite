@@ -116,6 +116,18 @@ export interface JournalIndexInfo {
   inBlockOffset: number
 }
 
+export type IndexFilterValue =
+  | number
+  | bigint
+  | IndexFilterValue[]
+  | IndexFilter
+
+export interface IndexFilter {
+  [key: string]: IndexFilterValue
+}
+
+export class CompiledIndexFilter {}
+
 export class Store {
   static open(dataDir: string, config?: StoreConfig): Store
   close(): void
@@ -159,6 +171,12 @@ export class Dataset {
   queryExist(startTs: number | bigint, endTs: number | bigint): Buffer
   queryLength(startTs: number | bigint, endTs: number | bigint): QueryLengthIterator
   queryLengthAll(startTs: number | bigint, endTs: number | bigint): Array<[bigint, number]>
+  compileIndexFilter(indexFilter: IndexFilter): CompiledIndexFilter
+  queryWithIndexFilter(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter): QueryIterator
+  queryAllWithIndexFilter(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter): Array<[bigint, Buffer]>
+  queryExistWithIndexFilter(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter): Buffer
+  queryLengthWithIndexFilter(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter): QueryLengthIterator
+  queryLengthAllWithIndexFilter(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter): Array<[bigint, number]>
   flush(): void
   close(): void
   inspect(): DataSetInspectResult

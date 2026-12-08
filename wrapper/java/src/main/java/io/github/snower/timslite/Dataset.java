@@ -3,6 +3,7 @@ package io.github.snower.timslite;
 import io.github.snower.timslite.errors.TmslException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 /**
  * A time-series dataset for reading, writing, appending, and querying records.
@@ -449,6 +450,167 @@ public final class Dataset implements AutoCloseable {
         } catch (io.github.snower.timslite.uniffi.TmslException e) {
             throw TmslException.fromUniFFI(e);
         }
+    }
+
+    /**
+     * Compiles an index filter against this dataset's immutable index-data
+     * width.
+     *
+     * <p>The map may contain nested {@link Map} objects and {@link java.util.List}
+     * or array operands. Numeric operands support {@link java.math.BigInteger}
+     * for the full signed/unsigned 64-bit range and preserve floating point
+     * token shape. Invalid types, non-finite numbers, out-of-range integers,
+     * cycles and excessive nesting are rejected with
+     * {@link io.github.snower.timslite.errors.InvalidDataException}.</p>
+     *
+     * @param indexFilter JSON-compatible filter document
+     * @return an opaque compiled filter that must be closed
+     * @throws io.github.snower.timslite.errors.InvalidDataException if the
+     *         filter document is invalid
+     * @throws TmslException if compilation fails
+     */
+    public CompiledIndexFilter compileIndexFilter(Map<String, ?> indexFilter) {
+        checkNotClosed();
+        String json = IndexFilterJson.toJson(indexFilter);
+        try {
+            io.github.snower.timslite.uniffi.CompiledIndexFilterBridge filterBridge =
+                    bridge.compileIndexFilter(json);
+            return new CompiledIndexFilter(filterBridge);
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
+     * Queries records in the given range that match a compiled index filter.
+     *
+     * @param startTs     start of range (inclusive)
+     * @param endTs       end of range (inclusive)
+     * @param indexFilter compiled filter bound to this dataset's index width
+     * @return list of matching records
+     * @throws TmslException if the query fails or the filter width differs
+     */
+    public List<Record> queryWithIndexFilter(long startTs, long endTs, CompiledIndexFilter indexFilter) {
+        checkNotClosed();
+        requireFilter(indexFilter);
+        try {
+            List<io.github.snower.timslite.uniffi.Record> kotlinRecords =
+                    bridge.queryWithIndexFilter(startTs, endTs, indexFilter.bridge());
+            List<Record> result = new ArrayList<>(kotlinRecords.size());
+            for (io.github.snower.timslite.uniffi.Record kotlinRecord : kotlinRecords) {
+                result.add(new Record(kotlinRecord));
+            }
+            return result;
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
+     * Returns a bitmap for records in the range that match a compiled index
+     * filter.
+     *
+     * @param startTs     start of range (inclusive)
+     * @param endTs       end of range (inclusive)
+     * @param indexFilter compiled filter bound to this dataset's index width
+     * @return bitmap bytes; each bit represents one timestamp from {@code startTs}
+     * @throws TmslException if the query fails or the filter width differs
+     */
+    public byte[] queryExistWithIndexFilter(long startTs, long endTs, CompiledIndexFilter indexFilter) {
+        checkNotClosed();
+        requireFilter(indexFilter);
+        try {
+            List<kotlin.UByte> kotlinResult =
+                    bridge.queryExistWithIndexFilter(startTs, endTs, indexFilter.bridge());
+            return KotlinConversions.fromUByteList(kotlinResult);
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
+     * Queries record lengths in the given range that match a compiled index
+     * filter.
+     *
+     * @param startTs     start of range (inclusive)
+     * @param endTs       end of range (inclusive)
+     * @param indexFilter compiled filter bound to this dataset's index width
+     * @return list of timestamp/length pairs
+     * @throws TmslException if the query fails or the filter width differs
+     */
+    public List<LengthEntry> queryLengthWithIndexFilter(long startTs, long endTs, CompiledIndexFilter indexFilter) {
+        checkNotClosed();
+        requireFilter(indexFilter);
+        try {
+            List<io.github.snower.timslite.uniffi.LengthEntry> kotlinEntries =
+                    bridge.queryLengthWithIndexFilter(startTs, endTs, indexFilter.bridge());
+            List<LengthEntry> result = new ArrayList<>(kotlinEntries.size());
+            for (io.github.snower.timslite.uniffi.LengthEntry kotlinEntry : kotlinEntries) {
+                result.add(new LengthEntry(kotlinEntry));
+            }
+            return result;
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
+     * Returns a lazy iterator over records in the range that match a compiled
+     * index filter.
+     *
+     * <p>The iterator keeps its own reference to the compiled filter, so the
+     * caller may close the filter handle after creating the iterator.</p>
+     *
+     * @param startTs     start of range (inclusive)
+     * @param endTs       end of range (inclusive)
+     * @param indexFilter compiled filter bound to this dataset's index width
+     * @return a query iterator
+     * @throws TmslException if the iterator cannot be created or the filter
+     *         width differs
+     */
+    public QueryIterator queryIterWithIndexFilter(long startTs, long endTs, CompiledIndexFilter indexFilter) {
+        checkNotClosed();
+        requireFilter(indexFilter);
+        try {
+            io.github.snower.timslite.uniffi.QueryIteratorBridge iterBridge =
+                    bridge.queryIterWithIndexFilter(startTs, endTs, indexFilter.bridge());
+            return new QueryIterator(iterBridge);
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
+     * Returns a lazy iterator over record lengths in the range that match a
+     * compiled index filter.
+     *
+     * <p>The iterator keeps its own reference to the compiled filter, so the
+     * caller may close the filter handle after creating the iterator.</p>
+     *
+     * @param startTs     start of range (inclusive)
+     * @param endTs       end of range (inclusive)
+     * @param indexFilter compiled filter bound to this dataset's index width
+     * @return a query length iterator
+     * @throws TmslException if the iterator cannot be created or the filter
+     *         width differs
+     */
+    public QueryLengthIterator queryLengthIterWithIndexFilter(long startTs, long endTs, CompiledIndexFilter indexFilter) {
+        checkNotClosed();
+        requireFilter(indexFilter);
+        try {
+            io.github.snower.timslite.uniffi.QueryLengthIteratorBridge iterBridge =
+                    bridge.queryLengthIterWithIndexFilter(startTs, endTs, indexFilter.bridge());
+            return new QueryLengthIterator(iterBridge);
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    private static void requireFilter(CompiledIndexFilter indexFilter) {
+        if (indexFilter == null) {
+            throw new IllegalArgumentException("index filter must not be null");
+        }
+        indexFilter.checkNotClosed();
     }
 
     /**

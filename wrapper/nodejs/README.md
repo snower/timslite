@@ -61,6 +61,19 @@ if (withIndex) {
 
 `readWithIndexData` and `readLatestWithIndexData` return `null` for missing records and keep the exact latest semantics. The ordinary `write`/`append`/`read`/`readLatest` methods are unchanged.
 
+Index filters compile once against the dataset's `indexDataSize` and can be reused by the filtered query variants:
+
+```js
+const filter = indexed.compileIndexFilter({ "<I0": 1n });
+
+const rows = indexed.queryAllWithIndexFilter(0n, 100n, filter);
+const bitmap = indexed.queryExistWithIndexFilter(0n, 100n, filter);
+const lengths = indexed.queryLengthAllWithIndexFilter(0n, 100n, filter);
+const iter = indexed.queryWithIndexFilter(0n, 100n, filter);
+```
+
+Filters use a plain object/array document. Integral `number`s must stay within `Number.MAX_SAFE_INTEGER`; use `bigint` for the full `i64`/`u64` range. Fractional finite numbers are treated as floats. Invalid values, array holes, cycles, and cross-width reuse throw `TMSL_INVALID_DATA`.
+
 Sparse datasets accept out-of-order `write()` calls and backfill the missing index entry, so historical points appear in later data and length queries. `createDataset(..., { indexReservedSize })` tunes the sparse index tail reservation in bytes; omit it for the core default (1024 sparse, 0 continuous), or pass an explicit `0` to disable reservation. Continuous index mode rejects a nonzero reservation.
 
 ## Development

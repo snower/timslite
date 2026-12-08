@@ -7,6 +7,7 @@ use pyo3::prelude::*;
 use std::sync::Arc;
 
 use crate::exceptions::wrap;
+use crate::index_filter::{convert_index_filter, PyCompiledIndexFilter};
 use crate::query::{PyQueryIterator, PyQueryLengthIterator};
 use crate::store::PyDataSetInspectResult;
 
@@ -261,6 +262,97 @@ impl PyDataset {
     /// Convenience wrapper: equivalent to list(dataset.query(...)).
     fn query_all(&mut self, start_ts: i64, end_ts: i64) -> PyResult<Vec<(i64, Vec<u8>)>> {
         wrap(self.inner.query(start_ts, end_ts))
+    }
+
+    /// Compile a reusable index filter against this dataset's index width.
+    ///
+    /// Args:
+    ///     index_filter: Nested ``dict``/``list`` document. Values may be
+    ///         ``int``, ``float``, ``dict`` or ``list``; booleans, cycles,
+    ///         non-finite floats, and over-deep documents are rejected.
+    ///
+    /// Returns:
+    ///     CompiledIndexFilter: Opaque filter reusable across query calls.
+    fn compile_index_filter(
+        &self,
+        index_filter: &Bound<'_, PyAny>,
+    ) -> PyResult<PyCompiledIndexFilter> {
+        let filter = convert_index_filter(index_filter)?;
+        let compiled = wrap(self.inner.compile_index_filter(&filter))?;
+        Ok(PyCompiledIndexFilter::new(compiled))
+    }
+
+    /// Filtered body query, returns a lazy iterator.
+    ///
+    /// Yields (timestamp: int, data: bytes) tuples matching ``index_filter``.
+    fn query_with_index_filter(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: PyRef<'_, PyCompiledIndexFilter>,
+    ) -> PyResult<PyQueryIterator> {
+        let iter = wrap(self.inner.query_iter_with_index_filter(
+            start_ts,
+            end_ts,
+            &index_filter.inner,
+        ))?;
+        Ok(PyQueryIterator::new(iter))
+    }
+
+    /// Filtered body query, collects all matching results into a list.
+    fn query_all_with_index_filter(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: PyRef<'_, PyCompiledIndexFilter>,
+    ) -> PyResult<Vec<(i64, Vec<u8>)>> {
+        wrap(
+            self.inner
+                .query_with_index_filter(start_ts, end_ts, &index_filter.inner),
+        )
+    }
+
+    /// Filtered existence bitmap query; bit i corresponds to start_ts + i.
+    fn query_exist_with_index_filter(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: PyRef<'_, PyCompiledIndexFilter>,
+    ) -> PyResult<Vec<u8>> {
+        wrap(
+            self.inner
+                .query_exist_with_index_filter(start_ts, end_ts, &index_filter.inner),
+        )
+    }
+
+    /// Filtered length query, returns a lazy iterator.
+    ///
+    /// Yields (timestamp: int, data_len: int) tuples matching ``index_filter``.
+    fn query_length_with_index_filter(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: PyRef<'_, PyCompiledIndexFilter>,
+    ) -> PyResult<PyQueryLengthIterator> {
+        let iter = wrap(self.inner.query_length_iter_with_index_filter(
+            start_ts,
+            end_ts,
+            &index_filter.inner,
+        ))?;
+        Ok(PyQueryLengthIterator::new(iter))
+    }
+
+    /// Filtered length query, collects all matching results into a list.
+    fn query_length_all_with_index_filter(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: PyRef<'_, PyCompiledIndexFilter>,
+    ) -> PyResult<Vec<(i64, u32)>> {
+        wrap(
+            self.inner
+                .query_length_with_index_filter(start_ts, end_ts, &index_filter.inner),
+        )
     }
 
     /// Flush pending data to disk.

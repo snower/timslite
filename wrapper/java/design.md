@@ -142,6 +142,8 @@ wrapper/java/
 │   ├── JournalQueue.java
 │   ├── JournalQueueConsumer.java
 │   ├── Record.java
+│   ├── RecordWithIndexData.java
+│   ├── CompiledIndexFilter.java
 │   ├── LengthEntry.java
 │   ├── InspectResult.java
 │   └── errors/
@@ -270,6 +272,13 @@ public final class Dataset implements AutoCloseable {
     public QueryLengthIterator queryLength(long startTs, long endTs);
     public List<LengthEntry> queryLengthAll(long startTs, long endTs);
 
+    public CompiledIndexFilter compileIndexFilter(Map<String, ?> indexFilter);
+    public List<Record> queryWithIndexFilter(long startTs, long endTs, CompiledIndexFilter indexFilter);
+    public byte[] queryExistWithIndexFilter(long startTs, long endTs, CompiledIndexFilter indexFilter);
+    public List<LengthEntry> queryLengthWithIndexFilter(long startTs, long endTs, CompiledIndexFilter indexFilter);
+    public QueryIterator queryIterWithIndexFilter(long startTs, long endTs, CompiledIndexFilter indexFilter);
+    public QueryLengthIterator queryLengthIterWithIndexFilter(long startTs, long endTs, CompiledIndexFilter indexFilter);
+
     public void flush();
     public InspectResult inspect();
     public void close();
@@ -308,6 +317,27 @@ public final class RecordWithIndexData {
 absence, deletion and retention rules as `Record`. Returned `byte[]` values
 must be owned by the caller; the facade defensively copies arrays at public
 boundaries unless tests prove a safe no-copy path.
+
+#### 5.4.1 Compiled index filters
+
+Index filtering is exposed additively through `compileIndexFilter` and five
+filtered query counterparts. Java accepts a `Map<String, ?>` document; values
+may be nested maps, lists or arrays, and numeric operands may be integer
+primitives, `BigInteger` (full `i64`/`u64` range), floating primitives or
+`BigDecimal`. The facade validates JSON compatibility, rejects cycles and
+excessive nesting, preserves integer exactness and keeps floating point token
+shape (an integral `Double`/`BigDecimal` is serialized as a floating token).
+It then passes private JSON to the UniFFI bridge, which calls the shared
+`timslite_index_filter_json::parse_index_filter` parser and the core compiler.
+No JSON is required from Java callers.
+
+`CompiledIndexFilter` is an opaque `AutoCloseable` value bound to the dataset's
+immutable index-data width. It can be reused across filtered queries and
+iterators; using it against a dataset with a different `indexDataSize` throws
+`InvalidDataException`. Queries never parse or recompile. Iterators clone the
+compiled filter at creation, so closing the filter handle after creating an
+iterator does not invalidate that iterator. Existing query signatures and
+result shapes are unchanged.
 
 ### 5.5 Query iterators
 
@@ -509,6 +539,7 @@ Test categories:
 | Lifecycle | create/open/drop/recreate datasets |
 | Dataset IO | write, append, delete, read, read latest, flush |
 | Query | iterator, queryAll, queryExist, readLength, queryLength |
+| Index filter | `u64::MAX` exactness, bitmap/body/length parity, invalid types, cross-width reuse, iterator lifetime |
 | Persistence | close/reopen and data survives |
 | Inspect | `DatasetInfo` and `DatasetState` nullability and numeric fields |
 | Queue | push, poll timeout, ack, retry config |

@@ -47,6 +47,7 @@ timslite
 ├── Store           # Main entry point, context manager
 ├── StoreConfig     # Configuration (kwargs-based, no builder)
 ├── Dataset         # Returned by store.open_dataset(), lock hidden
+├── CompiledIndexFilter  # Opaque, reusable compiled index filter
 ├── QueryIterator   # Lazy iterator for query results
 ├── DatasetQueue    # Push/poll/ack queue with consumer groups
 ├── DatasetQueueConsumer  # Consumer handle for polling
@@ -82,6 +83,7 @@ wrapper/python/
 │   ├── store.rs                # PyStore#[pyclass]
 │   ├── config.rs               # PyStoreConfig#[pyclass]
 │   ├── dataset.rs              # PyDataset#[pyclass]
+│   ├── index_filter.rs         # PyCompiledIndexFilter + dict/list conversion
 │   ├── query.rs                # PyQueryIterator[#pyclass]
 │   ├── queue.rs                # PyDatasetQueue + PyDatasetQueueConsumer #[pyclass]
 │   └── exceptions.rs           # Python exception types
@@ -350,6 +352,41 @@ class Dataset:
         Returns:
             List of (timestamp, data) tuples.
         """
+
+    def compile_index_filter(self, index_filter: dict) -> CompiledIndexFilter:
+        """Compile a reusable filter against this dataset's index width.
+
+        ``index_filter`` is a nested ``dict``/``list`` document using the core
+        query/field operator grammar. Integers map to exact ``i64``/``u64``
+        values, floats to finite ``f64`` values; booleans, invalid types,
+        cycles, non-finite floats and over-deep documents raise
+        ``TmslInvalidDataError`` with a document path.
+        """
+
+    def query_with_index_filter(
+        self, start_ts: int, end_ts: int, index_filter: CompiledIndexFilter
+    ) -> QueryIterator:
+        """Filtered counterpart of ``query``; remains a lazy iterator."""
+
+    def query_all_with_index_filter(
+        self, start_ts: int, end_ts: int, index_filter: CompiledIndexFilter
+    ) -> list[tuple[int, bytes]]:
+        """Filtered counterpart of ``query_all``; collects all results."""
+
+    def query_exist_with_index_filter(
+        self, start_ts: int, end_ts: int, index_filter: CompiledIndexFilter
+    ) -> bytes:
+        """Filtered existence bitmap; bit i corresponds to ``start_ts + i``."""
+
+    def query_length_with_index_filter(
+        self, start_ts: int, end_ts: int, index_filter: CompiledIndexFilter
+    ) -> QueryLengthIterator:
+        """Filtered counterpart of ``query_length``; remains a lazy iterator."""
+
+    def query_length_all_with_index_filter(
+        self, start_ts: int, end_ts: int, index_filter: CompiledIndexFilter
+    ) -> list[tuple[int, int]]:
+        """Filtered counterpart of ``query_length_all``; collects all results."""
 
     def flush(self) -> None:
         """Flush pending data to disk."""

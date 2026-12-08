@@ -3,6 +3,7 @@ use napi_derive::napi;
 use std::sync::Arc;
 
 use crate::errors;
+use crate::filter;
 use crate::store::InspectResult;
 use crate::types;
 
@@ -219,6 +220,106 @@ impl Dataset {
         let s = types::bigint_to_i64(&start_ts)?;
         let e = types::bigint_to_i64(&end_ts)?;
         let rows = errors::wrap(self.inner.query_length(s, e))?;
+        Ok(rows
+            .into_iter()
+            .map(|(ts, len)| (types::i64_to_bigint(ts), len))
+            .collect())
+    }
+
+    #[napi]
+    pub fn compile_index_filter(
+        &self,
+        index_filter: Unknown,
+    ) -> napi::Result<filter::CompiledIndexFilter> {
+        let document = filter::unknown_to_index_filter(&index_filter)?;
+        let compiled = errors::wrap(self.inner.compile_index_filter(&document))?;
+        Ok(filter::CompiledIndexFilter { inner: compiled })
+    }
+
+    #[napi]
+    pub fn query_with_index_filter(
+        &self,
+        start_ts: BigInt,
+        end_ts: BigInt,
+        index_filter: &filter::CompiledIndexFilter,
+    ) -> napi::Result<crate::query::QueryIterator> {
+        let s = types::bigint_to_i64(&start_ts)?;
+        let e = types::bigint_to_i64(&end_ts)?;
+        let iter = errors::wrap(self.inner.query_iter_with_index_filter(
+            s,
+            e,
+            &index_filter.inner,
+        ))?;
+        Ok(crate::query::QueryIterator::new(iter))
+    }
+
+    #[napi]
+    pub fn query_all_with_index_filter(
+        &self,
+        start_ts: BigInt,
+        end_ts: BigInt,
+        index_filter: &filter::CompiledIndexFilter,
+    ) -> napi::Result<Vec<(BigInt, Buffer)>> {
+        let s = types::bigint_to_i64(&start_ts)?;
+        let e = types::bigint_to_i64(&end_ts)?;
+        let rows = errors::wrap(
+            self.inner
+                .query_with_index_filter(s, e, &index_filter.inner),
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|(ts, data)| (types::i64_to_bigint(ts), types::vec_to_buffer(data)))
+            .collect())
+    }
+
+    #[napi]
+    pub fn query_exist_with_index_filter(
+        &self,
+        start_ts: BigInt,
+        end_ts: BigInt,
+        index_filter: &filter::CompiledIndexFilter,
+    ) -> napi::Result<Buffer> {
+        let s = types::bigint_to_i64(&start_ts)?;
+        let e = types::bigint_to_i64(&end_ts)?;
+        let bitmap = errors::wrap(self.inner.query_exist_with_index_filter(
+            s,
+            e,
+            &index_filter.inner,
+        ))?;
+        Ok(types::vec_to_buffer(bitmap))
+    }
+
+    #[napi]
+    pub fn query_length_with_index_filter(
+        &self,
+        start_ts: BigInt,
+        end_ts: BigInt,
+        index_filter: &filter::CompiledIndexFilter,
+    ) -> napi::Result<crate::query::QueryLengthIterator> {
+        let s = types::bigint_to_i64(&start_ts)?;
+        let e = types::bigint_to_i64(&end_ts)?;
+        let iter = errors::wrap(self.inner.query_length_iter_with_index_filter(
+            s,
+            e,
+            &index_filter.inner,
+        ))?;
+        Ok(crate::query::QueryLengthIterator::new(iter))
+    }
+
+    #[napi]
+    pub fn query_length_all_with_index_filter(
+        &self,
+        start_ts: BigInt,
+        end_ts: BigInt,
+        index_filter: &filter::CompiledIndexFilter,
+    ) -> napi::Result<Vec<(BigInt, u32)>> {
+        let s = types::bigint_to_i64(&start_ts)?;
+        let e = types::bigint_to_i64(&end_ts)?;
+        let rows = errors::wrap(self.inner.query_length_with_index_filter(
+            s,
+            e,
+            &index_filter.inner,
+        ))?;
         Ok(rows
             .into_iter()
             .map(|(ts, len)| (types::i64_to_bigint(ts), len))

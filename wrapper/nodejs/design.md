@@ -114,6 +114,7 @@ wrapper/nodejs/
 ```ts
 export class Store;
 export class Dataset;
+export class CompiledIndexFilter;
 export class QueryIterator implements Iterable<[bigint, Buffer]>;
 export class QueryLengthIterator implements Iterable<[bigint, number]>;
 export class DatasetQueue;
@@ -260,6 +261,13 @@ class Dataset {
   queryLength(startTs: number | bigint, endTs: number | bigint): QueryLengthIterator;
   queryLengthAll(startTs: number | bigint, endTs: number | bigint): Array<[bigint, number]>;
 
+  compileIndexFilter(indexFilter: IndexFilter): CompiledIndexFilter;
+  queryWithIndexFilter(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter): QueryIterator;
+  queryAllWithIndexFilter(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter): Array<[bigint, Buffer]>;
+  queryExistWithIndexFilter(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter): Buffer;
+  queryLengthWithIndexFilter(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter): QueryLengthIterator;
+  queryLengthAllWithIndexFilter(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter): Array<[bigint, number]>;
+
   flush(): void;
   close(): void;
   inspect(): DataSetInspectResult;
@@ -278,6 +286,19 @@ class Dataset {
 - `appendNow(data: Buffer): void` — Append to a record using the current Unix timestamp (seconds). Equivalent to `append(Math.floor(Date.now() / 1000), data)`.
 - `writeWithIndexData` / `writeNowWithIndexData` / `appendWithIndexData` / `appendNowWithIndexData` mirror the four write/append methods with an extra `indexData` Buffer. The length must equal the dataset's creation-time `indexDataSize` (an empty Buffer when `indexDataSize` is `0`), otherwise the call throws `TMSL_INVALID_DATA` before mutating data. Empty append keeps the existing no-op data/index semantics but still validates the length.
 - `readWithIndexData` / `readLatestWithIndexData` return `[bigint, Buffer, Buffer] | null`, where the third item is exactly `indexDataSize` bytes. Missing, deleted, expired, or absent-latest records return `null`; latest never falls back. Ordinary `read` / `readLatest` remain unchanged and do not copy the extension.
+
+#### 5.6.1 Index filters
+
+`compileIndexFilter(indexFilter)` converts a plain JavaScript object/array document and compiles it against the dataset's immutable `indexDataSize`, returning an opaque `CompiledIndexFilter`. The compiled value is reusable across queries on datasets with the same index width; a width mismatch throws `TMSL_INVALID_DATA` even for an empty range. A compiled filter is cloned into an iterator at creation time, so it stays valid after the caller drops the original object.
+
+Value conversion preserves 64-bit integers exactly:
+
+- safe integral `number`s (including `0` and negative values) become signed/unsigned integers;
+- fractional finite `number`s become floats;
+- `bigint` is required for integers outside `Number.MAX_SAFE_INTEGER`, and is range-checked against `i64`/`u64`;
+- `null`, `undefined`, booleans, strings, symbols, functions, `Date`/class instances, non-finite numbers, array holes, keys containing NUL bytes, collections beyond the core membership budget, cycles, excessive nesting, and malformed documents are rejected with `TMSL_INVALID_DATA`.
+
+The filtered counterparts keep the existing projections and timestamp types: `queryWithIndexFilter`/`queryLengthWithIndexFilter` return the same iterators as `query`/`queryLength`, while `queryAllWithIndexFilter`/`queryLengthAllWithIndexFilter` and `queryExistWithIndexFilter` return the same array/bitmap shapes as their unfiltered versions.
 
 ### 5.7 Query iterators
 

@@ -1548,3 +1548,409 @@ fn cffi_dataset_with_index_data_roundtrip_and_ownership() {
     close_dataset(dataset, &mut err);
     assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
 }
+
+// ─── Compiled index filters ────────────────────────────────────────────────
+
+fn index_filter_config(index_data_size: u32) -> TmslDatasetConfigFFI {
+    TmslDatasetConfigFFI {
+        version: 5,
+        data_segment_size: 1024 * 1024,
+        index_segment_size: 256 * 1024,
+        initial_data_segment_size: 1024 * 1024,
+        initial_index_segment_size: 256 * 1024,
+        retention_window: 0,
+        timestamp_units_per_seconds: 0,
+        compress_level: 6,
+        compress_type: 0,
+        index_continuous: 0,
+        enable_journal: 0,
+        index_data_size,
+    }
+}
+
+fn write_indexed(
+    dataset: *mut c_void,
+    ts: i64,
+    payload: &[u8],
+    index_data: &[u8],
+    err: &mut [c_char],
+) {
+    assert_eq!(
+        tmsl_dataset_write_with_index_data(
+            dataset,
+            ts,
+            payload.as_ptr(),
+            payload.len(),
+            index_data.as_ptr(),
+            index_data.len(),
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "write ts {ts} failed: {}",
+        error_text(err)
+    );
+}
+
+unsafe fn compile_json(dataset: *mut c_void, json: &[u8], err: &mut [c_char]) -> *mut c_void {
+    tmsl_dataset_compile_index_filter(
+        dataset,
+        json.as_ptr().cast::<c_char>(),
+        json.len(),
+        err.as_mut_ptr(),
+        err.len(),
+    )
+}
+
+#[test]
+fn cffi_compiled_index_filter_queries_and_lifetime() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let config = index_filter_config(8);
+    let dataset = create_dataset(
+        store,
+        &kind,
+        "index-filter",
+        &config,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+
+    // 8-byte index field equal to u64::MAX at ts 100 and 102, non-matching at 101.
+    write_indexed(dataset, 100, b"a", &u64::MAX.to_le_bytes(), &mut err);
+    write_indexed(dataset, 101, b"bb", &1u64.to_le_bytes(), &mut err);
+    write_indexed(dataset, 102, b"ccc", &u64::MAX.to_le_bytes(), &mut err);
+
+    let json = br#"{"<Q0":18446744073709551615}"#;
+    let filter = unsafe { compile_json(dataset, json, &mut err) };
+    assert!(!filter.is_null(), "compile failed: {}", error_text(&err));
+
+    let mut bitmap: *mut c_uchar = ptr::null_mut();
+    let mut bitmap_len = 0usize;
+    assert_eq!(
+        tmsl_dataset_query_exist_with_index_filter(
+            dataset,
+            100,
+            103,
+            filter,
+            &mut bitmap,
+            &mut bitmap_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "query_exist filter failed: {}",
+        error_text(&err)
+    );
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(bitmap, bitmap_len) },
+        &[0b0000_0101]
+    );
+    tmsl_data_free(bitmap.cast::<c_void>());
+
+    let mut lengths: *mut TmslLengthEntry = ptr::null_mut();
+    let mut length_count = 0usize;
+    assert_eq!(
+        tmsl_dataset_query_length_with_index_filter(
+            dataset,
+            100,
+            103,
+            filter,
+            &mut lengths,
+            &mut length_count,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "query_length filter failed: {}",
+        error_text(&err)
+    );
+    let mut length_rows = Vec::new();
+    for idx in 0..length_count {
+        let entry = unsafe { &*lengths.add(idx) };
+        length_rows.push((entry.timestamp, entry.data_len));
+    }
+    tmsl_data_free(lengths.cast::<c_void>());
+    assert_eq!(length_rows, vec![(100, 1u32), (102, 3u32)]);
+
+    let forward = tmsl_dataset_query_with_index_filter(
+        dataset,
+        100,
+        103,
+        filter,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert!(
+        !forward.is_null(),
+        "query filter failed: {}",
+        error_text(&err)
+    );
+    let reversed = tmsl_dataset_query_with_index_filter(
+        dataset,
+        100,
+        103,
+        filter,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert!(
+        !reversed.is_null(),
+        "query filter failed: {}",
+        error_text(&err)
+    );
+    let length_iter = tmsl_dataset_query_length_iter_with_index_filter(
+        dataset,
+        100,
+        103,
+        filter,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert!(
+        !length_iter.is_null(),
+        "length iter failed: {}",
+        error_text(&err)
+    );
+
+    // Iterators keep their own filter reference after the caller frees it.
+    tmsl_compiled_index_filter_free(filter);
+
+    let mut entries: *mut TmslDataEntry = ptr::null_mut();
+    let mut count = 0usize;
+    assert_eq!(
+        tmsl_iter_collect_all(
+            forward,
+            &mut entries,
+            &mut count,
+            err.as_mut_ptr(),
+            err.len()
+        ),
+        0,
+        "collect failed: {}",
+        error_text(&err)
+    );
+    let mut rows = Vec::new();
+    for idx in 0..count {
+        let entry = unsafe { &*entries.add(idx) };
+        rows.push((
+            entry.timestamp,
+            unsafe { std::slice::from_raw_parts(entry.data, entry.data_len) }.to_vec(),
+        ));
+    }
+    tmsl_data_entry_array_free(entries, count);
+    assert_eq!(rows, vec![(100, b"a".to_vec()), (102, b"ccc".to_vec())]);
+
+    // Reverse + skip operate on the match sequence: [102, 100].skip(1) => [100].
+    assert_eq!(
+        tmsl_iter_reverse(reversed, err.as_mut_ptr(), err.len()),
+        0,
+        "reverse failed: {}",
+        error_text(&err)
+    );
+    assert_eq!(
+        tmsl_iter_skip(reversed, 1, err.as_mut_ptr(), err.len()),
+        0,
+        "skip failed: {}",
+        error_text(&err)
+    );
+    entries = ptr::null_mut();
+    count = 0usize;
+    assert_eq!(
+        tmsl_iter_collect_all(
+            reversed,
+            &mut entries,
+            &mut count,
+            err.as_mut_ptr(),
+            err.len()
+        ),
+        0,
+        "collect reversed failed: {}",
+        error_text(&err)
+    );
+    rows.clear();
+    for idx in 0..count {
+        let entry = unsafe { &*entries.add(idx) };
+        rows.push((
+            entry.timestamp,
+            unsafe { std::slice::from_raw_parts(entry.data, entry.data_len) }.to_vec(),
+        ));
+    }
+    tmsl_data_entry_array_free(entries, count);
+    assert_eq!(rows, vec![(100, b"a".to_vec())]);
+
+    let mut length_rows = Vec::new();
+    loop {
+        let mut ts = 0i64;
+        let mut data_len = 0u32;
+        match tmsl_length_iter_next(
+            length_iter,
+            &mut ts,
+            &mut data_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ) {
+            0 => length_rows.push((ts, data_len)),
+            1 => break,
+            other => panic!("length_iter_next unexpected {other}: {}", error_text(&err)),
+        }
+    }
+    assert_eq!(length_rows, vec![(100, 1u32), (102, 3u32)]);
+    tmsl_length_iter_close(length_iter);
+
+    close_dataset(dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}
+
+#[test]
+fn cffi_compiled_index_filter_rejects_invalid_input_and_width_mismatch() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let config = index_filter_config(8);
+    let dataset = create_dataset(
+        store,
+        &kind,
+        "index-filter-invalid",
+        &config,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+
+    // Reject lengths that cannot be represented by a Rust slice.
+    let byte = b'{' as std::ffi::c_char;
+    let oversized = tmsl_dataset_compile_index_filter(
+        dataset,
+        &byte,
+        usize::MAX,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert!(oversized.is_null());
+
+    // NULL JSON with a nonzero length.
+    let mut filter =
+        tmsl_dataset_compile_index_filter(dataset, ptr::null(), 5, err.as_mut_ptr(), err.len());
+    assert!(filter.is_null(), "null JSON should fail");
+    assert!(
+        error_text(&err).contains("null"),
+        "err: {}",
+        error_text(&err)
+    );
+
+    // Malformed JSON.
+    filter = unsafe { compile_json(dataset, b"{not json", &mut err) };
+    assert!(filter.is_null(), "malformed JSON should fail");
+
+    // Invalid UTF-8.
+    filter = unsafe { compile_json(dataset, &[b'{', 0xff, b'}'], &mut err) };
+    assert!(filter.is_null(), "invalid UTF-8 should fail");
+    assert!(
+        error_text(&err).contains("UTF-8"),
+        "err: {}",
+        error_text(&err)
+    );
+
+    // Duplicate keys are rejected by the shared parser.
+    filter = unsafe { compile_json(dataset, br#"{"<Q0":1,"<Q0":2}"#, &mut err) };
+    assert!(filter.is_null(), "duplicate keys should fail");
+
+    // Unknown operator.
+    filter = unsafe { compile_json(dataset, br#"{"<Q0":{"$bogus":1}}"#, &mut err) };
+    assert!(filter.is_null(), "unknown operator should fail");
+
+    // Compile a valid 8-byte filter, then reuse it on a 4-byte dataset.
+    filter = unsafe { compile_json(dataset, br#"{"<Q0":1}"#, &mut err) };
+    assert!(!filter.is_null(), "compile failed: {}", error_text(&err));
+    let narrow = index_filter_config(4);
+    let narrow_dataset = create_dataset(
+        store,
+        &kind,
+        "index-filter-narrow",
+        &narrow,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(
+        !narrow_dataset.is_null(),
+        "create failed: {}",
+        error_text(&err)
+    );
+
+    let sentinel = 0xdead_beef as *mut c_uchar;
+    let mut bitmap = sentinel;
+    let mut bitmap_len = 99usize;
+    assert_eq!(
+        tmsl_dataset_query_exist_with_index_filter(
+            narrow_dataset,
+            0,
+            -1,
+            filter,
+            &mut bitmap,
+            &mut bitmap_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(
+        bitmap, sentinel,
+        "failed query must not publish partial output"
+    );
+    assert_eq!(
+        bitmap_len, 99,
+        "failed query must not publish partial output"
+    );
+    assert!(
+        error_text(&err).contains("does not match"),
+        "err: {}",
+        error_text(&err)
+    );
+
+    // NULL compiled filter is rejected without touching outputs.
+    bitmap = sentinel;
+    bitmap_len = 99;
+    assert_eq!(
+        tmsl_dataset_query_exist_with_index_filter(
+            dataset,
+            100,
+            103,
+            ptr::null_mut(),
+            &mut bitmap,
+            &mut bitmap_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(bitmap, sentinel);
+    assert_eq!(bitmap_len, 99);
+    assert!(
+        error_text(&err).contains("compiled index filter is null"),
+        "err: {}",
+        error_text(&err)
+    );
+
+    let mut array: *mut TmslLengthEntry = ptr::null_mut();
+    let mut array_len = 77usize;
+    assert_eq!(
+        tmsl_dataset_query_length_with_index_filter(
+            dataset,
+            100,
+            103,
+            ptr::null_mut(),
+            &mut array,
+            &mut array_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert!(array.is_null());
+    assert_eq!(array_len, 77);
+
+    tmsl_compiled_index_filter_free(ptr::null_mut());
+    tmsl_compiled_index_filter_free(filter);
+    close_dataset(narrow_dataset, &mut err);
+    close_dataset(dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}

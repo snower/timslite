@@ -21,6 +21,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 timslite = { path = "../../..", version = "=0.1.8" }
+timslite-index-filter-json = { path = "../../index-filter-json" }
 uniffi = { version = "0.31", features = ["cli"] }
 thiserror = "1"
 

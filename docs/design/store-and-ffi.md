@@ -154,11 +154,14 @@ C wrapper 继续向 C 侧暴露 opaque store/dataset 指针和 queue/consumer �
 - Dataset lifecycle: `tmsl_dataset_create`, `tmsl_dataset_create_with_config`, `tmsl_dataset_open`, `tmsl_dataset_open_by_identifier`, `tmsl_dataset_close`, `tmsl_dataset_drop`
 - Dataset operations: `tmsl_dataset_write`, `tmsl_dataset_append`, `tmsl_dataset_delete`, `tmsl_dataset_read`, `tmsl_dataset_read_latest`, `tmsl_dataset_query`
 - Lightweight reads: `tmsl_dataset_read_exist`, `tmsl_dataset_query_exist`, `tmsl_dataset_read_length`, `tmsl_dataset_query_length`, `tmsl_dataset_query_length_iter`
+- Index filtering: `tmsl_dataset_compile_index_filter`, `tmsl_compiled_index_filter_free`, filtered `tmsl_dataset_query_with_index_filter`, `tmsl_dataset_query_exist_with_index_filter`, `tmsl_dataset_query_length_with_index_filter`, `tmsl_dataset_query_length_iter_with_index_filter`
 - Queue: `tmsl_queue_open`, `tmsl_queue_close`, `tmsl_queue_consumer_open`, `tmsl_queue_consumer_open_with_config`, `tmsl_queue_consumer_drop`, `tmsl_queue_push`, `tmsl_queue_poll`, `tmsl_queue_ack`, `tmsl_queue_consumer_poll_callback`
 - Journal: `tmsl_journal_latest_sequence`, `tmsl_journal_read`, `tmsl_journal_query`, `tmsl_journal_queue_open`, `tmsl_journal_queue_poll`, `tmsl_journal_queue_ack`
 - Inspect/free helpers: `tmsl_store_inspect_dataset`, `tmsl_free_inspect_result`, `tmsl_data_free`, `tmsl_free_string_array`
 
 Buffers returned by read/query/queue/journal APIs are allocated by `timslitecffi` with `malloc` and must be released with `tmsl_data_free`. String arrays are released with `tmsl_free_string_array`.
+
+Compiled index filters are opaque values returned by `tmsl_dataset_compile_index_filter` from UTF-8 JSON and released with `tmsl_compiled_index_filter_free`; passing NULL or malformed input returns NULL and fills the error buffer. A compiled filter binds the compile-time `index_data_size` and may be reused across queries and same-width datasets, but a width mismatch returns `InvalidData` even for an empty range. Filtered query functions insert the filter pointer after `end_ts`; iterators retain their own filter reference so releasing the original after query creation is safe. Failed filtered queries publish no partial output buffers.
 
 ### 12.4 Example
 

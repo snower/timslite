@@ -20,6 +20,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 libc = "0.2"
 timslite = { path = "../..", version = "=0.1.8" }
+timslite-index-filter-json = { path = "../index-filter-json" }
 
 [dev-dependencies]
 tempfile = "3"
