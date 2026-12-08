@@ -193,6 +193,21 @@ Returns a reference to the store config.
 
 `DataSet` handles per-dataset read/write operations. It is `Clone` (backed by `Arc<Mutex<DataSetInner>>`).
 
+### Fixed-Length Index Data
+
+Use `DataSetConfigBuilder::index_data_size(N)` with `Store::create_dataset_with_config`. The size defaults to `0` and is immutable after creation.
+
+```rust
+fn write_with_index_data(&self, timestamp: i64, data: &[u8], index_data: &[u8]) -> Result<()>;
+fn write_now_with_index_data(&self, data: &[u8], index_data: &[u8]) -> Result<()>;
+fn append_with_index_data(&self, timestamp: i64, data: &[u8], index_data: &[u8]) -> Result<()>;
+fn append_now_with_index_data(&self, data: &[u8], index_data: &[u8]) -> Result<()>;
+fn read_with_index_data(&self, timestamp: i64) -> Result<Option<(i64, Vec<u8>, Vec<u8>)>>;
+fn read_latest_with_index_data(&self) -> Result<Option<(i64, Vec<u8>, Vec<u8>)>>;
+```
+
+The third field is exactly `N` bytes, without padding. A length mismatch returns `InvalidData`. See the [common contract](../SKILL.md#fixed-length-index-data).
+
 ### 2.1 Read Operations
 
 #### `DataSet::read(&mut self, timestamp: i64) -> Result<Option<(i64, Vec<u8>)>>`
@@ -572,6 +587,7 @@ let builder = DataSetConfigBuilder::new()
 - `index_segment_size(size: u64) -> Self`
 - `initial_data_segment_size(size: u64) -> Self`
 - `initial_index_segment_size(size: u64) -> Self`
+- `index_data_size(size: u32) -> Self`: Fixed custom bytes per index slot; default `0`, set at creation.
 - `index_reserved_size(size: u64) -> Self`: Create-time sparse tail reserve in bytes. Defaults to 1024 in sparse mode or 0 in continuous mode. Explicit 0 disables the reserve, not backfill; continuous mode rejects nonzero values.
 - `compress_level(level: u8) -> Self` — 0-9 (clamped)
 - `compress_type(compress_type: u8) -> Self` — 0=zstd, 1=deflate

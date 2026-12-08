@@ -186,6 +186,21 @@ StoreConfig config = StoreConfigBuilder.builder()
 
 ## 4. Dataset
 
+### Fixed-Length Index Data
+
+Build a config with `DatasetConfigBuilder.builder().indexDataSize(N).build()` and pass it through `CreateDatasetOptions`. Byte inputs are `byte[]`; timestamps are `long`.
+
+| `Dataset` method | Return |
+|---|---|
+| `writeWithIndexData(timestamp, data, indexData)` | `void` |
+| `writeNowWithIndexData(data, indexData)` | `void` |
+| `appendWithIndexData(timestamp, data, indexData)` | `void` |
+| `appendNowWithIndexData(data, indexData)` | `void` |
+| `readWithIndexData(timestamp)` | `RecordWithIndexData` or `null` |
+| `readLatestWithIndexData()` | `RecordWithIndexData` or `null` |
+
+The new type exposes `getTimestamp()`, `getData()`, and `getIndexData()`. See the [common contract](../SKILL.md#fixed-length-index-data).
+
 ### 4.1 Write Operations
 
 #### `dataset.write(long timestamp, byte[] data) -> void`
@@ -329,6 +344,7 @@ Use `DatasetConfigBuilder` to create a `DatasetConfig`:
 | `indexSegmentSize` | `long` | inherit | Max index segment file size |
 | `initialDataSegmentSize` | `long` | inherit | Initial data segment allocation |
 | `initialIndexSegmentSize` | `long` | inherit | Initial index segment allocation |
+| `indexDataSize` | `long` | 0 | Fixed custom bytes per index slot. |
 | `indexReservedSize` | `long` | 1024 bytes sparse / 0 continuous | Sparse tail reserve. Explicit 0 disables the reserve, not backfill; continuous mode rejects nonzero values. |
 | `compressLevel` | `byte` | inherit | Compression level (0-9) |
 | `compressType` | `byte` | auto | Compression type (auto-selected if not set) |

@@ -600,7 +600,22 @@ pub enum TmslError {
 
 ## 8. FFI (C ABI)
 
-The C header is at `include/timslite.h`. The library compiles as `cdylib` (`libtimslite.so` / `libtimslite.dylib` / `timslite.dll`).
+Use `wrapper/cffi/include/timslite.h`. Build the `timslitecffi` shared library with `cargo build --manifest-path wrapper/cffi/Cargo.toml --release`.
+
+### C ABI Fixed-Length Index Data
+
+Set `TmslDatasetConfigFFI.index_data_size` in the config passed to `tmsl_dataset_create_with_config`. Use the opaque dataset pointer returned by create or open. Each operation also takes final `err_buf` and `err_buf_len` arguments. Writes and appends return `0` on success and `-1` on error.
+
+| Function | Arguments after `dataset`, before the error buffer |
+|---|---|
+| `tmsl_dataset_write_with_index_data` | `timestamp, data, data_len, index_data, index_data_len` |
+| `tmsl_dataset_write_now_with_index_data` | `data, data_len, index_data, index_data_len` |
+| `tmsl_dataset_append_with_index_data` | `timestamp, data, data_len, index_data, index_data_len` |
+| `tmsl_dataset_append_now_with_index_data` | `data, data_len, index_data, index_data_len` |
+| `tmsl_dataset_read_with_index_data` | `timestamp, out_ts, out_data, out_data_len, out_index_data, out_index_data_len` |
+| `tmsl_dataset_read_latest_with_index_data` | `out_ts, out_data, out_data_len, out_index_data, out_index_data_len` |
+
+Reads return `0` when found, `1` when missing, deleted, or expired, and `-1` on error. Pass valid, separate output locations even for zero-length buffers. On `0`, release each non-null buffer independently with `tmsl_data_free(out_data)` and `tmsl_data_free(out_index_data)`; an empty buffer is returned as `NULL` with length `0`. A return of `1` or `-1` does not modify the result outputs or transfer ownership. See the [common contract](SKILL.md#fixed-length-index-data).
 
 ### 8.1 Core FFI Functions
 
@@ -673,10 +688,12 @@ typedef struct TmslDatasetConfigFFI {
     uint64_t initial_data_segment_size;
     uint64_t initial_index_segment_size;
     uint64_t retention_window;
+    uint64_t timestamp_units_per_seconds;
     uint8_t  compress_level;
     uint8_t  compress_type;
     uint8_t  index_continuous;
     uint8_t  enable_journal;
+    uint32_t index_data_size;
 } TmslDatasetConfigFFI;
 
 typedef struct TmslQueueConsumerConfigFFI {
@@ -689,10 +706,10 @@ typedef struct TmslQueueConsumerConfigFFI {
 ### 8.3 FFI Patterns
 
 All FFI functions follow these conventions:
-- Return `void*` (opaque pointer) or `int` (0=success, -1=error)
+- Store and dataset handles are opaque `void*` pointers. Point reads return `0` for found, `1` for missing, and `-1` for errors.
 - Error messages are written to a caller-provided `err_buf` of length `err_buf_len`
 - Iterators are created by query functions, advanced by `tmsl_iter_next`, freed by `tmsl_iter_free`
-- String outputs use `(char** out_str, size_t* out_len)` pattern; caller must free with `tmsl_free_string`
+- Free record byte outputs with `tmsl_data_free`. String-array outputs use `tmsl_free_string_array`.
 
 ---
 

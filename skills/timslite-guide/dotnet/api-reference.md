@@ -225,6 +225,21 @@ Returns the dataset's numeric identifier.
 
 Returns whether this dataset handle has been disposed.
 
+### Fixed-Length Index Data
+
+Set `CreateDatasetOptions.Config` to `new DatasetConfig { IndexDataSize = N }` when creating a dataset. Byte inputs are `byte[]`; timestamps are `long`.
+
+| `Dataset` method | Return |
+|---|---|
+| `WriteWithIndexData(timestamp, data, indexData)` | `void` |
+| `WriteNowWithIndexData(data, indexData)` | `void` |
+| `AppendWithIndexData(timestamp, data, indexData)` | `void` |
+| `AppendNowWithIndexData(data, indexData)` | `void` |
+| `ReadWithIndexData(timestamp)` | `RecordWithIndexData?` |
+| `ReadLatestWithIndexData()` | `RecordWithIndexData?` |
+
+The new type exposes `Timestamp`, `Data`, and `IndexData`. See the [common contract](../SKILL.md#fixed-length-index-data).
+
 ### 2.2 Write Operations
 
 #### `Dataset.Write(long timestamp, byte[] data)`
@@ -636,6 +651,8 @@ var config = new StoreConfig
 ```
 
 ### 9.2 DatasetConfig
+
+`IndexDataSize` (`uint?`) sets fixed custom bytes per index slot at creation; unset defaults to `0`.
 
 `IndexReservedSize` (`ulong?`) reserves sparse index tail bytes. Unset uses 1024 in sparse mode or 0 in continuous mode. Explicit 0 disables the reserve, not backfill. Continuous mode rejects nonzero values.
 

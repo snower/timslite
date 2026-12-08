@@ -98,7 +98,7 @@ Choose your language for detailed documentation, quick start guides, API referen
 
 ### C / C++
 
-Download prebuilt `libtimslite` from [GitHub Releases](https://github.com/snower/timslite/releases), or build from source: `cargo build --release`. Link against `libtimslite.so/.dylib/.dll` and include `include/timslite.h`.
+Build the `timslitecffi` shared library with `cargo build --manifest-path wrapper/cffi/Cargo.toml --release` and include `wrapper/cffi/include/timslite.h`.
 
 ## Configuration Defaults
 
@@ -132,10 +132,19 @@ Download prebuilt `libtimslite` from [GitHub Releases](https://github.com/snower
 | `compress_level` | from StoreConfig | Compression level (0-9) |
 | `compress_type` | from StoreConfig | 0=zstd, 1=deflate |
 | `index_continuous` | 0 (sparse) | 0=sparse, 1=continuous |
+| `index_data_size` | 0 | Fixed custom bytes per index slot; distinct from the sparse tail reserve. |
 | `index_reserved_size` | 1024 bytes sparse; 0 continuous | Sparse tail space reserved for backfill; explicit `0` disables the reserve, not backfill. Continuous mode requires `0`. |
 | `retention_window` | 0 (no limit) | Retention in timestamp units |
 | `timestamp_units_per_seconds` | 0 | Dataset timestamp units per Unix second; 0 keeps legacy latest-written-timestamp retention, nonzero enables wall-clock retention |
 | `enable_journal` | true | Whether to journal this dataset |
+
+## Fixed-Length Index Data
+
+Set `index_data_size` at dataset creation to store small, caller-encoded fields in each index slot. Explicit writes and appends require exactly that many index bytes (`0` accepts only an empty index byte sequence); a length mismatch fails before changing the record. Explicit writes and successful appends with a nonempty payload replace the index bytes. An append with an empty payload still validates the index byte length but does not modify the record. Ordinary write and append preserve existing bytes and zero-fill new records. Delete clears the bytes; a later reinsertion is a new record.
+
+Extended point reads return the payload and index bytes; they still read the payload and may decompress a block. They do not filter, and `query` does not filter on index data. Missing, deleted, or expired records return the language's usual empty result. Latest reads do not fall back to earlier records. Journal events do not include the custom bytes.
+
+Setup and signatures: [Rust](rust/api-reference.md#fixed-length-index-data), [Python](python/api-reference.md#fixed-length-index-data), [Node.js](nodejs/api-reference.md#fixed-length-index-data), [Java](java/api-reference.md#fixed-length-index-data), [.NET](dotnet/api-reference.md#fixed-length-index-data), [C ABI](api-reference.md#c-abi-fixed-length-index-data).
 
 ## Out-of-Order Writes
 

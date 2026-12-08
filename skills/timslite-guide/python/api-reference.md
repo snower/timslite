@@ -62,6 +62,7 @@ Creates a new dataset and returns a `Dataset` object. All configuration paramete
 - `index_continuous`: `False` = sparse mode, `True` = continuous mode
 - `initial_data_segment_size`: Initial data segment file size in bytes
 - `initial_index_segment_size`: Initial index segment file size in bytes
+- `index_data_size`: Fixed custom bytes per index slot; default `0`, set at creation.
 - `index_reserved_size`: Sparse tail reserve in bytes; `None` uses 1024 in sparse mode or 0 in continuous mode. Explicit 0 disables the reserve, not backfill. Continuous mode rejects nonzero values.
 - `enable_journal`: Whether to write journal entries for this dataset
 
@@ -149,6 +150,29 @@ Base directory path of this dataset.
 #### `ds.latest_timestamp -> Optional[int]`
 
 Property. Returns the `latest_written_timestamp` for this dataset, or `None` if the dataset is empty.
+
+### Fixed-Length Index Data
+
+Set `index_data_size` in `store.create_dataset(...)`; it defaults to `0`. Use `bytes` for both payload and index data.
+
+| `Dataset` method | Return |
+|---|---|
+| `write_with_index_data(timestamp, data, index_data)` | `None` |
+| `write_now_with_index_data(data, index_data)` | `None` |
+| `append_with_index_data(timestamp, data, index_data)` | `None` |
+| `append_now_with_index_data(data, index_data)` | `None` |
+| `read_with_index_data(timestamp)` | `tuple[int, bytes, bytes]` or `None` |
+| `read_latest_with_index_data()` | `tuple[int, bytes, bytes]` or `None` |
+
+```python
+store.create_dataset("events", "raw", index_data_size=2)
+ds = store.open_dataset("events", "raw")
+ds.write_with_index_data(100, b"start", b"OK")
+ds.append_with_index_data(100, b"!", b"UP")
+assert ds.read_latest_with_index_data() == (100, b"start!", b"UP")
+```
+
+See the [common contract](../SKILL.md#fixed-length-index-data).
 
 ### 3.2 Write Operations
 

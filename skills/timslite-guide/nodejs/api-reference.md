@@ -125,6 +125,21 @@ Manually triggers background tasks (flush, idle-close, cache eviction, retention
 
 ## 3. Dataset
 
+### Fixed-Length Index Data
+
+Set `indexDataSize` in `store.createDataset(name, type, options)`. The new timestamp-taking methods require `bigint`; byte inputs accept `Buffer` or `Uint8Array`.
+
+| `Dataset` method | Return |
+|---|---|
+| `writeWithIndexData(timestamp, data, indexData)` | `void` |
+| `writeNowWithIndexData(data, indexData)` | `void` |
+| `appendWithIndexData(timestamp, data, indexData)` | `void` |
+| `appendNowWithIndexData(data, indexData)` | `void` |
+| `readWithIndexData(timestamp)` | `[bigint, Buffer, Buffer]` or `null` |
+| `readLatestWithIndexData()` | `[bigint, Buffer, Buffer]` or `null` |
+
+See the [common contract](../SKILL.md#fixed-length-index-data).
+
 ### 3.1 Write Operations
 
 #### `dataset.write(ts: bigint, data: Uint8Array): void`
@@ -508,6 +523,7 @@ Closes the journal consumer handle.
   compressLevel?: number,
   compressType?: 0 | 1,             // 0=deflate, 1=zstd
   indexContinuous?: boolean,        // false=sparse, true=continuous (default: false)
+  indexDataSize?: number, // fixed custom bytes per index slot, default 0
   indexReservedSize?: number | bigint, // bytes: default 1024 sparse / 0 continuous; explicit 0 disables reserve only; continuous requires 0
   retentionWindow?: number | bigint, // 0=unlimited
   enableJournal?: boolean,          // default: false

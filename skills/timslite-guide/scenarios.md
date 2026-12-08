@@ -614,45 +614,56 @@ int main() {
     void* store = tmsl_store_open("/data/timslite", err, sizeof(err));
     if (!store) { fprintf(stderr, "Open failed: %s\n", err); return 1; }
 
-    // Create dataset
-    if (tmsl_dataset_create(store, "sensors", "temp",
-            67108864, 4194304, 6, 0, 0, err, sizeof(err)) != 0) {
+    TmslDatasetConfigFFI config = {
+        .version = TMSL_DATASET_CONFIG_FFI_VERSION,
+        .data_segment_size = 64 * 1024 * 1024,
+        .index_segment_size = 4 * 1024 * 1024,
+        .initial_data_segment_size = 256 * 1024,
+        .initial_index_segment_size = 4 * 1024,
+        .compress_level = 6,
+        .index_data_size = 2,
+    };
+    void* dataset = tmsl_dataset_create_with_config(
+        store, "sensors", "temp", &config, err, sizeof(err));
+    if (!dataset) {
         fprintf(stderr, "Create failed: %s\n", err); return 1;
-    }
-
-    // Open dataset
-    uint64_t handle = 0;
-    if (tmsl_dataset_open(store, "sensors", "temp", &handle, err, sizeof(err)) != 0) {
-        fprintf(stderr, "Open failed: %s\n", err); return 1;
     }
 
     // Write a record
     const char* data = "temperature=23.5";
-    if (tmsl_dataset_write(store, handle, 1, (const uint8_t*)data, strlen(data),
-                           err, sizeof(err)) != 0) {
+    const uint8_t index_data[] = { 'O', 'K' };
+    if (tmsl_dataset_write_with_index_data(dataset, 1,
+            (const uint8_t*)data, strlen(data), index_data, sizeof(index_data),
+            err, sizeof(err)) != 0) {
         fprintf(stderr, "Write failed: %s\n", err); return 1;
     }
 
     // Read a record
     uint8_t* out_data = NULL;
     size_t out_len = 0;
+    uint8_t* out_index_data = NULL;
+    size_t out_index_len = 0;
     int64_t out_ts = 0;
-    int found = tmsl_dataset_read(store, handle, 1,
-                                  &out_ts, &out_data, &out_len,
-                                  err, sizeof(err));
-    if (found == 1) {
-        printf("Read: ts=%lld, data=%.*s\n", (long long)out_ts, (int)out_len, out_data);
-        tmsl_free_string(out_data, out_len);
+    int status = tmsl_dataset_read_with_index_data(dataset, 1,
+        &out_ts, &out_data, &out_len, &out_index_data, &out_index_len,
+        err, sizeof(err));
+    if (status == 0) {
+        printf("Read: ts=%lld, data=%.*s\n", (long long)out_ts, (int)out_len, (const char*)out_data);
+        printf("Index data: %.*s\n", (int)out_index_len, (const char*)out_index_data);
+        tmsl_data_free(out_data);
+        tmsl_data_free(out_index_data);
+    } else if (status < 0) {
+        fprintf(stderr, "Read failed: %s\n", err);
     }
 
-    // Close store
+    tmsl_dataset_close(dataset, err, sizeof(err));
     tmsl_store_close(store, err, sizeof(err));
-    return 0;
+    return status != 0;
 }
 ```
 
 **FFI conventions**:
-- Return `void*` for opaque handles, `int` (0=success, -1=error) for operations
+- Store and dataset handles are opaque pointers. Point reads return `0` for found, `1` for missing, and `-1` for errors.
 - Error messages go to caller-provided `err_buf`
-- String outputs must be freed with `tmsl_free_string`
+- Free record byte buffers with `tmsl_data_free`. See [extended C point reads](api-reference.md#c-abi-fixed-length-index-data) for dual-buffer ownership.
 - Iterators: create with `tmsl_dataset_query`, advance with `tmsl_iter_next`, free with `tmsl_iter_free`
