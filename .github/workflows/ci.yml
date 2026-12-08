@@ -46,6 +46,7 @@ jobs:
         run: |
           cargo bench --bench bench_single
           cargo bench --bench bench_multi
+          cargo bench --bench bench_disorder_writing
 
   coverage:
     name: Code Coverage
