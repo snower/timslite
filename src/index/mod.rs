@@ -53,6 +53,8 @@ pub struct TimeIndex {
     pub entry_stride: usize,
     index_reserved_size: u64,
     dirty_sink: Option<SegmentDirtySink>,
+    #[cfg(test)]
+    cursor_lookups: usize,
 }
 
 impl TimeIndex {
@@ -129,27 +131,6 @@ impl TimeIndex {
 
     fn cursor_slot_matches(seg: &IndexSegment, cursor: &IndexEntryPosition) -> bool {
         seg.read_timestamp_at_index(cursor.entry_index) == Some(cursor.timestamp)
-    }
-
-    fn validate_sparse_cursor(
-        &mut self,
-        cursor: Option<IndexEntryPosition>,
-    ) -> Result<Option<IndexEntryPosition>> {
-        let Some(position) = cursor else {
-            return Ok(None);
-        };
-        if self.index_continuous {
-            return Ok(cursor);
-        }
-        if !self
-            .index_segments
-            .contains_key(&position.segment_start_timestamp)
-        {
-            return Ok(None);
-        }
-        let seg = self.open_index_segment(position.segment_start_timestamp)?;
-        seg.ensure_open()?;
-        Ok(Self::cursor_slot_matches(seg, &position).then_some(position))
     }
 
     fn segment_timestamp_range(entry: &IndexSegmentEntryState) -> Option<(i64, i64)> {
@@ -234,20 +215,29 @@ impl TimeIndex {
             .max()
     }
 
-    fn open_index_segment(&mut self, start_timestamp: i64) -> Result<&mut IndexSegment> {
+    fn try_open_index_segment(
+        &mut self,
+        start_timestamp: i64,
+    ) -> Result<Option<&mut IndexSegment>> {
+        #[cfg(test)]
+        {
+            self.cursor_lookups += 1;
+        }
         match self.index_segments.entry(start_timestamp) {
-            Entry::Occupied(entry) => Self::open_occupied_index_segment(
+            Entry::Occupied(entry) => Ok(Some(Self::open_occupied_index_segment(
                 entry,
                 self.segment_size,
                 self.index_data_size,
                 self.dirty_sink.clone(),
                 self.index_continuous,
-            ),
-            Entry::Vacant(_) => Err(TmslError::NotFound(format!(
-                "no index segment at {}",
-                start_timestamp
-            ))),
+            )?)),
+            Entry::Vacant(_) => Ok(None),
         }
+    }
+
+    fn open_index_segment(&mut self, start_timestamp: i64) -> Result<&mut IndexSegment> {
+        self.try_open_index_segment(start_timestamp)?
+            .ok_or_else(|| TmslError::NotFound(format!("no index segment at {}", start_timestamp)))
     }
 
     fn open_occupied_index_segment(
@@ -391,6 +381,8 @@ impl TimeIndex {
             entry_stride,
             index_reserved_size: 0,
             dirty_sink: None,
+            #[cfg(test)]
+            cursor_lookups: 0,
         })
     }
 
@@ -1314,31 +1306,50 @@ impl TimeIndex {
         }
 
         let ic = self.index_continuous;
-        let cursor = self.validate_sparse_cursor(cursor)?;
-        let mut key = match cursor {
-            Some(cursor)
-                if self
-                    .index_segments
-                    .contains_key(&cursor.segment_start_timestamp) =>
-            {
-                Some(cursor.segment_start_timestamp)
-            }
-            Some(cursor) => self.next_segment_key_after(cursor.segment_start_timestamp),
-            None => self.first_segment_key_for_range(start_ts, end_ts),
-        };
+        let mut cursor = cursor;
+        let mut key = cursor
+            .as_ref()
+            .map(|cursor| cursor.segment_start_timestamp)
+            .or_else(|| self.first_segment_key_for_range(start_ts, end_ts));
 
         while let Some(segment_start_timestamp) = key {
             if segment_start_timestamp > end_ts {
                 return Ok(None);
             }
 
-            let next_key = self.next_segment_key_after(segment_start_timestamp);
-
-            let seg = self.open_index_segment(segment_start_timestamp)?;
+            let position = cursor.take();
+            let seg = match self.try_open_index_segment(segment_start_timestamp)? {
+                Some(seg) => seg,
+                None if position.is_some() => {
+                    key = if ic {
+                        self.next_segment_key_after(segment_start_timestamp)
+                    } else {
+                        self.first_segment_key_for_range(start_ts, end_ts)
+                    };
+                    continue;
+                }
+                None => {
+                    return Err(TmslError::NotFound(format!(
+                        "no index segment at {}",
+                        segment_start_timestamp
+                    )));
+                }
+            };
             seg.ensure_open()?;
-            let after_cursor_index = cursor
-                .filter(|cursor| cursor.segment_start_timestamp == segment_start_timestamp)
-                .and_then(|cursor| cursor.entry_index.checked_add(1));
+
+            if !ic
+                && position
+                    .as_ref()
+                    .is_some_and(|position| !Self::cursor_slot_matches(seg, position))
+            {
+                key = self.first_segment_key_for_range(start_ts, end_ts);
+                continue;
+            }
+
+            let after_cursor_index = position
+                .as_ref()
+                .filter(|position| position.segment_start_timestamp == segment_start_timestamp)
+                .and_then(|position| position.entry_index.checked_add(1));
             let lower_bound = seg.lower_bound_cs(start_ts, ic);
             let start_index =
                 after_cursor_index.map_or(lower_bound, |index| index.max(lower_bound));
@@ -1361,7 +1372,7 @@ impl TimeIndex {
                 )));
             }
 
-            key = next_key;
+            key = self.next_segment_key_after(segment_start_timestamp);
         }
 
         Ok(None)
@@ -1378,37 +1389,56 @@ impl TimeIndex {
         }
 
         let ic = self.index_continuous;
-        let cursor = self.validate_sparse_cursor(cursor)?;
-        let mut key = match cursor {
-            Some(cursor)
-                if self
-                    .index_segments
-                    .contains_key(&cursor.segment_start_timestamp) =>
-            {
-                Some(cursor.segment_start_timestamp)
-            }
-            Some(cursor) => self.previous_segment_key_before(cursor.segment_start_timestamp),
-            None => self.last_segment_key_for_range(start_ts, end_ts),
-        };
+        let mut cursor = cursor;
+        let mut key = cursor
+            .as_ref()
+            .map(|cursor| cursor.segment_start_timestamp)
+            .or_else(|| self.last_segment_key_for_range(start_ts, end_ts));
 
         while let Some(segment_start_timestamp) = key {
-            let previous_key = self.previous_segment_key_before(segment_start_timestamp);
-
-            let seg = self.open_index_segment(segment_start_timestamp)?;
+            let position = cursor.take();
+            let seg = match self.try_open_index_segment(segment_start_timestamp)? {
+                Some(seg) => seg,
+                None if position.is_some() => {
+                    key = if ic {
+                        self.previous_segment_key_before(segment_start_timestamp)
+                    } else {
+                        self.last_segment_key_for_range(start_ts, end_ts)
+                    };
+                    continue;
+                }
+                None => {
+                    return Err(TmslError::NotFound(format!(
+                        "no index segment at {}",
+                        segment_start_timestamp
+                    )));
+                }
+            };
             seg.ensure_open()?;
-            let before_cursor_index = cursor
-                .filter(|cursor| cursor.segment_start_timestamp == segment_start_timestamp)
-                .and_then(|cursor| cursor.entry_index.checked_sub(1));
+
+            if !ic
+                && position
+                    .as_ref()
+                    .is_some_and(|position| !Self::cursor_slot_matches(seg, position))
+            {
+                key = self.last_segment_key_for_range(start_ts, end_ts);
+                continue;
+            }
+
+            let before_cursor_index = position
+                .as_ref()
+                .filter(|position| position.segment_start_timestamp == segment_start_timestamp)
+                .and_then(|position| position.entry_index.checked_sub(1));
             let lower_bound = seg.lower_bound_cs(start_ts, ic);
             let upper_bound = seg.upper_bound_cs(end_ts, ic);
             if lower_bound >= upper_bound {
-                key = previous_key;
+                key = self.previous_segment_key_before(segment_start_timestamp);
                 continue;
             }
             let last_index =
                 before_cursor_index.map_or(upper_bound - 1, |index| index.min(upper_bound - 1));
             if last_index < lower_bound {
-                key = previous_key;
+                key = self.previous_segment_key_before(segment_start_timestamp);
                 continue;
             }
 
@@ -1430,7 +1460,7 @@ impl TimeIndex {
                 )));
             }
 
-            key = previous_key;
+            key = self.previous_segment_key_before(segment_start_timestamp);
         }
 
         Ok(None)
@@ -1632,6 +1662,8 @@ impl TimeIndex {
             entry_stride,
             index_reserved_size: 0,
             dirty_sink: None,
+            #[cfg(test)]
+            cursor_lookups: 0,
         })
     }
 }
@@ -2902,5 +2934,59 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(found.timestamp, 101);
+    }
+
+    #[test]
+    fn test_cursor_same_segment_forward_uses_single_segment_lookup() {
+        let sub = fresh_subdir("cursor_single_lookup_forward");
+        let size = segment_capacity_size(8);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [50, 100, 200, 300] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+
+        let (position, entry) = idx
+            .next_query_entry_at_or_after(100, 400, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.timestamp, 100);
+
+        idx.cursor_lookups = 0;
+        let (_, found) = idx
+            .next_query_entry_at_or_after(101, 400, Some(position))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.timestamp, 200);
+        assert_eq!(
+            idx.cursor_lookups, 1,
+            "steady same-segment forward advance must use one segment-map access"
+        );
+    }
+
+    #[test]
+    fn test_cursor_same_segment_reverse_uses_single_segment_lookup() {
+        let sub = fresh_subdir("cursor_single_lookup_reverse");
+        let size = segment_capacity_size(8);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [50, 100, 200, 300] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+
+        let (position, entry) = idx
+            .next_query_entry_at_or_before(0, 300, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.timestamp, 300);
+
+        idx.cursor_lookups = 0;
+        let (_, found) = idx
+            .next_query_entry_at_or_before(0, 299, Some(position))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.timestamp, 200);
+        assert_eq!(
+            idx.cursor_lookups, 1,
+            "steady same-segment reverse advance must use one segment-map access"
+        );
     }
 }
