@@ -58,6 +58,50 @@ impl Dataset {
     }
 
     #[napi]
+    pub fn write_with_index_data(
+        &self,
+        timestamp: BigInt,
+        data: Buffer,
+        index_data: Buffer,
+    ) -> napi::Result<()> {
+        if self.read_only {
+            return Err(errors::invalid_data("dataset is read-only"));
+        }
+        let ts = types::bigint_to_i64(&timestamp)?;
+        errors::wrap(self.inner.write_with_index_data(ts, &data, &index_data))
+    }
+
+    #[napi]
+    pub fn write_now_with_index_data(&self, data: Buffer, index_data: Buffer) -> napi::Result<()> {
+        if self.read_only {
+            return Err(errors::invalid_data("dataset is read-only"));
+        }
+        errors::wrap(self.inner.write_now_with_index_data(&data, &index_data))
+    }
+
+    #[napi]
+    pub fn append_with_index_data(
+        &self,
+        timestamp: BigInt,
+        data: Buffer,
+        index_data: Buffer,
+    ) -> napi::Result<()> {
+        if self.read_only {
+            return Err(errors::invalid_data("dataset is read-only"));
+        }
+        let ts = types::bigint_to_i64(&timestamp)?;
+        errors::wrap(self.inner.append_with_index_data(ts, &data, &index_data))
+    }
+
+    #[napi]
+    pub fn append_now_with_index_data(&self, data: Buffer, index_data: Buffer) -> napi::Result<()> {
+        if self.read_only {
+            return Err(errors::invalid_data("dataset is read-only"));
+        }
+        errors::wrap(self.inner.append_now_with_index_data(&data, &index_data))
+    }
+
+    #[napi]
     pub fn delete(&self, timestamp: BigInt) -> napi::Result<()> {
         if self.read_only {
             return Err(errors::invalid_data("dataset is read-only"));
@@ -77,6 +121,34 @@ impl Dataset {
     pub fn read_latest(&self) -> napi::Result<Option<(BigInt, Buffer)>> {
         let result = errors::wrap(self.inner.read_latest())?;
         Ok(result.map(|(ts, data)| (types::i64_to_bigint(ts), types::vec_to_buffer(data))))
+    }
+
+    #[napi]
+    pub fn read_with_index_data(
+        &self,
+        timestamp: BigInt,
+    ) -> napi::Result<Option<(BigInt, Buffer, Buffer)>> {
+        let ts = types::bigint_to_i64(&timestamp)?;
+        let result = errors::wrap(self.inner.read_with_index_data(ts))?;
+        Ok(result.map(|(ts, data, index_data)| {
+            (
+                types::i64_to_bigint(ts),
+                types::vec_to_buffer(data),
+                types::vec_to_buffer(index_data),
+            )
+        }))
+    }
+
+    #[napi]
+    pub fn read_latest_with_index_data(&self) -> napi::Result<Option<(BigInt, Buffer, Buffer)>> {
+        let result = errors::wrap(self.inner.read_latest_with_index_data())?;
+        Ok(result.map(|(ts, data, index_data)| {
+            (
+                types::i64_to_bigint(ts),
+                types::vec_to_buffer(data),
+                types::vec_to_buffer(index_data),
+            )
+        }))
     }
 
     #[napi]

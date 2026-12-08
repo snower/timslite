@@ -46,6 +46,21 @@ store.close();
 
 Timestamps are exposed as `bigint` to preserve the Rust `i64` timestamp range.
 
+Fixed-length index data can be written on datasets created with `indexDataSize`. The `indexData` Buffer must match that length exactly:
+
+```js
+const indexed = store.createDataset("metrics-indexed", "cpu", { indexDataSize: 4 });
+indexed.writeWithIndexData(10n, Buffer.from("payload"), Buffer.from([1, 2, 3, 4]));
+
+const withIndex = indexed.readWithIndexData(10n);
+if (withIndex) {
+  const [timestamp, data, indexData] = withIndex;
+  console.log(timestamp, data.toString(), indexData);
+}
+```
+
+`readWithIndexData` and `readLatestWithIndexData` return `null` for missing records and keep the exact latest semantics. The ordinary `write`/`append`/`read`/`readLatest` methods are unchanged.
+
 Sparse datasets accept out-of-order `write()` calls and backfill the missing index entry, so historical points appear in later data and length queries. `createDataset(..., { indexReservedSize })` tunes the sparse index tail reservation in bytes; omit it for the core default (1024 sparse, 0 continuous), or pass an explicit `0` to disable reservation. Continuous index mode rejects a nonzero reservation.
 
 ## Development

@@ -11,7 +11,7 @@ pub use bridge::{
     DataSetInfo, DataSetInspectResult, DataSetState, DatasetBridge, JournalQueueBridge,
     JournalQueueConsumerBridge, JournalRecord, LengthEntry, QueueBridge, QueueConsumerInfo,
     QueueConsumerInspectResult, QueueConsumerPendingEntry, QueueConsumerState, Record,
-    StoreBridge, TickResult,
+    RecordWithIndexData, StoreBridge, TickResult,
 };
 pub use config::{
     CreateDatasetOptions, DatasetConfig, QueueConsumerConfig, QueueConsumerOptions, StoreConfig,

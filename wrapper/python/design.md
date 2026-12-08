@@ -286,6 +286,48 @@ class Dataset:
             TmslInvalidDataError: if append would exceed max record size.
         """
 
+    def write_with_index_data(
+        self, timestamp: int, data: bytes, index_data: bytes
+    ) -> None:
+        """Write a record with explicit fixed-length index data.
+
+        Args:
+            timestamp: Exact signed business timestamp.
+            data: Payload bytes.
+            index_data: Exactly ``index_data_size`` bytes configured at creation.
+
+        Raises:
+            TmslInvalidDataError: index data length mismatch or oversized record.
+        """
+
+    def write_now_with_index_data(self, data: bytes, index_data: bytes) -> None:
+        """Write with index data using the current Unix timestamp (seconds)."""
+
+    def append_with_index_data(
+        self, timestamp: int, data: bytes, index_data: bytes
+    ) -> None:
+        """Append bytes with explicit index data, replacing it on a tail append.
+
+        Raises:
+            TmslInvalidDataError: index data length mismatch or oversized record.
+        """
+
+    def append_now_with_index_data(self, data: bytes, index_data: bytes) -> None:
+        """Append with index data using the current Unix timestamp (seconds)."""
+
+    def read_with_index_data(
+        self, timestamp: int
+    ) -> tuple[int, bytes, bytes] | None:
+        """Read a record and its fixed-length index data.
+
+        Returns ``(timestamp, data, index_data)`` where ``index_data`` is
+        exactly ``index_data_size`` bytes, or ``None`` when absent, deleted,
+        or expired.
+        """
+
+    def read_latest_with_index_data(self) -> tuple[int, bytes, bytes] | None:
+        """Read the latest written timestamp with index data, without fallback."""
+
     def query(self, start_ts: int, end_ts: int) -> QueryIterator:
         """Query records in [start_ts, end_ts], returns a lazy iterator.
 

@@ -68,6 +68,34 @@ bytes. Leaving it unset uses the core defaults (1024 sparse, 0 continuous); `0`
 only disables the reservation and still allows backfill. Continuous index mode
 rejects a non-zero reservation.
 
+## Index Data
+
+Datasets configured with a fixed `IndexDataSize` can write and read an
+additional fixed-length index-data region alongside each record. The ordinary
+`Record` and `Write`/`Read` methods stay unchanged; use the `WithIndexData`
+variants when an explicit index payload is required:
+
+```csharp
+using Timslite;
+
+using var store = Store.Open("/path/to/data");
+store.CreateDataset("indexed", "test", new CreateDatasetOptions
+{
+    Config = new DatasetConfig { IndexDataSize = 3 },
+});
+
+using var ds = store.OpenDataset("indexed", "test");
+ds.WriteWithIndexData(100, new byte[] { 0x01 }, new byte[] { 1, 2, 3 });
+ds.AppendWithIndexData(100, new byte[] { 0x02 }, new byte[] { 4, 5, 6 });
+
+var record = ds.ReadWithIndexData(100);
+// record.Timestamp == 100, record.Data == { 0x01, 0x02 }, record.IndexData == { 4, 5, 6 }
+```
+
+Index data length must match `IndexDataSize` (including `0`), and a mismatch
+fails before mutating the dataset. Missing reads return `null`, matching the
+ordinary point-read convention.
+
 ## Queue Example
 
 ```csharp

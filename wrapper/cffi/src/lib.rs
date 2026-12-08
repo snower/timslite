@@ -373,6 +373,44 @@ fn write_alloc_bytes(
     Ok(())
 }
 
+fn write_alloc_bytes_pair(
+    data: &[u8],
+    index_data: &[u8],
+    out_data: *mut *mut c_uchar,
+    out_data_len: *mut usize,
+    out_index_data: *mut *mut c_uchar,
+    out_index_data_len: *mut usize,
+) -> timslite::Result<()> {
+    if out_data.is_null()
+        || out_data_len.is_null()
+        || out_index_data.is_null()
+        || out_index_data_len.is_null()
+    {
+        return Err(invalid_data("output pointer is null"));
+    }
+    // Allocate both buffers before publishing either so a failure never
+    // transfers partial ownership to the caller.
+    let data_alloc = alloc_bytes(data)?;
+    let index_alloc = match alloc_bytes(index_data) {
+        Ok(ptr) => ptr,
+        Err(err) => {
+            if !data_alloc.is_null() {
+                unsafe {
+                    free(data_alloc.cast::<c_void>());
+                }
+            }
+            return Err(err);
+        }
+    };
+    unsafe {
+        *out_data = data_alloc;
+        *out_data_len = data.len();
+        *out_index_data = index_alloc;
+        *out_index_data_len = index_data.len();
+    }
+    Ok(())
+}
+
 fn cstring_ptr(value: String) -> timslite::Result<*mut c_char> {
     CString::new(value)
         .map(CString::into_raw)
@@ -1160,6 +1198,92 @@ pub extern "C" fn tmsl_dataset_append_now(
 }
 
 #[no_mangle]
+pub extern "C" fn tmsl_dataset_write_with_index_data(
+    dataset: *mut c_void,
+    timestamp: c_longlong,
+    data: *const c_uchar,
+    data_len: usize,
+    index_data: *const c_uchar,
+    index_data_len: usize,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> c_int {
+    run_int(err_buf, err_buf_len, || {
+        let data = checked_input_slice(data, data_len)?;
+        let index_data = checked_input_slice(index_data, index_data_len)?;
+        with_dataset(dataset, |dataset| {
+            dataset
+                .write_with_index_data(timestamp, data, index_data)
+                .map(|_| 0)
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_append_with_index_data(
+    dataset: *mut c_void,
+    timestamp: c_longlong,
+    data: *const c_uchar,
+    data_len: usize,
+    index_data: *const c_uchar,
+    index_data_len: usize,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> c_int {
+    run_int(err_buf, err_buf_len, || {
+        let data = checked_input_slice(data, data_len)?;
+        let index_data = checked_input_slice(index_data, index_data_len)?;
+        with_dataset(dataset, |dataset| {
+            dataset
+                .append_with_index_data(timestamp, data, index_data)
+                .map(|_| 0)
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_write_now_with_index_data(
+    dataset: *mut c_void,
+    data: *const c_uchar,
+    data_len: usize,
+    index_data: *const c_uchar,
+    index_data_len: usize,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> c_int {
+    run_int(err_buf, err_buf_len, || {
+        let data = checked_input_slice(data, data_len)?;
+        let index_data = checked_input_slice(index_data, index_data_len)?;
+        with_dataset(dataset, |dataset| {
+            dataset
+                .write_now_with_index_data(data, index_data)
+                .map(|_| 0)
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_append_now_with_index_data(
+    dataset: *mut c_void,
+    data: *const c_uchar,
+    data_len: usize,
+    index_data: *const c_uchar,
+    index_data_len: usize,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> c_int {
+    run_int(err_buf, err_buf_len, || {
+        let data = checked_input_slice(data, data_len)?;
+        let index_data = checked_input_slice(index_data, index_data_len)?;
+        with_dataset(dataset, |dataset| {
+            dataset
+                .append_now_with_index_data(data, index_data)
+                .map(|_| 0)
+        })
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn tmsl_dataset_delete(
     dataset: *mut c_void,
     timestamp: c_longlong,
@@ -1218,6 +1342,106 @@ pub extern "C" fn tmsl_dataset_read_latest(
                 Ok(0)
             }
             None => Ok(1),
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_read_with_index_data(
+    dataset: *mut c_void,
+    timestamp: c_longlong,
+    out_ts: *mut c_longlong,
+    out_data: *mut *mut c_uchar,
+    out_data_len: *mut usize,
+    out_index_data: *mut *mut c_uchar,
+    out_index_data_len: *mut usize,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> c_int {
+    run_int(err_buf, err_buf_len, || {
+        // Validate every output address before reading or publishing anything.
+        if out_ts.is_null() {
+            return Err(invalid_data("out_ts is null"));
+        }
+        if out_data.is_null() {
+            return Err(invalid_data("out_data is null"));
+        }
+        if out_data_len.is_null() {
+            return Err(invalid_data("out_data_len is null"));
+        }
+        if out_index_data.is_null() {
+            return Err(invalid_data("out_index_data is null"));
+        }
+        if out_index_data_len.is_null() {
+            return Err(invalid_data("out_index_data_len is null"));
+        }
+        with_dataset(dataset, |dataset| {
+            match dataset.read_with_index_data(timestamp)? {
+                Some((ts, data, index_data)) => {
+                    write_alloc_bytes_pair(
+                        &data,
+                        &index_data,
+                        out_data,
+                        out_data_len,
+                        out_index_data,
+                        out_index_data_len,
+                    )?;
+                    unsafe {
+                        *out_ts = ts;
+                    }
+                    Ok(0)
+                }
+                None => Ok(1),
+            }
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_read_latest_with_index_data(
+    dataset: *mut c_void,
+    out_ts: *mut c_longlong,
+    out_data: *mut *mut c_uchar,
+    out_data_len: *mut usize,
+    out_index_data: *mut *mut c_uchar,
+    out_index_data_len: *mut usize,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> c_int {
+    run_int(err_buf, err_buf_len, || {
+        if out_ts.is_null() {
+            return Err(invalid_data("out_ts is null"));
+        }
+        if out_data.is_null() {
+            return Err(invalid_data("out_data is null"));
+        }
+        if out_data_len.is_null() {
+            return Err(invalid_data("out_data_len is null"));
+        }
+        if out_index_data.is_null() {
+            return Err(invalid_data("out_index_data is null"));
+        }
+        if out_index_data_len.is_null() {
+            return Err(invalid_data("out_index_data_len is null"));
+        }
+        with_dataset(dataset, |dataset| {
+            match dataset.read_latest_with_index_data()? {
+                Some((ts, data, index_data)) => {
+                    write_alloc_bytes_pair(
+                        &data,
+                        &index_data,
+                        out_data,
+                        out_data_len,
+                        out_index_data,
+                        out_index_data_len,
+                    )?;
+                    unsafe {
+                        *out_ts = ts;
+                    }
+                    Ok(0)
+                }
+                None => Ok(1),
+            }
         })
     })
 }

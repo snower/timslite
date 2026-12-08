@@ -131,6 +131,12 @@ dictionary Record {
     sequence<u8> data;
 };
 
+dictionary RecordWithIndexData {
+    i64 timestamp;
+    sequence<u8> data;
+    sequence<u8> index_data;
+};
+
 dictionary LengthEntry {
     i64 timestamp;
     u32 length;
@@ -215,11 +221,23 @@ interface DatasetBridge {
     [Throws=TmslError]
     void append_now(sequence<u8> data);
     [Throws=TmslError]
+    void write_with_index_data(i64 timestamp, sequence<u8> data, sequence<u8> index_data);
+    [Throws=TmslError]
+    void append_with_index_data(i64 timestamp, sequence<u8> data, sequence<u8> index_data);
+    [Throws=TmslError]
+    void write_now_with_index_data(sequence<u8> data, sequence<u8> index_data);
+    [Throws=TmslError]
+    void append_now_with_index_data(sequence<u8> data, sequence<u8> index_data);
+    [Throws=TmslError]
     void delete(i64 timestamp);
     [Throws=TmslError]
     Record? read(i64 timestamp);
     [Throws=TmslError]
     Record? read_latest();
+    [Throws=TmslError]
+    RecordWithIndexData? read_with_index_data(i64 timestamp);
+    [Throws=TmslError]
+    RecordWithIndexData? read_latest_with_index_data();
     [Throws=TmslError]
     boolean read_exist(i64 timestamp);
     [Throws=TmslError]

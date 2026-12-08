@@ -237,13 +237,19 @@ interface CreateDatasetOptions {
 ```ts
 class Dataset {
   write(timestamp: number | bigint, data: Buffer | Uint8Array): void;
+  writeWithIndexData(timestamp: number | bigint, data: Buffer | Uint8Array, indexData: Buffer | Uint8Array): void;
   writeNow(data: Buffer | Uint8Array): void;
+  writeNowWithIndexData(data: Buffer | Uint8Array, indexData: Buffer | Uint8Array): void;
   append(timestamp: number | bigint, data: Buffer | Uint8Array): void;
+  appendWithIndexData(timestamp: number | bigint, data: Buffer | Uint8Array, indexData: Buffer | Uint8Array): void;
   appendNow(data: Buffer | Uint8Array): void;
+  appendNowWithIndexData(data: Buffer | Uint8Array, indexData: Buffer | Uint8Array): void;
   delete(timestamp: number | bigint): void;
 
   read(timestamp: number | bigint): [bigint, Buffer] | null;
+  readWithIndexData(timestamp: number | bigint): [bigint, Buffer, Buffer] | null;
   readLatest(): [bigint, Buffer] | null;
+  readLatestWithIndexData(): [bigint, Buffer, Buffer] | null;
 
   query(startTs: number | bigint, endTs: number | bigint): QueryIterator;
   queryAll(startTs: number | bigint, endTs: number | bigint): Array<[bigint, Buffer]>;
@@ -270,6 +276,8 @@ class Dataset {
 
 - `writeNow(data: Buffer): void` — Write a record using the current Unix timestamp (seconds). Equivalent to `write(Math.floor(Date.now() / 1000), data)`.
 - `appendNow(data: Buffer): void` — Append to a record using the current Unix timestamp (seconds). Equivalent to `append(Math.floor(Date.now() / 1000), data)`.
+- `writeWithIndexData` / `writeNowWithIndexData` / `appendWithIndexData` / `appendNowWithIndexData` mirror the four write/append methods with an extra `indexData` Buffer. The length must equal the dataset's creation-time `indexDataSize` (an empty Buffer when `indexDataSize` is `0`), otherwise the call throws `TMSL_INVALID_DATA` before mutating data. Empty append keeps the existing no-op data/index semantics but still validates the length.
+- `readWithIndexData` / `readLatestWithIndexData` return `[bigint, Buffer, Buffer] | null`, where the third item is exactly `indexDataSize` bytes. Missing, deleted, expired, or absent-latest records return `null`; latest never falls back. Ordinary `read` / `readLatest` remain unchanged and do not copy the extension.
 
 ### 5.7 Query iterators
 

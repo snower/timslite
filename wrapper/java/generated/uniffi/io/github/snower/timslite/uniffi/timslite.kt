@@ -642,6 +642,10 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_timslite_java_checksum_method_datasetbridge_append_now(
     ): Int
+    external fun uniffi_timslite_java_checksum_method_datasetbridge_append_now_with_index_data(
+    ): Int
+    external fun uniffi_timslite_java_checksum_method_datasetbridge_append_with_index_data(
+    ): Int
     external fun uniffi_timslite_java_checksum_method_datasetbridge_delete(
     ): Int
     external fun uniffi_timslite_java_checksum_method_datasetbridge_flush(
@@ -664,11 +668,19 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_timslite_java_checksum_method_datasetbridge_read_latest(
     ): Int
+    external fun uniffi_timslite_java_checksum_method_datasetbridge_read_latest_with_index_data(
+    ): Int
     external fun uniffi_timslite_java_checksum_method_datasetbridge_read_length(
+    ): Int
+    external fun uniffi_timslite_java_checksum_method_datasetbridge_read_with_index_data(
     ): Int
     external fun uniffi_timslite_java_checksum_method_datasetbridge_write(
     ): Int
     external fun uniffi_timslite_java_checksum_method_datasetbridge_write_now(
+    ): Int
+    external fun uniffi_timslite_java_checksum_method_datasetbridge_write_now_with_index_data(
+    ): Int
+    external fun uniffi_timslite_java_checksum_method_datasetbridge_write_with_index_data(
     ): Int
     external fun uniffi_timslite_java_checksum_method_journalqueuebridge_open_consumer(
     ): Int
@@ -776,6 +788,10 @@ external fun uniffi_timslite_java_fn_method_datasetbridge_append(`ptr`: Long,`ti
 ): Unit
 external fun uniffi_timslite_java_fn_method_datasetbridge_append_now(`ptr`: Long,`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
+external fun uniffi_timslite_java_fn_method_datasetbridge_append_now_with_index_data(`ptr`: Long,`data`: RustBuffer.ByValue,`indexData`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+external fun uniffi_timslite_java_fn_method_datasetbridge_append_with_index_data(`ptr`: Long,`timestamp`: Long,`data`: RustBuffer.ByValue,`indexData`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
 external fun uniffi_timslite_java_fn_method_datasetbridge_delete(`ptr`: Long,`timestamp`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 external fun uniffi_timslite_java_fn_method_datasetbridge_flush(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -798,11 +814,19 @@ external fun uniffi_timslite_java_fn_method_datasetbridge_read_exist(`ptr`: Long
 ): Byte
 external fun uniffi_timslite_java_fn_method_datasetbridge_read_latest(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+external fun uniffi_timslite_java_fn_method_datasetbridge_read_latest_with_index_data(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
 external fun uniffi_timslite_java_fn_method_datasetbridge_read_length(`ptr`: Long,`timestamp`: Long,uniffi_out_err: UniffiRustCallStatus, 
+): RustBuffer.ByValue
+external fun uniffi_timslite_java_fn_method_datasetbridge_read_with_index_data(`ptr`: Long,`timestamp`: Long,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
 external fun uniffi_timslite_java_fn_method_datasetbridge_write(`ptr`: Long,`timestamp`: Long,`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 external fun uniffi_timslite_java_fn_method_datasetbridge_write_now(`ptr`: Long,`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
+): Unit
+external fun uniffi_timslite_java_fn_method_datasetbridge_write_now_with_index_data(`ptr`: Long,`data`: RustBuffer.ByValue,`indexData`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+external fun uniffi_timslite_java_fn_method_datasetbridge_write_with_index_data(`ptr`: Long,`timestamp`: Long,`data`: RustBuffer.ByValue,`indexData`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): Unit
 external fun uniffi_timslite_java_fn_clone_journalqueuebridge(`handle`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Long
@@ -1042,6 +1066,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_timslite_java_checksum_method_datasetbridge_append_now() != 3453) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_timslite_java_checksum_method_datasetbridge_append_now_with_index_data() != 23413) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_timslite_java_checksum_method_datasetbridge_append_with_index_data() != 38811) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_timslite_java_checksum_method_datasetbridge_delete() != 14529) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1075,13 +1105,25 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_timslite_java_checksum_method_datasetbridge_read_latest() != 12209) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_timslite_java_checksum_method_datasetbridge_read_latest_with_index_data() != 6818) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_timslite_java_checksum_method_datasetbridge_read_length() != 38971) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_timslite_java_checksum_method_datasetbridge_read_with_index_data() != 35247) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_timslite_java_checksum_method_datasetbridge_write() != 7529) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_timslite_java_checksum_method_datasetbridge_write_now() != 7920) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_timslite_java_checksum_method_datasetbridge_write_now_with_index_data() != 24526) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_timslite_java_checksum_method_datasetbridge_write_with_index_data() != 19777) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_timslite_java_checksum_method_journalqueuebridge_open_consumer() != 54360) {
@@ -1639,6 +1681,10 @@ public interface DatasetBridgeInterface {
     
     fun `appendNow`(`data`: List<kotlin.UByte>)
     
+    fun `appendNowWithIndexData`(`data`: List<kotlin.UByte>, `indexData`: List<kotlin.UByte>)
+
+    fun `appendWithIndexData`(`timestamp`: kotlin.Long, `data`: List<kotlin.UByte>, `indexData`: List<kotlin.UByte>)
+
     fun `delete`(`timestamp`: kotlin.Long)
     
     fun `flush`()
@@ -1661,12 +1707,20 @@ public interface DatasetBridgeInterface {
     
     fun `readLatest`(): Record?
     
+    fun `readLatestWithIndexData`(): RecordWithIndexData?
+
     fun `readLength`(`timestamp`: kotlin.Long): kotlin.UInt?
     
+    fun `readWithIndexData`(`timestamp`: kotlin.Long): RecordWithIndexData?
+
     fun `write`(`timestamp`: kotlin.Long, `data`: List<kotlin.UByte>)
     
     fun `writeNow`(`data`: List<kotlin.UByte>)
     
+    fun `writeNowWithIndexData`(`data`: List<kotlin.UByte>, `indexData`: List<kotlin.UByte>)
+
+    fun `writeWithIndexData`(`timestamp`: kotlin.Long, `data`: List<kotlin.UByte>, `indexData`: List<kotlin.UByte>)
+
     companion object
 }
 
@@ -1793,6 +1847,32 @@ open class DatasetBridge: Disposable, AutoCloseable, DatasetBridgeInterface
     
 
     
+    @Throws(TmslException::class)override fun `appendNowWithIndexData`(`data`: List<kotlin.UByte>, `indexData`: List<kotlin.UByte>)
+        =
+    callWithHandle {
+    uniffiRustCallWithError(TmslException) { _status ->
+    UniffiLib.uniffi_timslite_java_fn_method_datasetbridge_append_now_with_index_data(
+        it,
+        FfiConverterSequenceUByte.lower(`data`),FfiConverterSequenceUByte.lower(`indexData`),_status)
+}
+    }
+
+
+
+
+    @Throws(TmslException::class)override fun `appendWithIndexData`(`timestamp`: kotlin.Long, `data`: List<kotlin.UByte>, `indexData`: List<kotlin.UByte>)
+        =
+    callWithHandle {
+    uniffiRustCallWithError(TmslException) { _status ->
+    UniffiLib.uniffi_timslite_java_fn_method_datasetbridge_append_with_index_data(
+        it,
+        FfiConverterLong.lower(`timestamp`),FfiConverterSequenceUByte.lower(`data`),FfiConverterSequenceUByte.lower(`indexData`),_status)
+}
+    }
+
+
+
+
     @Throws(TmslException::class)override fun `delete`(`timestamp`: kotlin.Long)
         = 
     callWithHandle {
@@ -1944,6 +2024,20 @@ open class DatasetBridge: Disposable, AutoCloseable, DatasetBridgeInterface
     
 
     
+    @Throws(TmslException::class)override fun `readLatestWithIndexData`(): RecordWithIndexData? {
+            return FfiConverterOptionalTypeRecordWithIndexData.lift(
+    callWithHandle {
+    uniffiRustCallWithError(TmslException) { _status ->
+    UniffiLib.uniffi_timslite_java_fn_method_datasetbridge_read_latest_with_index_data(
+        it,
+        _status)
+}
+    }
+    )
+    }
+
+
+
     @Throws(TmslException::class)override fun `readLength`(`timestamp`: kotlin.Long): kotlin.UInt? {
             return FfiConverterOptionalUInt.lift(
     callWithHandle {
@@ -1958,6 +2052,20 @@ open class DatasetBridge: Disposable, AutoCloseable, DatasetBridgeInterface
     
 
     
+    @Throws(TmslException::class)override fun `readWithIndexData`(`timestamp`: kotlin.Long): RecordWithIndexData? {
+            return FfiConverterOptionalTypeRecordWithIndexData.lift(
+    callWithHandle {
+    uniffiRustCallWithError(TmslException) { _status ->
+    UniffiLib.uniffi_timslite_java_fn_method_datasetbridge_read_with_index_data(
+        it,
+        FfiConverterLong.lower(`timestamp`),_status)
+}
+    }
+    )
+    }
+
+
+
     @Throws(TmslException::class)override fun `write`(`timestamp`: kotlin.Long, `data`: List<kotlin.UByte>)
         = 
     callWithHandle {
@@ -1984,6 +2092,32 @@ open class DatasetBridge: Disposable, AutoCloseable, DatasetBridgeInterface
     
 
     
+    @Throws(TmslException::class)override fun `writeNowWithIndexData`(`data`: List<kotlin.UByte>, `indexData`: List<kotlin.UByte>)
+        =
+    callWithHandle {
+    uniffiRustCallWithError(TmslException) { _status ->
+    UniffiLib.uniffi_timslite_java_fn_method_datasetbridge_write_now_with_index_data(
+        it,
+        FfiConverterSequenceUByte.lower(`data`),FfiConverterSequenceUByte.lower(`indexData`),_status)
+}
+    }
+
+
+
+
+    @Throws(TmslException::class)override fun `writeWithIndexData`(`timestamp`: kotlin.Long, `data`: List<kotlin.UByte>, `indexData`: List<kotlin.UByte>)
+        =
+    callWithHandle {
+    uniffiRustCallWithError(TmslException) { _status ->
+    UniffiLib.uniffi_timslite_java_fn_method_datasetbridge_write_with_index_data(
+        it,
+        FfiConverterLong.lower(`timestamp`),FfiConverterSequenceUByte.lower(`data`),FfiConverterSequenceUByte.lower(`indexData`),_status)
+}
+    }
+
+
+
+
 
     
 
@@ -5026,6 +5160,49 @@ public object FfiConverterTypeRecord: FfiConverterRustBuffer<Record> {
 
 
 
+data class RecordWithIndexData (
+    var `timestamp`: kotlin.Long
+    ,
+    var `data`: List<kotlin.UByte>
+    ,
+    var `indexData`: List<kotlin.UByte>
+
+){
+
+
+
+
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeRecordWithIndexData: FfiConverterRustBuffer<RecordWithIndexData> {
+    override fun read(buf: ByteBuffer): RecordWithIndexData {
+        return RecordWithIndexData(
+            FfiConverterLong.read(buf),
+            FfiConverterSequenceUByte.read(buf),
+            FfiConverterSequenceUByte.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: RecordWithIndexData) = (
+            FfiConverterLong.allocationSize(value.`timestamp`) +
+            FfiConverterSequenceUByte.allocationSize(value.`data`) +
+            FfiConverterSequenceUByte.allocationSize(value.`indexData`)
+    )
+
+    override fun write(value: RecordWithIndexData, buf: ByteBuffer) {
+            FfiConverterLong.write(value.`timestamp`, buf)
+            FfiConverterSequenceUByte.write(value.`data`, buf)
+            FfiConverterSequenceUByte.write(value.`indexData`, buf)
+    }
+}
+
+
+
 data class StoreConfig (
     var `flushIntervalSecs`: kotlin.ULong?
     , 
@@ -5685,6 +5862,38 @@ public object FfiConverterOptionalTypeRecord: FfiConverterRustBuffer<Record?> {
         } else {
             buf.put(1)
             FfiConverterTypeRecord.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeRecordWithIndexData: FfiConverterRustBuffer<RecordWithIndexData?> {
+    override fun read(buf: ByteBuffer): RecordWithIndexData? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeRecordWithIndexData.read(buf)
+    }
+
+    override fun allocationSize(value: RecordWithIndexData?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeRecordWithIndexData.allocationSize(value)
+        }
+    }
+
+    override fun write(value: RecordWithIndexData?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeRecordWithIndexData.write(value, buf)
         }
     }
 }

@@ -69,6 +69,12 @@ public sealed record Record(long Timestamp, byte[] Data)
     public byte[] Data { get; init; } = (byte[])Data.Clone();
 }
 
+public sealed record RecordWithIndexData(long Timestamp, byte[] Data, byte[] IndexData)
+{
+    public byte[] Data { get; init; } = (byte[])Data.Clone();
+    public byte[] IndexData { get; init; } = (byte[])IndexData.Clone();
+}
+
 public sealed record JournalRecord(long Sequence, byte[] Data)
 {
     public byte[] Data { get; init; } = (byte[])Data.Clone();

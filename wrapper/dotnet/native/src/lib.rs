@@ -10,7 +10,7 @@ pub use bridge::{
     DatasetBridge, DataSetInfo, DataSetInspectResult, DataSetState, JournalIndexInfo,
     JournalQueueBridge, JournalQueueConsumerBridge, JournalRecord, LengthEntry, QueueBridge,
     QueueConsumerInfo, QueueConsumerInspectResult, QueueConsumerPendingEntry, QueueConsumerState,
-    Record, StoreBridge, TickResult,
+    Record, RecordWithIndexData, StoreBridge, TickResult,
 };
 pub use config::{CreateDatasetOptions, DatasetConfig, QueueConsumerConfig, QueueConsumerOptions, StoreConfig};
 pub use errors::TmslError;

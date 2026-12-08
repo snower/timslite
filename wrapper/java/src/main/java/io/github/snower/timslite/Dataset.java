@@ -153,6 +153,91 @@ public final class Dataset implements AutoCloseable {
     }
 
     /**
+     * Writes a record with explicit fixed-length index data at the given timestamp.
+     *
+     * <p>The dataset must have been created with a nonzero
+     * {@code indexDataSize}; {@code indexData.length} must equal it exactly.
+     * An empty input is valid when the dataset was created with
+     * {@code indexDataSize == 0}.</p>
+     *
+     * @param timestamp signed 64-bit timestamp
+     * @param data      record payload, up to 4 MiB
+     * @param indexData fixed-length custom index bytes
+     * @throws TmslException if the write fails or the index data length is wrong
+     */
+    public void writeWithIndexData(long timestamp, byte[] data, byte[] indexData) {
+        checkNotClosed();
+        List<kotlin.UByte> kotlinData = KotlinConversions.toUByteList(data);
+        List<kotlin.UByte> kotlinIndexData = KotlinConversions.toUByteList(indexData);
+        try {
+            bridge.writeWithIndexData(timestamp, kotlinData, kotlinIndexData);
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
+     * Writes a record with index data using the current Unix timestamp (seconds).
+     *
+     * <p>Equivalent to
+     * {@code writeWithIndexData(System.currentTimeMillis() / 1000, data, indexData)}.</p>
+     *
+     * @param data      record payload, up to 4 MiB
+     * @param indexData fixed-length custom index bytes
+     * @throws TmslException if the write fails or the index data length is wrong
+     */
+    public void writeNowWithIndexData(byte[] data, byte[] indexData) {
+        checkNotClosed();
+        List<kotlin.UByte> kotlinData = KotlinConversions.toUByteList(data);
+        List<kotlin.UByte> kotlinIndexData = KotlinConversions.toUByteList(indexData);
+        try {
+            bridge.writeNowWithIndexData(kotlinData, kotlinIndexData);
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
+     * Appends data with explicit fixed-length index data.
+     *
+     * <p>Follows the same timestamp and tail-append rules as {@link #append(long, byte[])},
+     * while replacing the latest record's index data with {@code indexData}.</p>
+     *
+     * @param timestamp signed 64-bit timestamp
+     * @param data      payload bytes to append
+     * @param indexData fixed-length custom index bytes
+     * @throws TmslException if the append fails or the index data length is wrong
+     */
+    public void appendWithIndexData(long timestamp, byte[] data, byte[] indexData) {
+        checkNotClosed();
+        List<kotlin.UByte> kotlinData = KotlinConversions.toUByteList(data);
+        List<kotlin.UByte> kotlinIndexData = KotlinConversions.toUByteList(indexData);
+        try {
+            bridge.appendWithIndexData(timestamp, kotlinData, kotlinIndexData);
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
+     * Appends data with index data using the current Unix timestamp (seconds).
+     *
+     * @param data      payload bytes to append
+     * @param indexData fixed-length custom index bytes
+     * @throws TmslException if the append fails or the index data length is wrong
+     */
+    public void appendNowWithIndexData(byte[] data, byte[] indexData) {
+        checkNotClosed();
+        List<kotlin.UByte> kotlinData = KotlinConversions.toUByteList(data);
+        List<kotlin.UByte> kotlinIndexData = KotlinConversions.toUByteList(indexData);
+        try {
+            bridge.appendNowWithIndexData(kotlinData, kotlinIndexData);
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
      * Reads the record at the given timestamp.
      *
      * @param timestamp signed 64-bit timestamp; pass {@code -1} to read the
@@ -182,6 +267,49 @@ public final class Dataset implements AutoCloseable {
         try {
             io.github.snower.timslite.uniffi.Record kotlinRecord = bridge.readLatest();
             return kotlinRecord != null ? new Record(kotlinRecord) : null;
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
+     * Reads the record and its fixed-length index data at the given timestamp.
+     *
+     * <p>Timestamps are exact; this method does not fall back to the latest
+     * record.</p>
+     *
+     * @param timestamp signed 64-bit timestamp
+     * @return the record with index data, or {@code null} if not found,
+     *         deleted, or expired
+     * @throws TmslException if the read fails
+     */
+    public RecordWithIndexData readWithIndexData(long timestamp) {
+        checkNotClosed();
+        try {
+            io.github.snower.timslite.uniffi.RecordWithIndexData kotlinRecord =
+                    bridge.readWithIndexData(timestamp);
+            return kotlinRecord != null ? new RecordWithIndexData(kotlinRecord) : null;
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
+     * Reads the latest record and its fixed-length index data.
+     *
+     * <p>Returns the record at the exact latest written timestamp; if that
+     * record was deleted or expired the result is {@code null}.</p>
+     *
+     * @return the latest record with index data, or {@code null} if the
+     *         dataset is empty or the latest record was deleted
+     * @throws TmslException if the read fails
+     */
+    public RecordWithIndexData readLatestWithIndexData() {
+        checkNotClosed();
+        try {
+            io.github.snower.timslite.uniffi.RecordWithIndexData kotlinRecord =
+                    bridge.readLatestWithIndexData();
+            return kotlinRecord != null ? new RecordWithIndexData(kotlinRecord) : null;
         } catch (io.github.snower.timslite.uniffi.TmslException e) {
             throw TmslException.fromUniFFI(e);
         }

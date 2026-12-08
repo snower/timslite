@@ -18,6 +18,13 @@ pub struct Record {
 }
 
 #[derive(Debug, Clone)]
+pub struct RecordWithIndexData {
+    pub timestamp: i64,
+    pub data: Vec<u8>,
+    pub index_data: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
 pub struct LengthEntry {
     pub timestamp: i64,
     pub length: u32,
@@ -710,6 +717,46 @@ impl DatasetBridge {
         Ok(())
     }
 
+    pub fn write_with_index_data(
+        &self,
+        timestamp: i64,
+        data: Vec<u8>,
+        index_data: Vec<u8>,
+    ) -> Result<(), TmslError> {
+        self.inner
+            .write_with_index_data(timestamp, &data, &index_data)?;
+        Ok(())
+    }
+
+    pub fn append_with_index_data(
+        &self,
+        timestamp: i64,
+        data: Vec<u8>,
+        index_data: Vec<u8>,
+    ) -> Result<(), TmslError> {
+        self.inner
+            .append_with_index_data(timestamp, &data, &index_data)?;
+        Ok(())
+    }
+
+    pub fn write_now_with_index_data(
+        &self,
+        data: Vec<u8>,
+        index_data: Vec<u8>,
+    ) -> Result<(), TmslError> {
+        self.inner.write_now_with_index_data(&data, &index_data)?;
+        Ok(())
+    }
+
+    pub fn append_now_with_index_data(
+        &self,
+        data: Vec<u8>,
+        index_data: Vec<u8>,
+    ) -> Result<(), TmslError> {
+        self.inner.append_now_with_index_data(&data, &index_data)?;
+        Ok(())
+    }
+
     pub fn delete(&self, timestamp: i64) -> Result<(), TmslError> {
         self.inner.delete(timestamp)?;
         Ok(())
@@ -728,6 +775,27 @@ impl DatasetBridge {
         Ok(result.map(|(ts, data)| Record {
             timestamp: ts,
             data,
+        }))
+    }
+
+    pub fn read_with_index_data(
+        &self,
+        timestamp: i64,
+    ) -> Result<Option<RecordWithIndexData>, TmslError> {
+        let result = self.inner.read_with_index_data(timestamp)?;
+        Ok(result.map(|(ts, data, index_data)| RecordWithIndexData {
+            timestamp: ts,
+            data,
+            index_data,
+        }))
+    }
+
+    pub fn read_latest_with_index_data(&self) -> Result<Option<RecordWithIndexData>, TmslError> {
+        let result = self.inner.read_latest_with_index_data()?;
+        Ok(result.map(|(ts, data, index_data)| RecordWithIndexData {
+            timestamp: ts,
+            data,
+            index_data,
         }))
     }
 

@@ -250,10 +250,16 @@ public final class Dataset implements AutoCloseable {
     public void writeNow(byte[] data);
     public void append(long timestamp, byte[] data);
     public void appendNow(byte[] data);
+    public void writeWithIndexData(long timestamp, byte[] data, byte[] indexData);
+    public void writeNowWithIndexData(byte[] data, byte[] indexData);
+    public void appendWithIndexData(long timestamp, byte[] data, byte[] indexData);
+    public void appendNowWithIndexData(byte[] data, byte[] indexData);
     public void delete(long timestamp);
 
     public Record read(long timestamp);
     public Record readLatest();
+    public RecordWithIndexData readWithIndexData(long timestamp);
+    public RecordWithIndexData readLatestWithIndexData();
 
     public QueryIterator query(long startTs, long endTs);
     public List<Record> queryAll(long startTs, long endTs);
@@ -285,7 +291,23 @@ public final class Record {
 }
 ```
 
-Returned `byte[]` must be owned by the caller. The facade should defensively copy arrays at public boundaries unless tests prove a safe no-copy path.
+The additive index-data methods require a dataset created with a nonzero
+`indexDataSize`; each `indexData` argument must be exactly that many bytes
+(an empty array is valid when `indexDataSize == 0`). They return
+`RecordWithIndexData`, leaving `Record` and the existing methods unchanged:
+
+```java
+public final class RecordWithIndexData {
+    public long timestamp();
+    public byte[] data();
+    public byte[] indexData();
+}
+```
+
+`readWithIndexData` / `readLatestWithIndexData` return `null` under the same
+absence, deletion and retention rules as `Record`. Returned `byte[]` values
+must be owned by the caller; the facade defensively copies arrays at public
+boundaries unless tests prove a safe no-copy path.
 
 ### 5.5 Query iterators
 

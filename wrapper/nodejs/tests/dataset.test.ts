@@ -879,6 +879,187 @@ describe("dataset", () => {
     });
   });
 
+  describe("index data", () => {
+    it("write and append with index data roundtrip through point reads", () => {
+      withStore((store) => {
+        store.createDataset("indexed", "data", { indexDataSize: 3 });
+        const ds = store.openDataset("indexed", "data");
+        ds.writeWithIndexData(100n, Buffer.from("a"), Buffer.from([1, 2, 3]));
+        ds.appendWithIndexData(100n, Buffer.from("b"), Buffer.from([4, 5, 6]));
+
+        const result = ds.readWithIndexData(100n);
+        assert(result !== null);
+        const [ts, data, indexData] = result;
+        assert.equal(ts, 100n);
+        assert.deepEqual(Buffer.from(data), Buffer.from("ab"));
+        assert.deepEqual(Buffer.from(indexData), Buffer.from([4, 5, 6]));
+
+        // Ordinary read still returns the data without the extension.
+        const plain = ds.read(100n);
+        assert(plain !== null);
+        assert.deepEqual(Buffer.from(plain[1]), Buffer.from("ab"));
+
+        const latest = ds.readLatestWithIndexData();
+        assert(latest !== null);
+        assert.equal(latest[0], 100n);
+        assert.deepEqual(Buffer.from(latest[1]), Buffer.from("ab"));
+        assert.deepEqual(Buffer.from(latest[2]), Buffer.from([4, 5, 6]));
+        ds.close();
+      });
+    });
+
+    it("missing records and empty latest return null", () => {
+      withStore((store) => {
+        store.createDataset("indexed", "data", { indexDataSize: 2 });
+        const ds = store.openDataset("indexed", "data");
+        assert.equal(ds.readWithIndexData(1n), null);
+        assert.equal(ds.readLatestWithIndexData(), null);
+
+        ds.writeWithIndexData(5n, Buffer.from("only"), Buffer.from([7, 8]));
+        assert.equal(ds.readWithIndexData(4n), null);
+        ds.delete(5n);
+        assert.equal(ds.readWithIndexData(5n), null);
+        assert.equal(ds.readLatestWithIndexData(), null);
+        ds.close();
+      });
+    });
+
+    it("invalid index data length is rejected without mutation", () => {
+      withStore((store) => {
+        store.createDataset("indexed", "data", { indexDataSize: 3 });
+        const ds = store.openDataset("indexed", "data");
+        ds.writeWithIndexData(100n, Buffer.from("body"), Buffer.from([1, 2, 3]));
+
+        assert.throws(() => ds.writeWithIndexData(100n, Buffer.from("x"), Buffer.from([1, 2])));
+        assert.throws(
+          () => ds.writeWithIndexData(200n, Buffer.from("y"), Buffer.from([1])),
+          /TMSL_INVALID_DATA/,
+        );
+        assert.throws(() => ds.appendWithIndexData(100n, Buffer.from("z"), Buffer.from([1, 2])));
+        assert.throws(() => ds.appendWithIndexData(100n, Buffer.from("z"), Buffer.from([1, 2])));
+
+        const result = ds.readWithIndexData(100n);
+        assert(result !== null);
+        assert.deepEqual(Buffer.from(result[1]), Buffer.from("body"));
+        assert.deepEqual(Buffer.from(result[2]), Buffer.from([1, 2, 3]));
+        assert.equal(ds.readWithIndexData(200n), null);
+        ds.close();
+      });
+    });
+
+    it("zero index data size accepts only an empty extension", () => {
+      withStore((store) => {
+        store.createDataset("zero", "data");
+        const ds = store.openDataset("zero", "data");
+        ds.writeWithIndexData(1n, Buffer.from("a"), Buffer.alloc(0));
+        const result = ds.readWithIndexData(1n);
+        assert(result !== null);
+        assert.equal(result[2].length, 0);
+        assert.throws(() => ds.writeWithIndexData(2n, Buffer.from("b"), Buffer.from([9])));
+        ds.close();
+      });
+    });
+
+    it("ordinary writes fill zeros and updates preserve existing index data", () => {
+      withStore((store) => {
+        store.createDataset("indexed", "data", { indexDataSize: 3 });
+        const ds = store.openDataset("indexed", "data");
+
+        ds.write(1n, Buffer.from("plain"));
+        let result = ds.readWithIndexData(1n);
+        assert(result !== null);
+        assert.deepEqual(Buffer.from(result[2]), Buffer.from([0, 0, 0]));
+
+        ds.writeWithIndexData(1n, Buffer.from("explicit"), Buffer.from([1, 2, 3]));
+        ds.write(1n, Buffer.from("corrected"));
+        result = ds.readWithIndexData(1n);
+        assert(result !== null);
+        assert.deepEqual(Buffer.from(result[1]), Buffer.from("corrected"));
+        assert.deepEqual(Buffer.from(result[2]), Buffer.from([1, 2, 3]));
+
+        ds.append(1n, Buffer.from("!"));
+        result = ds.readWithIndexData(1n);
+        assert(result !== null);
+        assert.deepEqual(Buffer.from(result[1]), Buffer.from("corrected!"));
+        assert.deepEqual(Buffer.from(result[2]), Buffer.from([1, 2, 3]));
+        ds.close();
+      });
+    });
+
+    it("empty append keeps data and index data while validating length", () => {
+      withStore((store) => {
+        store.createDataset("indexed", "data", { indexDataSize: 3 });
+        const ds = store.openDataset("indexed", "data");
+        ds.writeWithIndexData(100n, Buffer.from("abc"), Buffer.from([1, 2, 3]));
+
+        ds.appendWithIndexData(100n, Buffer.alloc(0), Buffer.from([7, 8, 9]));
+        let result = ds.readWithIndexData(100n);
+        assert(result !== null);
+        assert.deepEqual(Buffer.from(result[1]), Buffer.from("abc"));
+        assert.deepEqual(Buffer.from(result[2]), Buffer.from([1, 2, 3]));
+
+        assert.throws(() =>
+          ds.appendWithIndexData(100n, Buffer.alloc(0), Buffer.from([7, 8])),
+        );
+        result = ds.readWithIndexData(100n);
+        assert(result !== null);
+        assert.deepEqual(Buffer.from(result[2]), Buffer.from([1, 2, 3]));
+        ds.close();
+      });
+    });
+
+    it("write_now and append_now with index data follow existing clock conventions", () => {
+      withStore((store) => {
+        store.createDataset("indexed", "data", { indexDataSize: 2 });
+        const ds = store.openDataset("indexed", "data");
+
+        const before = Math.floor(Date.now() / 1000);
+        ds.writeNowWithIndexData(Buffer.from("now"), Buffer.from([1, 2]));
+        const after = Math.floor(Date.now() / 1000);
+
+        const written = ds.readLatestWithIndexData();
+        assert(written !== null);
+        const [ts, data, indexData] = written;
+        assert.equal(typeof ts, "bigint");
+        assert(ts >= BigInt(before) && ts <= BigInt(after));
+        assert.deepEqual(Buffer.from(data), Buffer.from("now"));
+        assert.deepEqual(Buffer.from(indexData), Buffer.from([1, 2]));
+
+        ds.appendNowWithIndexData(Buffer.from("-more"), Buffer.from([3, 4]));
+        const appended = ds.readLatestWithIndexData();
+        assert(appended !== null);
+        assert.deepEqual(Buffer.from(appended[2]), Buffer.from([3, 4]));
+        if (appended[0] === ts) {
+          assert.deepEqual(Buffer.from(appended[1]), Buffer.from("now-more"));
+        } else {
+          assert.deepEqual(Buffer.from(appended[1]), Buffer.from("-more"));
+        }
+        ds.close();
+      });
+    });
+
+    it("read-only datasets reject index-data writes", () => {
+      const dir = makeTmpDir();
+      try {
+        const store = Store.open(dir, { enableBackgroundThread: false });
+        store.createDataset("indexed", "data", { indexDataSize: 2 });
+        store.close();
+
+        const readOnly = Store.open(dir, {
+          enableBackgroundThread: false,
+          readOnly: true,
+        });
+        const ds = readOnly.openDataset("indexed", "data");
+        assert.throws(() => ds.writeWithIndexData(1n, Buffer.from("a"), Buffer.from([1, 2])));
+        assert.throws(() => ds.appendWithIndexData(1n, Buffer.from("a"), Buffer.from([1, 2])));
+        ds.close();
+        readOnly.close();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
   describe("closed dataset operations", () => {
     it("operations on closed dataset throw", () => {
       withStore((store) => {

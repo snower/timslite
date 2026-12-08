@@ -140,10 +140,18 @@ export class Store {
 
 export class Dataset {
   write(timestamp: number | bigint, data: Buffer | Uint8Array): void
+  writeWithIndexData(timestamp: bigint, data: Buffer | Uint8Array, indexData: Buffer | Uint8Array): void
+  writeNow(data: Buffer | Uint8Array): void
+  writeNowWithIndexData(data: Buffer | Uint8Array, indexData: Buffer | Uint8Array): void
   append(timestamp: number | bigint, data: Buffer | Uint8Array): void
+  appendWithIndexData(timestamp: bigint, data: Buffer | Uint8Array, indexData: Buffer | Uint8Array): void
+  appendNow(data: Buffer | Uint8Array): void
+  appendNowWithIndexData(data: Buffer | Uint8Array, indexData: Buffer | Uint8Array): void
   delete(timestamp: number | bigint): void
   read(timestamp: number | bigint): [bigint, Buffer] | null
+  readWithIndexData(timestamp: bigint): [bigint, Buffer, Buffer] | null
   readLatest(): [bigint, Buffer] | null
+  readLatestWithIndexData(): [bigint, Buffer, Buffer] | null
   readExist(timestamp: number | bigint): boolean
   readLength(timestamp: number | bigint): number | null
   query(startTs: number | bigint, endTs: number | bigint): QueryIterator

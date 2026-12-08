@@ -50,7 +50,7 @@
 - **稀疏索引乱序补点**: [段尾预留、满段均分与前置段](docs/design/time-index.md#79-稀疏索引乱序补点) → [查询游标重定位](docs/design/query-iterator.md#七稀疏索引结构变更)
 - **删除记录**: [数据集操作·§9.3 删除操作](docs/design/dataset-operations.md#93-删除操作-datasetdelete) → [索引连续存储·§23.5 哨兵值设计](docs/design/index-continuous.md#235-哨兵值设计)
 - **读取数据**: [时间索引](docs/design/time-index.md) → [数据集操作·读取流程](docs/design/dataset-operations.md#十读取流程详解) → [数据集读操作](docs/design/dataset-read-operations.md) → [查询迭代器](docs/design/query-iterator.md) → [后台任务与缓存](docs/design/background-and-cache.md)
-- **固定长度索引数据**: [DataSet API 契约](docs/design/dataset-operations.md#固定长度索引数据)。本期不改变查询语法或执行行为。
+- **固定长度索引数据**: [DataSet API 契约](docs/design/dataset-operations.md#固定长度索引数据)与[各语言 wrapper 设计](docs/superpowers/specs/2026-12-08-wrapper-index-data-design.md)。不改变查询语法或执行行为。
 - **数据保留回收**: `retention_window == 0` 时禁用。`timestamp_units_per_seconds == 0` 保持基于 `latest_written_timestamp` 的 legacy 阈值; 非零值使用当前 Unix seconds × units 的 wall-clock 阈值、严格过期边界和持久化单调 floor。详见 [数据集操作·§11](docs/design/dataset-operations.md#十一数据保留-retention-与回收) → [后台任务·§17.8](docs/design/background-and-cache.md#178-retention-reclaim-数据保留回收)。
 - **C ABI 集成**: [Store 与 C ABI Wrapper](docs/design/store-and-ffi.md)
 - **崩溃安全**: [内存与并发](docs/design/memory-and-concurrency.md#崩溃安全)

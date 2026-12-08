@@ -60,6 +60,7 @@
 | 49 | Compact Index | ✅ 完成 | [phase-49-compact-index.md](docs/plan/phase-49-compact-index.md) |
 | 50 | 稀疏索引乱序补点 | ✅ 核心已实现 | [phase-50-sparse-index-backfill.md](docs/plan/phase-50-sparse-index-backfill.md) |
 | 51 | DataSet 固定长度索引数据 | ✅ 完成 | [phase-51-dataset-index-data.md](docs/plan/phase-51-dataset-index-data.md) |
+| 52 | 固定长度索引数据 wrapper | ✅ 完成 | [phase-52-wrapper-index-data.md](docs/plan/phase-52-wrapper-index-data.md) |
 | PY | Python Package (PyO3) | ✅ 完成 | [wrapper/python/plan.md](wrapper/python/plan.md) |
 | NODE | Node.js Package (Node-API) | ✅ 完成 | [wrapper/nodejs/plan.md](wrapper/nodejs/plan.md) |
 | JAVA | Java Package (UniFFI) | ✅ 完成 | [wrapper/java/plan.md](wrapper/java/plan.md) |

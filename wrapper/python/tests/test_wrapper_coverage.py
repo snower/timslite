@@ -127,9 +127,15 @@ class TestFFICoverage:
         """Dataset class has all expected methods."""
         expected_methods = [
             "write",
+            "write_with_index_data",
+            "write_now_with_index_data",
             "read",
             "read_latest",
+            "read_with_index_data",
+            "read_latest_with_index_data",
             "append",
+            "append_with_index_data",
+            "append_now_with_index_data",
             "delete",
             "query",
             "query_all",

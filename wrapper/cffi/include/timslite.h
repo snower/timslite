@@ -442,6 +442,86 @@ int tmsl_dataset_append_now(void* dataset,
                             char* err_buf, size_t err_buf_len);
 
 /**
+ * Write a record with fixed-length custom index data.
+ *
+ * Requires index_data_len == the dataset's configured index_data_size;
+ * otherwise returns -1 with an InvalidData error before writing anything.
+ *
+ * @param dataset        Opaque dataset pointer.
+ * @param timestamp      Timestamp (unit must match the dataset's timestamp scheme).
+ * @param data           Raw data bytes.
+ * @param data_len       Length of data.
+ * @param index_data     Custom index bytes (exactly index_data_size bytes).
+ * @param index_data_len Length of index_data.
+ * @param err_buf        Buffer for error message.
+ * @param err_buf_len    Length of error buffer.
+ * @return 0 on success, -1 on error.
+ */
+int tmsl_dataset_write_with_index_data(void* dataset, int64_t timestamp,
+                                       const unsigned char* data, size_t data_len,
+                                       const unsigned char* index_data, size_t index_data_len,
+                                       char* err_buf, size_t err_buf_len);
+
+/**
+ * Append bytes to a dataset record with fixed-length custom index data.
+ *
+ * Same append rules as tmsl_dataset_append; index_data_len must equal the
+ * dataset's configured index_data_size.
+ *
+ * @param dataset        Opaque dataset pointer.
+ * @param timestamp      Timestamp to append/create.
+ * @param data           Raw data bytes to append.
+ * @param data_len       Length of data.
+ * @param index_data     Custom index bytes (exactly index_data_size bytes).
+ * @param index_data_len Length of index_data.
+ * @param err_buf        Buffer for error message.
+ * @param err_buf_len    Length of error buffer.
+ * @return 0 on success, -1 on error.
+ */
+int tmsl_dataset_append_with_index_data(void* dataset, int64_t timestamp,
+                                        const unsigned char* data, size_t data_len,
+                                        const unsigned char* index_data, size_t index_data_len,
+                                        char* err_buf, size_t err_buf_len);
+
+/**
+ * Write a record with custom index data using the current Unix timestamp.
+ *
+ * Equivalent to tmsl_dataset_write_with_index_data with time(NULL) as timestamp.
+ *
+ * @param dataset        Opaque dataset pointer.
+ * @param data           Raw data bytes.
+ * @param data_len       Length of data.
+ * @param index_data     Custom index bytes (exactly index_data_size bytes).
+ * @param index_data_len Length of index_data.
+ * @param err_buf        Buffer for error message.
+ * @param err_buf_len    Length of error buffer.
+ * @return 0 on success, -1 on error.
+ */
+int tmsl_dataset_write_now_with_index_data(void* dataset,
+                                           const unsigned char* data, size_t data_len,
+                                           const unsigned char* index_data, size_t index_data_len,
+                                           char* err_buf, size_t err_buf_len);
+
+/**
+ * Append data with custom index data using the current Unix timestamp.
+ *
+ * Equivalent to tmsl_dataset_append_with_index_data with time(NULL) as timestamp.
+ *
+ * @param dataset        Opaque dataset pointer.
+ * @param data           Raw data bytes to append.
+ * @param data_len       Length of data.
+ * @param index_data     Custom index bytes (exactly index_data_size bytes).
+ * @param index_data_len Length of index_data.
+ * @param err_buf        Buffer for error message.
+ * @param err_buf_len    Length of error buffer.
+ * @return 0 on success, -1 on error.
+ */
+int tmsl_dataset_append_now_with_index_data(void* dataset,
+                                            const unsigned char* data, size_t data_len,
+                                            const unsigned char* index_data, size_t index_data_len,
+                                            char* err_buf, size_t err_buf_len);
+
+/**
  * Delete the record at the given timestamp.
  *
  * Marks the index entry as sentinel (block_offset = 0xFFFFFFFFFFFFFFFF,
@@ -499,6 +579,57 @@ int tmsl_dataset_read_latest(void* dataset,
                              char* err_buf, size_t err_buf_len);
 
 /**
+ * Read a single record together with a copy of its fixed-length index data.
+ *
+ * On success (record found): allocates both `out_data` and `out_index_data`
+ * via malloc, sets `out_ts`, `out_data_len` and `out_index_data_len`. The two
+ * buffers are independently owned and must each be freed via `tmsl_data_free`.
+ * `out_index_data_len` is exactly the dataset's configured index_data_size
+ * (may be zero). All output pointers are validated before any result is
+ * published; on not-found or error no ownership is transferred.
+ *
+ * @param dataset           Opaque dataset pointer.
+ * @param timestamp         Exact timestamp to read.
+ * @param out_ts            Output: actual timestamp of the record returned.
+ * @param out_data          Output: pointer to data (malloc'd, free via tmsl_data_free).
+ * @param out_data_len      Output: data length in bytes.
+ * @param out_index_data    Output: pointer to index data (malloc'd, free via tmsl_data_free).
+ * @param out_index_data_len Output: index data length in bytes.
+ * @param err_buf           Buffer for error message.
+ * @param err_buf_len       Length of error buffer.
+ * @return 0 = success, 1 = not found (or filler/deleted/expired), -1 = error.
+ */
+int tmsl_dataset_read_with_index_data(void* dataset, int64_t timestamp,
+                                      int64_t* out_ts,
+                                      unsigned char** out_data, size_t* out_data_len,
+                                      unsigned char** out_index_data, size_t* out_index_data_len,
+                                      char* err_buf, size_t err_buf_len);
+
+/**
+ * Read the record at the maximum written timestamp with its index data.
+ *
+ * Matches tmsl_dataset_read_latest absence behavior: does not search backward
+ * for the latest valid record. Both output buffers are independently owned and
+ * must each be freed via `tmsl_data_free`.
+ *
+ * @param dataset            Opaque dataset pointer.
+ * @param out_ts             Output: actual timestamp of the record returned.
+ * @param out_data           Output: pointer to data (malloc'd, free via tmsl_data_free).
+ * @param out_data_len       Output: data length in bytes.
+ * @param out_index_data     Output: pointer to index data (malloc'd, free via tmsl_data_free).
+ * @param out_index_data_len Output: index data length in bytes.
+ * @param err_buf            Buffer for error message.
+ * @param err_buf_len        Length of error buffer.
+ * @return 0 = success, 1 = not found/empty/deleted latest, -1 = error.
+ */
+int tmsl_dataset_read_latest_with_index_data(void* dataset,
+                                             int64_t* out_ts,
+                                             unsigned char** out_data, size_t* out_data_len,
+                                             unsigned char** out_index_data,
+                                             size_t* out_index_data_len,
+                                             char* err_buf, size_t err_buf_len);
+
+/**
  * Query records in a time range.
  *
  * The iterator owns a snapshot of matching index entries captured at query
@@ -528,6 +659,7 @@ int tmsl_iter_next(void* iter, int64_t* out_ts, unsigned char** out_data,
 
 /**
  * Free data returned by tmsl_dataset_read, tmsl_dataset_read_latest,
+ * tmsl_dataset_read_with_index_data, tmsl_dataset_read_latest_with_index_data,
  * tmsl_iter_next, or tmsl_queue_poll.
  * @param data         Pointer returned by a timslite FFI read/query/queue API.
  */

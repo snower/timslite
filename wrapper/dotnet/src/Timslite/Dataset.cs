@@ -105,6 +105,58 @@ public sealed class Dataset : IDisposable
         }
     }
 
+    public void WriteWithIndexData(long timestamp, byte[] data, byte[] indexData)
+    {
+        CheckNotClosed();
+        try
+        {
+            _bridge!.WriteWithIndexData(timestamp, data, indexData);
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
+    public void WriteNowWithIndexData(byte[] data, byte[] indexData)
+    {
+        CheckNotClosed();
+        try
+        {
+            _bridge!.WriteNowWithIndexData(data, indexData);
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
+    public void AppendWithIndexData(long timestamp, byte[] data, byte[] indexData)
+    {
+        CheckNotClosed();
+        try
+        {
+            _bridge!.AppendWithIndexData(timestamp, data, indexData);
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
+    public void AppendNowWithIndexData(byte[] data, byte[] indexData)
+    {
+        CheckNotClosed();
+        try
+        {
+            _bridge!.AppendNowWithIndexData(data, indexData);
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
     public void Delete(long timestamp)
     {
         CheckNotClosed();
@@ -152,6 +204,34 @@ public sealed class Dataset : IDisposable
         {
             var result = _bridge!.ReadLatest();
             return result is null ? null : ConvertRecord(result);
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
+    public RecordWithIndexData? ReadWithIndexData(long timestamp)
+    {
+        CheckNotClosed();
+        try
+        {
+            var result = _bridge!.ReadWithIndexData(timestamp);
+            return result is null ? null : ConvertRecordWithIndexData(result);
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
+    public RecordWithIndexData? ReadLatestWithIndexData()
+    {
+        CheckNotClosed();
+        try
+        {
+            var result = _bridge!.ReadLatestWithIndexData();
+            return result is null ? null : ConvertRecordWithIndexData(result);
         }
         catch (uniffi.timslite.TmslException e)
         {
@@ -268,5 +348,10 @@ public sealed class Dataset : IDisposable
     private static Record ConvertRecord(uniffi.timslite.Record r)
     {
         return new Record(r.Timestamp, r.Data);
+    }
+
+    private static RecordWithIndexData ConvertRecordWithIndexData(uniffi.timslite.RecordWithIndexData r)
+    {
+        return new RecordWithIndexData(r.Timestamp, r.Data, r.IndexData);
     }
 }

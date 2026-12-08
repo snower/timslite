@@ -21,6 +21,7 @@
 | DOTNET-9 | CI/native 发布准备 | ✅ 完成 | release workflow, native matrix, publish prep scripts |
 | DOTNET-10 | 跨层文档同步 | ✅ 完成 | README/root design/plan references after implementation |
 | DOTNET-11 | Wall-clock retention timestamp units | ⏳ 待实现 | `TimestampUnitsPerSeconds` config mapping, tests, and docs |
+| DOTNET-12 | Fixed-length index data methods | ✅ 完成 | `RecordWithIndexData`, write/append/read index-data methods, tests |
 
 除 DOTNET-11 外所有阶段已完成。.NET wrapper 现已可用, 详见 [README.md](README.md)。
 
@@ -274,6 +275,30 @@ wrapper/dotnet/
 - [x] 默认值为 `0`; `0` 保持按 latest written timestamp 的 legacy retention。
 - [x] 非零值表示每个 Unix 秒的 dataset timestamp units, 使 `RetentionWindow` 使用 wall-clock retention。
 - [x] 覆盖默认值、自定义值和 facade 到 UniFFI/Rust 的转换测试。
+
+---
+
+## Phase DOTNET-12: Fixed-length index data methods
+
+文件:
+
+- Modify: `wrapper/dotnet/native/src/timslite.udl`
+- Modify: `wrapper/dotnet/native/src/bridge.rs`
+- Modify: `wrapper/dotnet/native/src/lib.rs`
+- Modify: `wrapper/dotnet/generated/timslite.cs`
+- Modify: `wrapper/dotnet/src/Timslite/Records.cs`
+- Modify: `wrapper/dotnet/src/Timslite/Dataset.cs`
+- Create: `wrapper/dotnet/tests/Timslite.Tests/IndexDataTests.cs`
+- Modify: `wrapper/dotnet/README.md`
+
+任务:
+
+- [x] 在 UDL 暴露 `RecordWithIndexData` 和四个写入/追加、两个点读方法。
+- [x] 在 Rust bridge 调用 core `DataSet` index-data API, 保持 `(timestamp, data, index_data)` 语义。
+- [x] 用 `uniffi-bindgen-cs` 重新生成 tracked C# binding。
+- [x] 添加 public `RecordWithIndexData` 和 `Dataset` facade 方法, 保持原有 `Record` 不变。
+- [x] 添加 roundtrip、缺失、latest、`_now`、长度校验无副作用测试。
+- [x] `cargo check`/`cargo build` native, `dotnet build`/`dotnet test` wrapper。
 
 ---
 

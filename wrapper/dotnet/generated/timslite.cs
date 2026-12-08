@@ -865,6 +865,18 @@ static class _UniFFILib {
     
     
     
+
+
+
+
+
+
+
+
+
+
+
+
     
     
     
@@ -927,6 +939,28 @@ static class _UniFFILib {
     public static extern
 #endif
      void uniffi_timslite_dotnet_fn_method_datasetbridge_append_now(ulong @ptr,RustBuffer @data,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     void uniffi_timslite_dotnet_fn_method_datasetbridge_append_now_with_index_data(ulong @ptr,RustBuffer @data,RustBuffer @indexData,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     void uniffi_timslite_dotnet_fn_method_datasetbridge_append_with_index_data(ulong @ptr,long @timestamp,RustBuffer @data,RustBuffer @indexData,ref UniffiRustCallStatus _uniffi_out_err
     );
 
     #if NET8_0_OR_GREATER
@@ -1069,7 +1103,29 @@ static class _UniFFILib {
     [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     RustBuffer uniffi_timslite_dotnet_fn_method_datasetbridge_read_latest_with_index_data(ulong @ptr,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      RustBuffer uniffi_timslite_dotnet_fn_method_datasetbridge_read_length(ulong @ptr,long @timestamp,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     RustBuffer uniffi_timslite_dotnet_fn_method_datasetbridge_read_with_index_data(ulong @ptr,long @timestamp,ref UniffiRustCallStatus _uniffi_out_err
     );
 
     #if NET8_0_OR_GREATER
@@ -1092,6 +1148,28 @@ static class _UniFFILib {
     public static extern
 #endif
      void uniffi_timslite_dotnet_fn_method_datasetbridge_write_now(ulong @ptr,RustBuffer @data,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     void uniffi_timslite_dotnet_fn_method_datasetbridge_write_now_with_index_data(ulong @ptr,RustBuffer @data,RustBuffer @indexData,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     void uniffi_timslite_dotnet_fn_method_datasetbridge_write_with_index_data(ulong @ptr,long @timestamp,RustBuffer @data,RustBuffer @indexData,ref UniffiRustCallStatus _uniffi_out_err
     );
 
     #if NET8_0_OR_GREATER
@@ -2345,6 +2423,28 @@ static class _UniFFILib {
     [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_append_now_with_index_data(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_append_with_index_data(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_delete(
     );
 
@@ -2477,7 +2577,29 @@ static class _UniFFILib {
     [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_read_latest_with_index_data(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_read_length(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_read_with_index_data(
     );
 
     #if NET8_0_OR_GREATER
@@ -2500,6 +2622,28 @@ static class _UniFFILib {
     public static extern
 #endif
      ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_write_now(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_write_now_with_index_data(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_write_with_index_data(
     );
 
     #if NET8_0_OR_GREATER
@@ -3014,6 +3158,18 @@ static class _UniFFILib {
             }
         }
         {
+            var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_append_now_with_index_data();
+            if (checksum != 5956) {
+                throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_append_now_with_index_data` checksum `5956`, library returned `{checksum}`");
+            }
+        }
+        {
+            var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_append_with_index_data();
+            if (checksum != 11000) {
+                throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_append_with_index_data` checksum `11000`, library returned `{checksum}`");
+            }
+        }
+        {
             var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_delete();
             if (checksum != 37882) {
                 throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_delete` checksum `37882`, library returned `{checksum}`");
@@ -3086,9 +3242,21 @@ static class _UniFFILib {
             }
         }
         {
+            var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_read_latest_with_index_data();
+            if (checksum != 48959) {
+                throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_read_latest_with_index_data` checksum `48959`, library returned `{checksum}`");
+            }
+        }
+        {
             var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_read_length();
             if (checksum != 4360) {
                 throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_read_length` checksum `4360`, library returned `{checksum}`");
+            }
+        }
+        {
+            var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_read_with_index_data();
+            if (checksum != 35190) {
+                throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_read_with_index_data` checksum `35190`, library returned `{checksum}`");
             }
         }
         {
@@ -3101,6 +3269,18 @@ static class _UniFFILib {
             var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_write_now();
             if (checksum != 58291) {
                 throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_write_now` checksum `58291`, library returned `{checksum}`");
+            }
+        }
+        {
+            var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_write_now_with_index_data();
+            if (checksum != 48367) {
+                throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_write_now_with_index_data` checksum `48367`, library returned `{checksum}`");
+            }
+        }
+        {
+            var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_write_with_index_data();
+            if (checksum != 32936) {
+                throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_write_with_index_data` checksum `32936`, library returned `{checksum}`");
             }
         }
         {
@@ -3580,6 +3760,10 @@ internal interface IDatasetBridge {
     /// <exception cref="TmslException"></exception>
     void AppendNow(byte[] @data);
     /// <exception cref="TmslException"></exception>
+    void AppendNowWithIndexData(byte[] @data, byte[] @indexData);
+    /// <exception cref="TmslException"></exception>
+    void AppendWithIndexData(long @timestamp, byte[] @data, byte[] @indexData);
+    /// <exception cref="TmslException"></exception>
     void Delete(long @timestamp);
     /// <exception cref="TmslException"></exception>
     void Flush();
@@ -3602,11 +3786,19 @@ internal interface IDatasetBridge {
     /// <exception cref="TmslException"></exception>
     Record? ReadLatest();
     /// <exception cref="TmslException"></exception>
+    RecordWithIndexData? ReadLatestWithIndexData();
+    /// <exception cref="TmslException"></exception>
     uint? ReadLength(long @timestamp);
+    /// <exception cref="TmslException"></exception>
+    RecordWithIndexData? ReadWithIndexData(long @timestamp);
     /// <exception cref="TmslException"></exception>
     void Write(long @timestamp, byte[] @data);
     /// <exception cref="TmslException"></exception>
     void WriteNow(byte[] @data);
+    /// <exception cref="TmslException"></exception>
+    void WriteNowWithIndexData(byte[] @data, byte[] @indexData);
+    /// <exception cref="TmslException"></exception>
+    void WriteWithIndexData(long @timestamp, byte[] @data, byte[] @indexData);
 }
 internal class DatasetBridge : IDatasetBridge, IDisposable {
     protected ulong pointer;
@@ -3718,6 +3910,26 @@ internal class DatasetBridge : IDatasetBridge, IDisposable {
     
     
     /// <exception cref="TmslException"></exception>
+    public void AppendNowWithIndexData(byte[] @data, byte[] @indexData) {
+        CallWithPointer(thisPtr =>
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_timslite_dotnet_fn_method_datasetbridge_append_now_with_index_data(thisPtr, FfiConverterSequenceUInt8.INSTANCE.Lower(@data), FfiConverterSequenceUInt8.INSTANCE.Lower(@indexData), ref _status)
+));
+    }
+
+
+
+    /// <exception cref="TmslException"></exception>
+    public void AppendWithIndexData(long @timestamp, byte[] @data, byte[] @indexData) {
+        CallWithPointer(thisPtr =>
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_timslite_dotnet_fn_method_datasetbridge_append_with_index_data(thisPtr, FfiConverterInt64.INSTANCE.Lower(@timestamp), FfiConverterSequenceUInt8.INSTANCE.Lower(@data), FfiConverterSequenceUInt8.INSTANCE.Lower(@indexData), ref _status)
+));
+    }
+
+
+
+    /// <exception cref="TmslException"></exception>
     public void Delete(long @timestamp) {
         CallWithPointer(thisPtr =>
     _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
@@ -3826,6 +4038,15 @@ internal class DatasetBridge : IDatasetBridge, IDisposable {
     
     
     /// <exception cref="TmslException"></exception>
+    public RecordWithIndexData? ReadLatestWithIndexData() {
+        return CallWithPointer(thisPtr => FfiConverterOptionalTypeRecordWithIndexData.INSTANCE.Lift(
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_timslite_dotnet_fn_method_datasetbridge_read_latest_with_index_data(thisPtr,  ref _status)
+)));
+    }
+
+
+    /// <exception cref="TmslException"></exception>
     public uint? ReadLength(long @timestamp) {
         return CallWithPointer(thisPtr => FfiConverterOptionalUInt32.INSTANCE.Lift(
     _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
@@ -3834,6 +4055,15 @@ internal class DatasetBridge : IDatasetBridge, IDisposable {
     }
     
     
+    /// <exception cref="TmslException"></exception>
+    public RecordWithIndexData? ReadWithIndexData(long @timestamp) {
+        return CallWithPointer(thisPtr => FfiConverterOptionalTypeRecordWithIndexData.INSTANCE.Lift(
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_timslite_dotnet_fn_method_datasetbridge_read_with_index_data(thisPtr, FfiConverterInt64.INSTANCE.Lower(@timestamp), ref _status)
+)));
+    }
+
+
     /// <exception cref="TmslException"></exception>
     public void Write(long @timestamp, byte[] @data) {
         CallWithPointer(thisPtr =>
@@ -3854,6 +4084,26 @@ internal class DatasetBridge : IDatasetBridge, IDisposable {
     
     
     
+    /// <exception cref="TmslException"></exception>
+    public void WriteNowWithIndexData(byte[] @data, byte[] @indexData) {
+        CallWithPointer(thisPtr =>
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_timslite_dotnet_fn_method_datasetbridge_write_now_with_index_data(thisPtr, FfiConverterSequenceUInt8.INSTANCE.Lower(@data), FfiConverterSequenceUInt8.INSTANCE.Lower(@indexData), ref _status)
+));
+    }
+
+
+
+    /// <exception cref="TmslException"></exception>
+    public void WriteWithIndexData(long @timestamp, byte[] @data, byte[] @indexData) {
+        CallWithPointer(thisPtr =>
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_timslite_dotnet_fn_method_datasetbridge_write_with_index_data(thisPtr, FfiConverterInt64.INSTANCE.Lower(@timestamp), FfiConverterSequenceUInt8.INSTANCE.Lower(@data), FfiConverterSequenceUInt8.INSTANCE.Lower(@indexData), ref _status)
+));
+    }
+
+
+
 
     
 }
@@ -5832,6 +6082,40 @@ class FfiConverterTypeRecord: FfiConverterRustBuffer<Record> {
 
 
 
+internal record RecordWithIndexData (
+    long Timestamp,
+    byte[] Data,
+    byte[] IndexData
+) {
+}
+
+class FfiConverterTypeRecordWithIndexData: FfiConverterRustBuffer<RecordWithIndexData> {
+    public static FfiConverterTypeRecordWithIndexData INSTANCE = new FfiConverterTypeRecordWithIndexData();
+
+    public override RecordWithIndexData Read(BigEndianStream stream) {
+        return new RecordWithIndexData(
+            Timestamp: FfiConverterInt64.INSTANCE.Read(stream),
+            Data: FfiConverterSequenceUInt8.INSTANCE.Read(stream),
+            IndexData: FfiConverterSequenceUInt8.INSTANCE.Read(stream)
+        );
+    }
+
+    public override int AllocationSize(RecordWithIndexData value) {
+        return 0
+            + FfiConverterInt64.INSTANCE.AllocationSize(value.Timestamp)
+            + FfiConverterSequenceUInt8.INSTANCE.AllocationSize(value.Data)
+            + FfiConverterSequenceUInt8.INSTANCE.AllocationSize(value.IndexData);
+    }
+
+    public override void Write(RecordWithIndexData value, BigEndianStream stream) {
+            FfiConverterInt64.INSTANCE.Write(value.Timestamp, stream);
+            FfiConverterSequenceUInt8.INSTANCE.Write(value.Data, stream);
+            FfiConverterSequenceUInt8.INSTANCE.Write(value.IndexData, stream);
+    }
+}
+
+
+
 internal record StoreConfig (
     ulong? FlushIntervalSecs, 
     ulong? IdleTimeoutSecs, 
@@ -6474,6 +6758,37 @@ class FfiConverterOptionalTypeRecord: FfiConverterRustBuffer<Record?> {
         } else {
             stream.WriteByte(1);
             FfiConverterTypeRecord.INSTANCE.Write((Record)value, stream);
+        }
+    }
+}
+
+
+
+
+class FfiConverterOptionalTypeRecordWithIndexData: FfiConverterRustBuffer<RecordWithIndexData?> {
+    public static FfiConverterOptionalTypeRecordWithIndexData INSTANCE = new FfiConverterOptionalTypeRecordWithIndexData();
+
+    public override RecordWithIndexData? Read(BigEndianStream stream) {
+        if (stream.ReadByte() == 0) {
+            return null;
+        }
+        return FfiConverterTypeRecordWithIndexData.INSTANCE.Read(stream);
+    }
+
+    public override int AllocationSize(RecordWithIndexData? value) {
+        if (value == null) {
+            return 1;
+        } else {
+            return 1 + FfiConverterTypeRecordWithIndexData.INSTANCE.AllocationSize((RecordWithIndexData)value);
+        }
+    }
+
+    public override void Write(RecordWithIndexData? value, BigEndianStream stream) {
+        if (value == null) {
+            stream.WriteByte(0);
+        } else {
+            stream.WriteByte(1);
+            FfiConverterTypeRecordWithIndexData.INSTANCE.Write((RecordWithIndexData)value, stream);
         }
     }
 }

@@ -1278,3 +1278,273 @@ fn cffi_dataset_create_index_reserved_size_validation_and_continuous_mode() {
 
     assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
 }
+
+fn create_index_data_dataset(store: *mut c_void, name: &str, err: &mut [c_char]) -> *mut c_void {
+    let name = CString::new(name).unwrap();
+    let kind = CString::new("micro").unwrap();
+    let config = TmslDatasetConfigFFI {
+        version: 5,
+        data_segment_size: 1024 * 1024,
+        index_segment_size: 256 * 1024,
+        initial_data_segment_size: 1024 * 1024,
+        initial_index_segment_size: 256 * 1024,
+        retention_window: 0,
+        timestamp_units_per_seconds: 0,
+        compress_level: 6,
+        compress_type: 0,
+        index_continuous: 0,
+        enable_journal: 0,
+        index_data_size: 3,
+    };
+    tmsl_dataset_create_with_config(
+        store,
+        name.as_ptr(),
+        kind.as_ptr(),
+        &config,
+        err.as_mut_ptr(),
+        err.len(),
+    )
+}
+
+#[test]
+fn cffi_dataset_with_index_data_roundtrip_and_ownership() {
+    let (_tmp, _kind, store, mut err) = open_cffi_store();
+    let dataset = create_index_data_dataset(store, "index-data", &mut err);
+    assert!(!dataset.is_null(), "create error: {}", error_text(&err));
+
+    // write_with_index_data then append_with_index_data to the same tail.
+    let first = b"a";
+    let first_index = [1u8, 2, 3];
+    assert_eq!(
+        tmsl_dataset_write_with_index_data(
+            dataset,
+            100,
+            first.as_ptr(),
+            first.len(),
+            first_index.as_ptr(),
+            first_index.len(),
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "write_with_index_data failed: {}",
+        error_text(&err)
+    );
+    let second = b"b";
+    let second_index = [4u8, 5, 6];
+    assert_eq!(
+        tmsl_dataset_append_with_index_data(
+            dataset,
+            100,
+            second.as_ptr(),
+            second.len(),
+            second_index.as_ptr(),
+            second_index.len(),
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "append_with_index_data failed: {}",
+        error_text(&err)
+    );
+
+    let mut ts = -1i64;
+    let mut data: *mut c_uchar = ptr::null_mut();
+    let mut data_len = 0usize;
+    let mut index_data: *mut c_uchar = ptr::null_mut();
+    let mut index_data_len = 0usize;
+    assert_eq!(
+        tmsl_dataset_read_with_index_data(
+            dataset,
+            100,
+            &mut ts,
+            &mut data,
+            &mut data_len,
+            &mut index_data,
+            &mut index_data_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "read_with_index_data failed: {}",
+        error_text(&err)
+    );
+    assert_eq!(ts, 100);
+    assert_eq!(unsafe { std::slice::from_raw_parts(data, data_len) }, b"ab");
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(index_data, index_data_len) },
+        &second_index
+    );
+
+    // Missing timestamp: no partial publication.
+    let mut missing_ts = -1i64;
+    let mut missing_data: *mut c_uchar = ptr::null_mut();
+    let mut missing_data_len = 1usize;
+    let mut missing_index: *mut c_uchar = ptr::null_mut();
+    let mut missing_index_len = 1usize;
+    assert_eq!(
+        tmsl_dataset_read_with_index_data(
+            dataset,
+            101,
+            &mut missing_ts,
+            &mut missing_data,
+            &mut missing_data_len,
+            &mut missing_index,
+            &mut missing_index_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        1
+    );
+    assert_eq!(missing_ts, -1);
+    assert!(missing_data.is_null());
+    assert_eq!(missing_data_len, 1);
+    assert!(missing_index.is_null());
+    assert_eq!(missing_index_len, 1);
+
+    // Invalid index length writes nothing.
+    let wrong_index = [1u8, 2];
+    assert_eq!(
+        tmsl_dataset_write_with_index_data(
+            dataset,
+            200,
+            b"x".as_ptr(),
+            1,
+            wrong_index.as_ptr(),
+            wrong_index.len(),
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert!(
+        error_text(&err).contains("index data length"),
+        "unexpected error: {}",
+        error_text(&err)
+    );
+    assert_eq!(
+        tmsl_dataset_read_exist(dataset, 200, err.as_mut_ptr(), err.len()),
+        0,
+        "invalid write must not create a record"
+    );
+    // Empty append still validates index length.
+    assert_eq!(
+        tmsl_dataset_append_with_index_data(
+            dataset,
+            100,
+            b"".as_ptr(),
+            0,
+            wrong_index.as_ptr(),
+            wrong_index.len(),
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+
+    // Prevalidate every output address before touching caller memory.
+    let mut sentinel_ts = -7i64;
+    let mut sentinel_data: *mut c_uchar = ptr::null_mut();
+    let mut sentinel_data_len = 9usize;
+    let mut sentinel_index_len = 9usize;
+    assert_eq!(
+        tmsl_dataset_read_with_index_data(
+            dataset,
+            100,
+            &mut sentinel_ts,
+            &mut sentinel_data,
+            &mut sentinel_data_len,
+            ptr::null_mut(),
+            &mut sentinel_index_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(sentinel_ts, -7);
+    assert!(sentinel_data.is_null());
+    assert_eq!(sentinel_data_len, 9);
+    assert_eq!(sentinel_index_len, 9);
+
+    // _now variants: latest points at the most recently written record.
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let append_now_index = [10u8, 11, 12];
+    assert_eq!(
+        tmsl_dataset_append_now_with_index_data(
+            dataset,
+            b"m".as_ptr(),
+            1,
+            append_now_index.as_ptr(),
+            append_now_index.len(),
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "append_now_with_index_data failed: {}",
+        error_text(&err)
+    );
+    let write_now_index = [7u8, 8, 9];
+    assert_eq!(
+        tmsl_dataset_write_now_with_index_data(
+            dataset,
+            b"n".as_ptr(),
+            1,
+            write_now_index.as_ptr(),
+            write_now_index.len(),
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "write_now_with_index_data failed: {}",
+        error_text(&err)
+    );
+    let after = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
+    let mut latest_ts = 0i64;
+    let mut latest_data: *mut c_uchar = ptr::null_mut();
+    let mut latest_data_len = 0usize;
+    let mut latest_index: *mut c_uchar = ptr::null_mut();
+    let mut latest_index_len = 0usize;
+    assert_eq!(
+        tmsl_dataset_read_latest_with_index_data(
+            dataset,
+            &mut latest_ts,
+            &mut latest_data,
+            &mut latest_data_len,
+            &mut latest_index,
+            &mut latest_index_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "read_latest_with_index_data failed: {}",
+        error_text(&err)
+    );
+    assert!(
+        (before..=after).contains(&latest_ts),
+        "write_now timestamp {latest_ts} should be in [{before}, {after}]"
+    );
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(latest_data, latest_data_len) },
+        b"n"
+    );
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(latest_index, latest_index_len) },
+        &write_now_index
+    );
+
+    // Buffers are independently owned and freed.
+    tmsl_data_free(data.cast::<c_void>());
+    tmsl_data_free(index_data.cast::<c_void>());
+    tmsl_data_free(latest_data.cast::<c_void>());
+    tmsl_data_free(latest_index.cast::<c_void>());
+
+    close_dataset(dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}

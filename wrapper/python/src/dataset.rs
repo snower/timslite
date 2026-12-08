@@ -105,6 +105,81 @@ impl PyDataset {
         wrap(self.inner.append_now(&data))
     }
 
+    /// Write a record with explicit fixed-length index data.
+    ///
+    /// Args:
+    ///     timestamp: Signed i64 business timestamp. Negative values and 0 are valid.
+    ///     data: Payload bytes.
+    ///     index_data: Exactly `index_data_size` bytes configured at dataset creation.
+    ///
+    /// Raises:
+    ///     TmslInvalidDataError: index_data length mismatch or oversized record.
+    fn write_with_index_data(
+        &mut self,
+        timestamp: i64,
+        data: Vec<u8>,
+        index_data: Vec<u8>,
+    ) -> PyResult<()> {
+        if self.read_only {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "Dataset is read-only",
+            ));
+        }
+        wrap(
+            self.inner
+                .write_with_index_data(timestamp, &data, &index_data),
+        )
+    }
+
+    /// Write with explicit index data using the dataset's wall-clock timestamp units.
+    ///
+    /// Raises:
+    ///     TmslInvalidDataError: index_data length mismatch or oversized record.
+    fn write_now_with_index_data(&mut self, data: Vec<u8>, index_data: Vec<u8>) -> PyResult<()> {
+        if self.read_only {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "Dataset is read-only",
+            ));
+        }
+        wrap(self.inner.write_now_with_index_data(&data, &index_data))
+    }
+
+    /// Append bytes to a record with explicit fixed-length index data.
+    ///
+    /// Appending to the latest tail replaces the record's index data.
+    ///
+    /// Raises:
+    ///     TmslInvalidDataError: index_data length mismatch or oversized record.
+    fn append_with_index_data(
+        &mut self,
+        timestamp: i64,
+        data: Vec<u8>,
+        index_data: Vec<u8>,
+    ) -> PyResult<()> {
+        if self.read_only {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "Dataset is read-only",
+            ));
+        }
+        wrap(
+            self.inner
+                .append_with_index_data(timestamp, &data, &index_data),
+        )
+    }
+
+    /// Append with explicit index data using the dataset's wall-clock timestamp units.
+    ///
+    /// Raises:
+    ///     TmslInvalidDataError: index_data length mismatch or oversized record.
+    fn append_now_with_index_data(&mut self, data: Vec<u8>, index_data: Vec<u8>) -> PyResult<()> {
+        if self.read_only {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "Dataset is read-only",
+            ));
+        }
+        wrap(self.inner.append_now_with_index_data(&data, &index_data))
+    }
+
     /// Read a single record by timestamp.
     ///
     /// Args:
@@ -120,6 +195,26 @@ impl PyDataset {
     /// Read the latest written timestamp's record without falling back.
     fn read_latest(&mut self) -> PyResult<Option<(i64, Vec<u8>)>> {
         wrap(self.inner.read_latest())
+    }
+
+    /// Read a record and its fixed-length index data by timestamp.
+    ///
+    /// Returns:
+    ///     Optional[tuple[int, bytes, bytes]]: (timestamp, data, index_data) if
+    ///         found, or None when the timestamp does not exist, is deleted, or
+    ///         is expired. `index_data` is exactly `index_data_size` bytes.
+    #[allow(clippy::type_complexity)]
+    fn read_with_index_data(
+        &mut self,
+        timestamp: i64,
+    ) -> PyResult<Option<(i64, Vec<u8>, Vec<u8>)>> {
+        wrap(self.inner.read_with_index_data(timestamp))
+    }
+
+    /// Read the latest written timestamp's record and index data without falling back.
+    #[allow(clippy::type_complexity)]
+    fn read_latest_with_index_data(&mut self) -> PyResult<Option<(i64, Vec<u8>, Vec<u8>)>> {
+        wrap(self.inner.read_latest_with_index_data())
     }
 
     /// Inspect dataset configuration and runtime state.

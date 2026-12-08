@@ -71,6 +71,29 @@ reservation in bytes. Leaving it unset uses the core defaults (1024 sparse, 0
 continuous); `0` only disables the reservation and still allows backfill.
 Continuous mode rejects a non-zero reservation.
 
+### Fixed-Length Index Data
+
+Datasets created with `index_data_size=N` reserve `N` immutable bytes per entry
+for caller-defined index data. The `*_with_index_data` methods write and read
+that data alongside the record; ordinary reads keep returning
+`(timestamp, data)`.
+
+```python
+store.create_dataset("sensor", "waveform", index_data_size=4)
+ds = store.open_dataset("sensor", "waveform")
+ds.write_with_index_data(100, b"reading", b"\x01\x02\x03\x04")
+ds.append_with_index_data(100, b"_more", b"\x05\x06\x07\x08")
+
+ts, data, index = ds.read_with_index_data(100)
+# (100, b"reading_more", b"\x05\x06\x07\x08")
+latest = ds.read_latest_with_index_data()  # -> (ts, data, index) or None
+```
+
+`index_data` must be exactly `index_data_size` bytes (empty for `N=0`);
+mismatches raise `TmslInvalidDataError`. The write/append variants are
+`write_with_index_data`, `write_now_with_index_data`,
+`append_with_index_data` and `append_now_with_index_data`.
+
 ### Manual Background Tasks
 
 When `enable_background_thread=False`, the store does not spawn an internal

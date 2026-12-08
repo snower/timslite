@@ -96,6 +96,39 @@ try (Dataset ds = store.openDataset("metrics", "cpu")) {
 }
 ```
 
+### Writing and Reading with Index Data
+
+Datasets created with a nonzero `indexDataSize` reserve fixed-length custom
+bytes on every index entry. Use the `*WithIndexData` methods to write and read
+them. Each index-data argument must match the configured size exactly (an empty
+array when `indexDataSize` is `0`); a wrong length is rejected without mutating
+the dataset.
+
+```java
+CreateDatasetOptions options = CreateDatasetOptionsBuilder.builder()
+        .config(DatasetConfigBuilder.builder().indexDataSize(3L).build())
+        .build();
+store.createDataset("metrics", "indexed", options);
+
+try (Dataset ds = store.openDataset("metrics", "indexed")) {
+    ds.writeWithIndexData(1700000000L, new byte[]{1, 2, 3}, new byte[]{10, 20, 30});
+
+    RecordWithIndexData rec = ds.readWithIndexData(1700000000L);
+    if (rec != null) {
+        byte[] data = rec.getData();           // {1, 2, 3}
+        byte[] index = rec.getIndexData();     // {10, 20, 30}
+    }
+
+    ds.appendWithIndexData(1700000000L, new byte[]{4, 5}, new byte[]{40, 50, 60});
+    RecordWithIndexData latest = ds.readLatestWithIndexData();
+}
+```
+
+`writeNowWithIndexData` and `appendNowWithIndexData` use the same wall-clock
+convention as `writeNow` / `appendNow`. `Record` and the existing methods are
+unchanged; `readWithIndexData` / `readLatestWithIndexData` return `null` when
+the record is absent, deleted, or expired.
+
 ### Querying Data with Range
 
 ```java
