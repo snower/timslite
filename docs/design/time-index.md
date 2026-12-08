@@ -77,7 +77,7 @@ impl TimeIndex {
 
 每段 immutable meta 新增 `base_block_offset: u64`。取触发创建的真实 entry 的绝对 block 起点，不取追加后的写游标；为补 filler 而创建的段，也接收本次真实写入的 block 起点。base 创建后不变。历史更新指向新 tail 时仍必须校验范围，负差值或超限显式报错，禁止截断或自动换段。
 
-本轮不增加自定义数据读写 API。新 entry/filler 的预留区初始化为零；已有真实 entry 的定位字段更新仅修改核心，保留预留区；delete 清零预留区，删除后重写重新初始化。预留区允许非零，不再执行 reserved-zero 校验；对齐 padding 始终校验零。
+自定义数据可通过 Rust `DataSet` 的 `*_with_index_data` API 读写。显式写入恰好 `N` 字节；普通写入新建 entry 时填零，更新已有真实 entry 时保留扩展区。filler 和 delete 清零，删除后重写按新建处理。稀疏索引移动或分裂必须保留其他有效 slot 的扩展区；对齐 padding 始终为零。启用这些 API 不改变现有索引格式版本。
 
 本次为不兼容格式调整：索引版本升级，旧版本拒绝打开，不提供迁移、兼容读取或自动升级。新 dataset meta 必须包含 index_data_size；segment meta 的该值必须与 dataset 一致。JournalIndexInfo 保持独立 18 字节绝对定位编码，不记录扩展数据。
 

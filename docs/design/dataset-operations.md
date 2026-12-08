@@ -272,7 +272,7 @@ DataSet::write(timestamp, data):
 2. **回退 (非错误)**: 如果最后一个 block 已经 `SEALED|COMPRESSED`、record 不是最后一条, 或最新数据段无打开的映射 — 无法原地修改时, 自动回退为**乱序写入**: 新数据追加到最新数据段 (新的 pending block), 索引条目原地更新为新的 (block_offset, in_block_offset), 同时旧数据所在段的 `invalid_record_count += 1`, 并 invalidate 旧索引对应的全局缓存 key
 3. **支持 tail-only 变 size**: 新 data 可以比原 data 大或小, 但仅限 record 已经是 block payload 的最后一段字节; 不移动任何后续 block/record 字节。若校验发现 record 后仍有字节, 原地覆盖返回错误并由 correction 路径回退为乱序写入。
 4. **索引不变**: block_offset + in_block_offset 仍指向同一 record 起始位置, data_len (u32) 更新为新长度
-5. **索引条目不变**: 索引中的 block_offset/in_block_offset 字段无需修改
+5. **索引核心不变**: 原地纠正无需修改定位字段；显式传入的索引数据仍替换扩展区。
 6. **latest_written_timestamp**: 不变
 
 **需要更新的 5 个字段**:
@@ -332,7 +332,13 @@ DataSet::write(timestamp, data):
 //        // 无旧索引和旧数据, invalid_record_count 不变
 ```
 
-> **索引原地更新**: 索引条目 16 字节核心通过 mmap 更新（保留扩展区，delete 清零）, 不改变条目总数。
+> **索引原地更新**: 索引条目 16 字节核心通过 mmap 更新，不改变条目总数。普通写入保留已有真实条目的扩展区，显式写入替换它，delete 清零。
+
+#### 固定长度索引数据
+
+Rust `DataSet` 提供 `write_with_index_data(ts, data, index_data)`、`write_now_with_index_data(data, index_data)`、`append_with_index_data(ts, data, index_data)`、`append_now_with_index_data(data, index_data)`，返回 `Result<()>`。`index_data: &[u8]` 必须恰好为创建 dataset 时配置的 `index_data_size` 字节；长度错误在修改数据前返回 `InvalidData`。配置为零时只接受空切片。
+
+显式写入和非空追加会替换整个扩展区，不拼接索引数据。空追加仍是 no-op，但显式 API 仍校验索引数据长度。旧 API 新建时填零，更新已有记录时保留扩展区。delete 清零；删除后重写视为新建。队列通知、缓存失效和 Journal 语义不变；Journal 不记录扩展字节。
 > - **连续模式**: 先用 `base_timestamp` 计算逻辑 `seg_start_ts` 和 `entry_index`; 如果 segment 不存在或 `entry_index >= wrote_count`, 该位置是逻辑空洞
 > - **非连续模式**: 段内二分查找，命中才原地覆盖；未命中时的插入行为见下方「稀疏索引补点」。
 > - **崩溃边界**: 索引条目不是原子事务写入。本库不保证 crash 后保留该次更新; reopen/query 必须依靠 entry 边界、padding zero 校验、filler sentinel 和 record timestamp 校验避免返回错位数据。

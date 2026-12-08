@@ -26,6 +26,29 @@ pub(crate) enum IndexSegmentEntryState {
     Closed(IndexSegmentMeta),
 }
 
+/// Result of preparing an in-place custom-region update for one timestamp.
+///
+/// `Real` holds an exclusive segment borrow until `commit` or drop; `Filler`
+/// and `Missing` distinguish a deleted slot from an absent one.
+pub(crate) enum PreparedIndexDataUpdate<'a> {
+    Real(segment::IndexDataUpdateGuard<'a>),
+    Filler,
+    Missing,
+}
+
+fn validate_index_data(index_data: Option<&[u8]>, index_data_size: u32) -> Result<()> {
+    if let Some(bytes) = index_data {
+        if bytes.len() != index_data_size as usize {
+            return Err(TmslError::InvalidData(format!(
+                "index data length {} does not match index_data_size {}",
+                bytes.len(),
+                index_data_size
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) trait ArchivedIndexTimestampRangeSink {
     fn set_archived_index_timestamp_range(&mut self, range: Option<(i64, i64)>) -> Result<()>;
 }
@@ -398,9 +421,9 @@ impl TimeIndex {
         );
         if self.index_continuous {
             self.ensure_base_timestamp(timestamp)?;
-            self.append_continuous_entry_to_disk(&entry, base_block_offset, None)
+            self.append_continuous_entry_to_disk(&entry, base_block_offset, None, None)
         } else {
-            self.append_noncontinuous_entry_to_disk(&entry, base_block_offset, None)
+            self.append_noncontinuous_entry_to_disk(&entry, base_block_offset, None, None)
         }
     }
 
@@ -421,14 +444,42 @@ impl TimeIndex {
         in_block_offset: u16,
         archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
     ) -> Result<()> {
+        self.add_entry_with_index_data_and_archived_range_sink(
+            timestamp,
+            block_offset,
+            in_block_offset,
+            None,
+            archived_range_sink,
+        )
+    }
+
+    pub(crate) fn add_entry_with_index_data_and_archived_range_sink(
+        &mut self,
+        timestamp: i64,
+        block_offset: u64,
+        in_block_offset: u16,
+        index_data: Option<&[u8]>,
+        archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
+    ) -> Result<()> {
+        validate_index_data(index_data, self.index_data_size)?;
         if self.index_continuous && self.base_timestamp.is_none() {
             self.ensure_base_timestamp(timestamp)?;
         }
         let entry = IndexEntry::new(timestamp, block_offset, in_block_offset);
         if self.index_continuous {
-            self.append_continuous_entry_to_disk(&entry, block_offset, archived_range_sink)?;
+            self.append_continuous_entry_to_disk(
+                &entry,
+                block_offset,
+                index_data,
+                archived_range_sink,
+            )?;
         } else {
-            self.append_noncontinuous_entry_to_disk(&entry, block_offset, archived_range_sink)?;
+            self.append_noncontinuous_entry_to_disk(
+                &entry,
+                block_offset,
+                index_data,
+                archived_range_sink,
+            )?;
         }
         Ok(())
     }
@@ -441,11 +492,12 @@ impl TimeIndex {
         block_offset: u64,
         in_block_offset: u16,
     ) -> Result<()> {
-        self.add_sparse_continuous_entry_with_archived_range_sink(
+        self.add_sparse_continuous_entry_with_index_data_and_archived_range_sink(
             previous_latest,
             timestamp,
             block_offset,
             in_block_offset,
+            None,
             None,
         )
     }
@@ -458,11 +510,32 @@ impl TimeIndex {
         in_block_offset: u16,
         archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
     ) -> Result<()> {
+        self.add_sparse_continuous_entry_with_index_data_and_archived_range_sink(
+            previous_latest,
+            timestamp,
+            block_offset,
+            in_block_offset,
+            None,
+            archived_range_sink,
+        )
+    }
+
+    pub(crate) fn add_sparse_continuous_entry_with_index_data_and_archived_range_sink(
+        &mut self,
+        previous_latest: Option<i64>,
+        timestamp: i64,
+        block_offset: u64,
+        in_block_offset: u16,
+        index_data: Option<&[u8]>,
+        archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
+    ) -> Result<()> {
+        validate_index_data(index_data, self.index_data_size)?;
         if !self.index_continuous {
-            return self.add_entry_with_archived_range_sink(
+            return self.add_entry_with_index_data_and_archived_range_sink(
                 timestamp,
                 block_offset,
                 in_block_offset,
+                index_data,
                 archived_range_sink,
             );
         }
@@ -494,7 +567,12 @@ impl TimeIndex {
             }
         }
 
-        self.append_continuous_entry_to_disk(&real_entry, block_offset, archived_range_sink)?;
+        self.append_continuous_entry_to_disk(
+            &real_entry,
+            block_offset,
+            index_data,
+            archived_range_sink,
+        )?;
         Ok(())
     }
 
@@ -620,6 +698,72 @@ impl TimeIndex {
         Ok(seg.find_exact_cs(timestamp, ic))
     }
 
+    /// Find an exact entry and copy its custom index region in one lookup.
+    pub(crate) fn find_entry_with_index_data(
+        &mut self,
+        timestamp: i64,
+    ) -> Result<Option<(IndexEntry, Vec<u8>)>> {
+        let ic = self.index_continuous;
+
+        let segment_start = if ic {
+            match self.segment_start_for(timestamp) {
+                Ok(start) => Some(start),
+                Err(TmslError::NotFound(_)) => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            self.segment_start_candidate_for_ts(timestamp)
+        };
+        let Some(segment_start) = segment_start else {
+            return Ok(None);
+        };
+        let seg = match self.open_index_segment(segment_start) {
+            Ok(seg) => seg,
+            Err(TmslError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(seg.find_entry_with_index_data_cs(timestamp, ic))
+    }
+
+    /// Prepare an in-place custom-region update for an existing real slot.
+    ///
+    /// `validate_index_data` and the target checks run before the caller
+    /// mutates the payload. `Filler` and `Missing` are non-error outcomes.
+    pub(crate) fn prepare_index_data_update(
+        &mut self,
+        timestamp: i64,
+        index_data: Option<&[u8]>,
+    ) -> Result<PreparedIndexDataUpdate<'_>> {
+        validate_index_data(index_data, self.index_data_size)?;
+        let ic = self.index_continuous;
+        let segment_start = if ic {
+            match self.segment_start_for(timestamp) {
+                Ok(start) => Some(start),
+                Err(TmslError::NotFound(_)) => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            self.segment_start_candidate_for_ts(timestamp)
+        };
+        let Some(segment_start) = segment_start else {
+            return Ok(PreparedIndexDataUpdate::Missing);
+        };
+        let seg = match self.open_index_segment(segment_start) {
+            Ok(seg) => seg,
+            Err(TmslError::NotFound(_)) => return Ok(PreparedIndexDataUpdate::Missing),
+            Err(e) => return Err(e),
+        };
+        let Some((entry_index, old_entry)) = seg.find_entry_index_and_entry_cs(timestamp, ic, None)
+        else {
+            return Ok(PreparedIndexDataUpdate::Missing);
+        };
+        if old_entry.is_filler() {
+            return Ok(PreparedIndexDataUpdate::Filler);
+        }
+        let guard = seg.prepare_index_data_update(entry_index, timestamp, index_data)?;
+        Ok(PreparedIndexDataUpdate::Real(guard))
+    }
+
     /// Update the index entry at `timestamp` with a new (block_offset, in_block_offset),
     /// returning the old entry. Used for out-of-order writes.
     ///
@@ -634,10 +778,11 @@ impl TimeIndex {
         new_block_offset: u64,
         new_in_block_offset: u16,
     ) -> Result<IndexEntry> {
-        self.update_entry_with_archived_range_sink(
+        self.update_entry_with_index_data_and_archived_range_sink(
             timestamp,
             new_block_offset,
             new_in_block_offset,
+            None,
             None,
         )
     }
@@ -649,6 +794,24 @@ impl TimeIndex {
         new_in_block_offset: u16,
         archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
     ) -> Result<IndexEntry> {
+        self.update_entry_with_index_data_and_archived_range_sink(
+            timestamp,
+            new_block_offset,
+            new_in_block_offset,
+            None,
+            archived_range_sink,
+        )
+    }
+
+    pub(crate) fn update_entry_with_index_data_and_archived_range_sink(
+        &mut self,
+        timestamp: i64,
+        new_block_offset: u64,
+        new_in_block_offset: u16,
+        index_data: Option<&[u8]>,
+        archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
+    ) -> Result<IndexEntry> {
+        validate_index_data(index_data, self.index_data_size)?;
         let ic = self.index_continuous;
         let new_entry = IndexEntry::new(timestamp, new_block_offset, new_in_block_offset);
 
@@ -666,13 +829,14 @@ impl TimeIndex {
                         timestamp,
                         new_block_offset,
                         new_in_block_offset,
+                        index_data,
                         archived_range_sink,
                     )
                 }
                 Err(e) => return Err(e),
             };
             if let Some((idx, old)) = seg.find_entry_index_and_entry_cs(timestamp, ic, None) {
-                seg.overwrite_entry(idx, &new_entry)?;
+                seg.overwrite_entry_with_index_data(idx, &new_entry, index_data)?;
                 return Ok(old);
             }
         }
@@ -682,6 +846,7 @@ impl TimeIndex {
             timestamp,
             new_block_offset,
             new_in_block_offset,
+            index_data,
             archived_range_sink,
         )
     }
@@ -696,11 +861,31 @@ impl TimeIndex {
         new_in_block_offset: u16,
         archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
     ) -> Result<Option<IndexEntry>> {
+        self.upsert_sparse_entry_with_index_data(
+            timestamp,
+            new_block_offset,
+            new_in_block_offset,
+            None,
+            archived_range_sink,
+        )
+    }
+
+    /// Sparse/continuous upsert with optional explicit index data replacement.
+    pub(crate) fn upsert_sparse_entry_with_index_data(
+        &mut self,
+        timestamp: i64,
+        new_block_offset: u64,
+        new_in_block_offset: u16,
+        index_data: Option<&[u8]>,
+        archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
+    ) -> Result<Option<IndexEntry>> {
+        validate_index_data(index_data, self.index_data_size)?;
         if self.index_continuous {
-            let old = self.update_entry_with_archived_range_sink(
+            let old = self.update_entry_with_index_data_and_archived_range_sink(
                 timestamp,
                 new_block_offset,
                 new_in_block_offset,
+                index_data,
                 archived_range_sink,
             )?;
             return Ok(Some(old));
@@ -714,9 +899,9 @@ impl TimeIndex {
                 seg.find_entry_index_and_entry_cs(timestamp, false, None)
             };
             if let Some((entry_index, old_entry)) = found {
-                if old_entry != entry {
+                if old_entry != entry || index_data.is_some() {
                     let seg = self.open_index_segment(start)?;
-                    seg.overwrite_entry(entry_index, &entry)?;
+                    seg.overwrite_entry_with_index_data(entry_index, &entry, index_data)?;
                 }
                 return Ok(Some(old_entry));
             }
@@ -727,16 +912,21 @@ impl TimeIndex {
                 .latest_materialized_timestamp()
                 .is_none_or(|latest| timestamp > latest)
         {
-            self.append_noncontinuous_entry_to_disk(&entry, new_block_offset, archived_range_sink)?;
+            self.append_noncontinuous_entry_to_disk(
+                &entry,
+                new_block_offset,
+                index_data,
+                archived_range_sink,
+            )?;
             return Ok(None);
         }
 
         match candidate {
             Some(start) => {
-                self.insert_sparse_into_segment(start, &entry, archived_range_sink)?;
+                self.insert_sparse_into_segment(start, &entry, index_data, archived_range_sink)?;
             }
             None => {
-                self.insert_sparse_prelude_segment(&entry, archived_range_sink)?;
+                self.insert_sparse_prelude_segment(&entry, index_data, archived_range_sink)?;
             }
         }
         Ok(None)
@@ -747,9 +937,30 @@ impl TimeIndex {
         base_block_offset: u64,
         stride: usize,
         index_data_size: u32,
+        index_data: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
-        let zeros = vec![0u8; index_data_size as usize];
-        entry.to_bytes_for_disk(base_block_offset, stride, index_data_size, &zeros)
+        let zeros;
+        let custom: &[u8] = match index_data {
+            Some(bytes) => {
+                if bytes.len() != index_data_size as usize {
+                    return Err(TmslError::InvalidData(format!(
+                        "index data length {} does not match index_data_size {}",
+                        bytes.len(),
+                        index_data_size
+                    )));
+                }
+                bytes
+            }
+            None => {
+                if index_data_size == 0 {
+                    &[]
+                } else {
+                    zeros = vec![0u8; index_data_size as usize];
+                    &zeros
+                }
+            }
+        };
+        entry.to_bytes_for_disk(base_block_offset, stride, index_data_size, custom)
     }
 
     /// Insert into an existing segment, splitting it in half when it already
@@ -759,6 +970,7 @@ impl TimeIndex {
         &mut self,
         segment_start: i64,
         entry: &IndexEntry,
+        index_data: Option<&[u8]>,
         archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
     ) -> Result<()> {
         let max_capacity = self.segment_capacity_entries();
@@ -775,7 +987,7 @@ impl TimeIndex {
             let seg = self.open_index_segment(segment_start)?;
             seg.ensure_open()?;
             let base = seg.base_block_offset;
-            let bytes = Self::encode_entry_bytes(entry, base, stride, index_data_size)?;
+            let bytes = Self::encode_entry_bytes(entry, base, stride, index_data_size, index_data)?;
             let insert_index = seg.lower_bound_cs(entry.timestamp, false);
             (insert_index, seg.wrote_count, base, bytes)
         };
@@ -866,6 +1078,7 @@ impl TimeIndex {
     fn insert_sparse_prelude_segment(
         &mut self,
         entry: &IndexEntry,
+        index_data: Option<&[u8]>,
         archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
     ) -> Result<()> {
         let first_start = *self.index_segments.keys().next().ok_or_else(|| {
@@ -889,7 +1102,13 @@ impl TimeIndex {
         let stride = self.entry_stride;
         let dirty_sink = self.dirty_sink.clone();
 
-        let bytes = Self::encode_entry_bytes(entry, entry.block_offset, stride, index_data_size)?;
+        let bytes = Self::encode_entry_bytes(
+            entry,
+            entry.block_offset,
+            stride,
+            index_data_size,
+            index_data,
+        )?;
         let mut prelude = IndexSegment::create_exclusive_with_compression(
             &base_dir,
             prelude_start,
@@ -945,6 +1164,7 @@ impl TimeIndex {
         timestamp: i64,
         new_block_offset: u64,
         new_in_block_offset: u16,
+        index_data: Option<&[u8]>,
         archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
     ) -> Result<IndexEntry> {
         if index_continuous {
@@ -952,6 +1172,7 @@ impl TimeIndex {
                 timestamp,
                 new_block_offset,
                 new_in_block_offset,
+                index_data,
                 archived_range_sink,
             );
         }
@@ -967,6 +1188,7 @@ impl TimeIndex {
         timestamp: i64,
         new_block_offset: u64,
         new_in_block_offset: u16,
+        index_data: Option<&[u8]>,
         archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
     ) -> Result<IndexEntry> {
         let segment_start = self.segment_start_for(timestamp)?;
@@ -992,7 +1214,12 @@ impl TimeIndex {
                 new_block_offset,
             )?;
         }
-        self.append_continuous_entry_to_disk(&entry, new_block_offset, archived_range_sink)?;
+        self.append_continuous_entry_to_disk(
+            &entry,
+            new_block_offset,
+            index_data,
+            archived_range_sink,
+        )?;
 
         Ok(IndexEntry::new(
             timestamp,
@@ -1044,9 +1271,13 @@ impl TimeIndex {
         )))
     }
 
-    fn append_with_expansion(seg: &mut IndexSegment, entry: &IndexEntry) -> Result<()> {
+    fn append_with_expansion(
+        seg: &mut IndexSegment,
+        entry: &IndexEntry,
+        index_data: Option<&[u8]>,
+    ) -> Result<()> {
         loop {
-            match seg.append_entry(entry) {
+            match seg.append_entry_with_index_data(entry, index_data) {
                 Ok(()) => return Ok(()),
                 Err(TmslError::SegmentFull) => {
                     if seg.current_file_size >= seg.max_file_size {
@@ -1107,6 +1338,7 @@ impl TimeIndex {
         &mut self,
         entry: &IndexEntry,
         creation_base_block_offset: u64,
+        index_data: Option<&[u8]>,
         mut archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
     ) -> Result<()> {
         if let Some(latest) = self.latest_materialized_timestamp() {
@@ -1143,7 +1375,7 @@ impl TimeIndex {
                 creation_base_block_offset,
                 &mut archived_range_sink,
             )?;
-            match Self::append_with_expansion(seg, entry) {
+            match Self::append_with_expansion(seg, entry, index_data) {
                 Ok(()) => return Ok(()),
                 Err(TmslError::SegmentFull) => continue,
                 Err(e) => return Err(e),
@@ -1155,6 +1387,7 @@ impl TimeIndex {
         &mut self,
         entry: &IndexEntry,
         creation_base_block_offset: u64,
+        index_data: Option<&[u8]>,
         archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
     ) -> Result<()> {
         let segment_start = self.segment_start_for(entry.timestamp)?;
@@ -1176,7 +1409,7 @@ impl TimeIndex {
                 entry_index, seg.wrote_count
             )));
         }
-        Self::append_with_expansion(seg, entry).map_err(|e| match e {
+        Self::append_with_expansion(seg, entry, index_data).map_err(|e| match e {
             TmslError::SegmentFull => TmslError::InvalidData(format!(
                 "continuous index segment {} is full before timestamp {}",
                 segment_start, entry.timestamp
@@ -2988,5 +3221,215 @@ mod tests {
             idx.cursor_lookups, 1,
             "steady same-segment reverse advance must use one segment-map access"
         );
+    }
+
+    fn index_data_segment_capacity_size(capacity: usize, index_data_size: u32) -> u64 {
+        let stride = crate::config::index_entry_stride(index_data_size).unwrap();
+        INDEX_HEADER_SIZE + capacity as u64 * stride as u64
+    }
+
+    #[test]
+    fn test_sparse_split_preserves_distinct_index_data_bytes() {
+        let sub = fresh_subdir("sparse_split_index_data");
+        let capacity = 4;
+        let size = index_data_segment_capacity_size(capacity, 3);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 3).unwrap();
+        let original = [
+            (100, [1u8, 2, 3]),
+            (110, [4, 5, 6]),
+            (120, [7, 8, 9]),
+            (130, [10, 11, 12]),
+        ];
+        for (ts, bytes) in original {
+            idx.add_entry_with_index_data_and_archived_range_sink(
+                ts,
+                ts as u64 * 10,
+                0,
+                Some(&bytes),
+                None,
+            )
+            .unwrap();
+        }
+        // Combined layout [100,105,110,120,130] splits the right side at 110.
+        assert_eq!(
+            idx.upsert_sparse_entry_with_index_data(105, 1_050, 2, Some(&[21, 22, 23]), None)
+                .unwrap(),
+            None
+        );
+        assert_eq!(idx.total_len(), 2);
+
+        for (ts, expected) in [
+            (100, vec![1, 2, 3]),
+            (105, vec![21, 22, 23]),
+            (110, vec![4, 5, 6]),
+            (120, vec![7, 8, 9]),
+            (130, vec![10, 11, 12]),
+        ] {
+            let (_, bytes) = idx.find_entry_with_index_data(ts).unwrap().unwrap();
+            assert_eq!(bytes, expected, "index data at timestamp {ts}");
+        }
+
+        // Moved raw slots encode offsets relative to the old segment base, so
+        // the split right segment must keep that base rather than the new start.
+        match idx.index_segments.get(&110).unwrap() {
+            IndexSegmentEntryState::Open(seg) => assert_eq!(seg.base_block_offset, 1_000),
+            IndexSegmentEntryState::Closed(meta) => assert_eq!(meta.base_block_offset, 1_000),
+        }
+    }
+
+    #[test]
+    fn test_sparse_index_data_default_preserves_and_explicit_replaces() {
+        let sub = fresh_subdir("sparse_index_data_upsert");
+        let capacity = 6;
+        let size = index_data_segment_capacity_size(capacity, 3);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 3).unwrap();
+        idx.add_entry_with_index_data_and_archived_range_sink(
+            100,
+            1_000,
+            0,
+            Some(&[1, 2, 3]),
+            None,
+        )
+        .unwrap();
+
+        // Ordinary update (None) changes the core but preserves custom bytes.
+        let old = idx.update_entry(100, 1_010, 1).unwrap();
+        assert_eq!(old.block_offset, 1_000);
+        let (entry, bytes) = idx.find_entry_with_index_data(100).unwrap().unwrap();
+        assert_eq!(entry.block_offset, 1_010);
+        assert_eq!(bytes, vec![1, 2, 3]);
+
+        // Explicit update replaces the whole region.
+        idx.update_entry_with_index_data_and_archived_range_sink(
+            100,
+            1_020,
+            2,
+            Some(&[4, 5, 6]),
+            None,
+        )
+        .unwrap();
+        let (_, bytes) = idx.find_entry_with_index_data(100).unwrap().unwrap();
+        assert_eq!(bytes, vec![4, 5, 6]);
+
+        // Ordinary new entries fill zeros.
+        idx.add_entry(200, 2_000, 0).unwrap();
+        let (_, bytes) = idx.find_entry_with_index_data(200).unwrap().unwrap();
+        assert_eq!(bytes, vec![0, 0, 0]);
+    }
+
+    #[test]
+    fn test_prepare_index_data_update_distinguishes_filler_and_missing() {
+        let sub = fresh_subdir("prepared_index_data_targets");
+        let size = index_data_segment_capacity_size(6, 3);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 3).unwrap();
+        idx.add_entry_with_index_data_and_archived_range_sink(
+            100,
+            1_000,
+            0,
+            Some(&[1, 2, 3]),
+            None,
+        )
+        .unwrap();
+        idx.add_entry_with_index_data_and_archived_range_sink(
+            200,
+            2_000,
+            0,
+            Some(&[4, 5, 6]),
+            None,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            idx.prepare_index_data_update(150, Some(&[9, 9, 9]))
+                .unwrap(),
+            PreparedIndexDataUpdate::Missing
+        ));
+
+        idx.find_and_delete_entry(200).unwrap();
+        assert!(matches!(
+            idx.prepare_index_data_update(200, Some(&[9, 9, 9]))
+                .unwrap(),
+            PreparedIndexDataUpdate::Filler
+        ));
+
+        let guard = match idx
+            .prepare_index_data_update(100, Some(&[7, 8, 9]))
+            .unwrap()
+        {
+            PreparedIndexDataUpdate::Real(guard) => guard,
+            PreparedIndexDataUpdate::Filler | PreparedIndexDataUpdate::Missing => {
+                panic!("expected a real prepared target")
+            }
+        };
+        assert_eq!(guard.old_entry(), IndexEntry::new(100, 1_000, 0));
+        guard.commit();
+        let (_, bytes) = idx.find_entry_with_index_data(100).unwrap().unwrap();
+        assert_eq!(bytes, vec![7, 8, 9]);
+
+        // Invalid explicit length is rejected before any slot change.
+        assert!(idx.prepare_index_data_update(100, Some(&[1])).is_err());
+        let (_, bytes) = idx.find_entry_with_index_data(100).unwrap().unwrap();
+        assert_eq!(bytes, vec![7, 8, 9]);
+    }
+
+    #[test]
+    fn test_sparse_prelude_preserves_explicit_index_data() {
+        let sub = fresh_subdir("sparse_prelude_index_data");
+        let capacity = 64;
+        let size = index_data_segment_capacity_size(capacity, 3);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 3).unwrap();
+        idx.add_entry_with_index_data_and_archived_range_sink(
+            100,
+            1_000,
+            0,
+            Some(&[1, 2, 3]),
+            None,
+        )
+        .unwrap();
+        idx.add_entry_with_index_data_and_archived_range_sink(
+            101,
+            1_016,
+            0,
+            Some(&[4, 5, 6]),
+            None,
+        )
+        .unwrap();
+
+        idx.upsert_sparse_entry_with_index_data(85, 850, 1, Some(&[7, 8, 9]), None)
+            .unwrap();
+        let (_, bytes) = idx.find_entry_with_index_data(85).unwrap().unwrap();
+        assert_eq!(bytes, vec![7, 8, 9]);
+    }
+
+    #[test]
+    fn test_continuous_sparse_index_data_fillers_are_zero() {
+        let sub = fresh_subdir("continuous_sparse_index_data_filler");
+        // 208 bytes => capacity 3 with 24-byte stride (N=3).
+        let mut idx = TimeIndex::new(&sub, 208, 208, true, 3).unwrap();
+        idx.add_sparse_continuous_entry_with_index_data_and_archived_range_sink(
+            None,
+            100,
+            1_000,
+            0,
+            Some(&[1, 2, 3]),
+            None,
+        )
+        .unwrap();
+        idx.add_sparse_continuous_entry_with_index_data_and_archived_range_sink(
+            Some(100),
+            102,
+            2_000,
+            0,
+            Some(&[4, 5, 6]),
+            None,
+        )
+        .unwrap();
+
+        let (filler, bytes) = idx.find_entry_with_index_data(101).unwrap().unwrap();
+        assert!(filler.is_filler());
+        assert_eq!(bytes, vec![0, 0, 0]);
+        let (real, bytes) = idx.find_entry_with_index_data(102).unwrap().unwrap();
+        assert_eq!(real.block_offset, 2_000);
+        assert_eq!(bytes, vec![4, 5, 6]);
     }
 }

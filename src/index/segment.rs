@@ -146,17 +146,6 @@ impl IndexEntry {
             .map(|(entry, _)| entry)
     }
 
-    pub(crate) fn from_bytes_for_disk_with_custom(
-        buf: &[u8],
-        base_block_offset: u64,
-        entry_stride: usize,
-        index_data_size: u32,
-    ) -> Result<(Self, Vec<u8>)> {
-        let (entry, custom) =
-            Self::decode_slot(buf, base_block_offset, entry_stride, index_data_size, true)?;
-        Ok((entry, custom.unwrap_or_default()))
-    }
-
     fn decode_slot(
         buf: &[u8],
         base_block_offset: u64,
@@ -672,16 +661,51 @@ impl IndexSegment {
 
     /// Append an index entry to the segment.
     pub fn append_entry(&mut self, entry: &IndexEntry) -> Result<()> {
+        self.append_entry_with_index_data(entry, None)
+    }
+
+    /// Append an index entry with an optional explicit custom region.
+    ///
+    /// `index_data` must be exactly `index_data_size` bytes when present.
+    /// `None` writes zeros; filler entries always write zeros.
+    pub(crate) fn append_entry_with_index_data(
+        &mut self,
+        entry: &IndexEntry,
+        index_data: Option<&[u8]>,
+    ) -> Result<()> {
         if self.wrote_count >= self.entries_capacity {
             self.sealed = true;
             return Err(TmslError::SegmentFull);
         }
         let custom_storage;
-        let custom: &[u8] = if self.index_data_size == 0 {
-            &[]
-        } else {
-            custom_storage = vec![0u8; self.index_data_size as usize];
-            &custom_storage
+        let custom: &[u8] = match index_data {
+            Some(bytes) => {
+                if bytes.len() != self.index_data_size as usize {
+                    return Err(TmslError::InvalidData(format!(
+                        "index custom bytes length {} does not match index_data_size {}",
+                        bytes.len(),
+                        self.index_data_size
+                    )));
+                }
+                if entry.is_filler() {
+                    if self.index_data_size == 0 {
+                        &[]
+                    } else {
+                        custom_storage = vec![0u8; self.index_data_size as usize];
+                        &custom_storage
+                    }
+                } else {
+                    bytes
+                }
+            }
+            None => {
+                if self.index_data_size == 0 {
+                    &[]
+                } else {
+                    custom_storage = vec![0u8; self.index_data_size as usize];
+                    &custom_storage
+                }
+            }
         };
         let bytes = entry.to_bytes_for_disk(
             self.base_block_offset,
@@ -1175,8 +1199,23 @@ impl IndexSegment {
         index_continuous: bool,
         wrote_count: Option<usize>,
     ) -> Option<(usize, IndexEntry)> {
+        self.find_entry_index_and_custom_cs(target_ts, index_continuous, wrote_count, false)
+            .map(|(entry_index, entry, _)| (entry_index, entry))
+    }
+
+    /// Find one exact slot and optionally copy its custom region.
+    ///
+    /// This is the shared per-slot lookup; the old entry-only path requests no
+    /// copy so ordinary reads do not allocate custom bytes.
+    fn find_entry_index_and_custom_cs(
+        &self,
+        target_ts: i64,
+        index_continuous: bool,
+        wrote_count: Option<usize>,
+        capture_custom: bool,
+    ) -> Option<(usize, IndexEntry, Option<Vec<u8>>)> {
         let mmap = self.mmap.as_ref()?;
-        if index_continuous {
+        let (entry_index, pos) = if index_continuous {
             let wc = wrote_count.unwrap_or(self.wrote_count);
             if wc == 0 {
                 return None;
@@ -1191,45 +1230,55 @@ impl IndexSegment {
             if ts != target_ts {
                 return None;
             }
-            return Self::read_entry_at_pos(
-                mmap,
-                pos,
-                self.base_block_offset,
-                self.entry_stride,
-                self.index_data_size,
-            )
-            .map(|entry| (entry_index, entry));
-        }
-
-        if self.wrote_count == 0 {
-            return None;
-        }
-        let (mut lo, mut hi) = (0usize, self.wrote_count - 1);
-        while lo <= hi {
-            let mid = lo + (hi - lo) / 2;
-            let pos = self.entry_pos(mid);
-            let ts = Self::read_timestamp_at_pos(mmap, pos)?;
-            match ts.cmp(&target_ts) {
-                std::cmp::Ordering::Equal => {
-                    return Self::read_entry_at_pos(
-                        mmap,
-                        pos,
-                        self.base_block_offset,
-                        self.entry_stride,
-                        self.index_data_size,
-                    )
-                    .map(|entry| (mid, entry));
-                }
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => {
-                    if mid == 0 {
+            (entry_index, pos)
+        } else {
+            if self.wrote_count == 0 {
+                return None;
+            }
+            let (mut lo, mut hi) = (0usize, self.wrote_count - 1);
+            let mut found = None;
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let pos = self.entry_pos(mid);
+                let ts = Self::read_timestamp_at_pos(mmap, pos)?;
+                match ts.cmp(&target_ts) {
+                    std::cmp::Ordering::Equal => {
+                        found = Some((mid, pos));
                         break;
                     }
-                    hi = mid - 1;
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => {
+                        if mid == 0 {
+                            break;
+                        }
+                        hi = mid - 1;
+                    }
                 }
             }
+            found?
+        };
+        if pos + self.entry_stride > mmap.len() {
+            return None;
         }
-        None
+        let (entry, custom) = IndexEntry::decode_slot(
+            &mmap[pos..pos + self.entry_stride],
+            self.base_block_offset,
+            self.entry_stride,
+            self.index_data_size,
+            capture_custom,
+        )
+        .ok()?;
+        Some((entry_index, entry, custom))
+    }
+
+    /// Find one exact slot together with a copy of its custom region.
+    pub(crate) fn find_entry_with_index_data_cs(
+        &self,
+        target_ts: i64,
+        index_continuous: bool,
+    ) -> Option<(IndexEntry, Vec<u8>)> {
+        self.find_entry_index_and_custom_cs(target_ts, index_continuous, None, true)
+            .map(|(_, entry, custom)| (entry, custom.unwrap_or_default()))
     }
 
     /// Overwrite an entry at the given index. Only valid for open segments.
@@ -1238,11 +1287,36 @@ impl IndexSegment {
     /// (real/filler → filler) and reinsertion (filler → real) clear/initialize
     /// it. The complete slot is encoded and validated before mmap mutation.
     pub fn overwrite_entry(&mut self, entry_index: usize, new_entry: &IndexEntry) -> Result<()> {
+        self.overwrite_entry_with_index_data(entry_index, new_entry, None)
+            .map(|_| ())
+    }
+
+    /// Overwrite a slot, optionally replacing its custom region.
+    ///
+    /// `None` preserves a real slot's existing bytes and zeros a delete or
+    /// filler -> real reinsertion. `Some` must match `index_data_size` and is
+    /// written verbatim for real entries. Filler targets always write zeros.
+    /// Returns the previous entry.
+    pub(crate) fn overwrite_entry_with_index_data(
+        &mut self,
+        entry_index: usize,
+        new_entry: &IndexEntry,
+        index_data: Option<&[u8]>,
+    ) -> Result<IndexEntry> {
         if entry_index >= self.wrote_count {
             return Err(TmslError::InvalidData(format!(
                 "entry index {} out of range [0, {})",
                 entry_index, self.wrote_count
             )));
+        }
+        if let Some(bytes) = index_data {
+            if bytes.len() != self.index_data_size as usize {
+                return Err(TmslError::InvalidData(format!(
+                    "index custom bytes length {} does not match index_data_size {}",
+                    bytes.len(),
+                    self.index_data_size
+                )));
+            }
         }
         let pos = self.entry_pos(entry_index);
         let mmap = self
@@ -1254,24 +1328,40 @@ impl IndexSegment {
                 "index entry {entry_index} at {pos} is beyond file bounds"
             )));
         }
-        let (old_entry, custom) = IndexEntry::from_bytes_for_disk_with_custom(
+        let (old_entry, _) = IndexEntry::decode_slot(
             &mmap[pos..pos + self.entry_stride],
             self.base_block_offset,
             self.entry_stride,
             self.index_data_size,
+            false,
         )?;
-        let custom_out = if !old_entry.is_filler() && !new_entry.is_filler() {
-            custom
-        } else if self.index_data_size == 0 {
-            Vec::new()
+        let custom_storage;
+        let custom_out: &[u8] = if new_entry.is_filler() {
+            if self.index_data_size == 0 {
+                &[]
+            } else {
+                custom_storage = vec![0u8; self.index_data_size as usize];
+                &custom_storage
+            }
+        } else if let Some(bytes) = index_data {
+            bytes
+        } else if old_entry.is_filler() {
+            if self.index_data_size == 0 {
+                &[]
+            } else {
+                custom_storage = vec![0u8; self.index_data_size as usize];
+                &custom_storage
+            }
         } else {
-            vec![0u8; self.index_data_size as usize]
+            // Preserve the existing region without copying it out of the mmap.
+            let custom_start = pos + CUSTOM_OFFSET;
+            &mmap[custom_start..custom_start + self.index_data_size as usize]
         };
         let bytes = new_entry.to_bytes_for_disk(
             self.base_block_offset,
             self.entry_stride,
             self.index_data_size,
-            &custom_out,
+            custom_out,
         )?;
 
         let mmap = self
@@ -1282,7 +1372,74 @@ impl IndexSegment {
         // No header update needed — record_count stays the same
         self.last_accessed_at = Instant::now();
         self.mark_dirty();
-        Ok(())
+        Ok(old_entry)
+    }
+
+    /// Prepare an in-place custom-region update for an existing real slot.
+    ///
+    /// Validates the target slot, timestamp, and optional input length before
+    /// touching the mmap. The returned guard holds the exclusive segment borrow
+    /// so no remap can occur before [`IndexDataUpdateGuard::commit`].
+    pub(crate) fn prepare_index_data_update(
+        &mut self,
+        entry_index: usize,
+        expected_timestamp: i64,
+        index_data: Option<&[u8]>,
+    ) -> Result<IndexDataUpdateGuard<'_>> {
+        if entry_index >= self.wrote_count {
+            return Err(TmslError::InvalidData(format!(
+                "entry index {} out of range [0, {})",
+                entry_index, self.wrote_count
+            )));
+        }
+        if let Some(bytes) = index_data {
+            if bytes.len() != self.index_data_size as usize {
+                return Err(TmslError::InvalidData(format!(
+                    "index custom bytes length {} does not match index_data_size {}",
+                    bytes.len(),
+                    self.index_data_size
+                )));
+            }
+        }
+        let pos = self.entry_pos(entry_index);
+        let mmap = self
+            .mmap
+            .as_ref()
+            .ok_or_else(|| TmslError::MmapError("index segment closed".into()))?;
+        if pos + self.entry_stride > mmap.len() {
+            return Err(TmslError::InvalidData(format!(
+                "index entry {entry_index} at {pos} is beyond file bounds"
+            )));
+        }
+        let (old_entry, _) = IndexEntry::decode_slot(
+            &mmap[pos..pos + self.entry_stride],
+            self.base_block_offset,
+            self.entry_stride,
+            self.index_data_size,
+            false,
+        )?;
+        if old_entry.timestamp != expected_timestamp {
+            return Err(TmslError::InvalidData(format!(
+                "index entry {entry_index} timestamp {} does not match target {}",
+                old_entry.timestamp, expected_timestamp
+            )));
+        }
+        if old_entry.is_filler() {
+            return Err(TmslError::InvalidData(format!(
+                "index entry {entry_index} at timestamp {expected_timestamp} is a filler"
+            )));
+        }
+        // `None` prepares a no-change guard; an empty explicit region has
+        // nothing to write either, so never allocate or mark dirty for it.
+        let custom = index_data
+            .filter(|bytes| !bytes.is_empty())
+            .map(|bytes| bytes.to_vec());
+        Ok(IndexDataUpdateGuard {
+            segment: self,
+            entry_index,
+            custom,
+            old_entry,
+        })
     }
 
     /// Read one entry by zero-based entry index.
@@ -1445,6 +1602,46 @@ impl IndexSegment {
             start_timestamp: self.start_timestamp,
         });
         self.queued_for_flush = true;
+    }
+}
+
+/// Exclusive, prepared in-place custom-region update for one index slot.
+///
+/// Creation validates everything; [`commit`](Self::commit) cannot fail and
+/// takes no input, so the caller cannot supply a mismatched length. `None`
+/// means no-change (no allocation, no dirtying); an empty custom region is
+/// likewise a no-op. While the guard is alive the segment cannot be remapped.
+pub(crate) struct IndexDataUpdateGuard<'a> {
+    segment: &'a mut IndexSegment,
+    entry_index: usize,
+    custom: Option<Vec<u8>>,
+    old_entry: IndexEntry,
+}
+
+impl<'a> IndexDataUpdateGuard<'a> {
+    /// The slot entry observed when this update was prepared.
+    pub(crate) fn old_entry(&self) -> IndexEntry {
+        self.old_entry
+    }
+
+    /// Write only the prepared custom bytes. Call only after the payload
+    /// mutation succeeded. No-change and zero-length updates do nothing.
+    pub(crate) fn commit(self) {
+        let Some(custom) = self.custom else {
+            return;
+        };
+        if custom.is_empty() {
+            return;
+        }
+        let pos = self.segment.entry_pos(self.entry_index) + CUSTOM_OFFSET;
+        let mmap = self
+            .segment
+            .mmap
+            .as_mut()
+            .expect("prepared index segment must stay mapped");
+        mmap[pos..pos + custom.len()].copy_from_slice(&custom);
+        self.segment.last_accessed_at = Instant::now();
+        self.segment.mark_dirty();
     }
 }
 
@@ -2178,6 +2375,182 @@ mod tests {
             &sub, 100, 4096, 4096, 6, 0, 1_000, 0
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_index_data_three_byte_roundtrip_and_no_padding() {
+        let dir = temp_dir();
+        let sub = dir.join("index_data_roundtrip");
+        let _ = std::fs::remove_dir_all(&sub);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut seg = IndexSegment::create(&sub, 0, 4096, 4096, 1_000, 3).unwrap();
+        let first = IndexEntry::new(10, 1_000, 1);
+        let second = IndexEntry::new(11, 1_010, 2);
+        seg.append_entry_with_index_data(&first, Some(&[0x11, 0x22, 0x33]))
+            .unwrap();
+        seg.append_entry_with_index_data(&second, Some(&[0x44, 0x55, 0x66]))
+            .unwrap();
+
+        assert_eq!(
+            seg.find_entry_with_index_data_cs(10, false).unwrap().1,
+            vec![0x11, 0x22, 0x33]
+        );
+        assert_eq!(
+            seg.find_entry_with_index_data_cs(11, false).unwrap().1,
+            vec![0x44, 0x55, 0x66]
+        );
+        let (found, custom) = seg.find_entry_with_index_data_cs(11, false).unwrap();
+        assert_eq!(found, second);
+        assert_eq!(custom, vec![0x44, 0x55, 0x66]);
+
+        let path = seg.path.clone();
+        seg.sync().unwrap();
+        drop(seg);
+
+        let reopened = IndexSegment::open(&path, 0, 4096, 3).unwrap();
+        assert_eq!(
+            reopened.find_entry_with_index_data_cs(10, false).unwrap().1,
+            vec![0x11, 0x22, 0x33]
+        );
+        // Alignment padding after the 3 custom bytes stays zero.
+        let padding = reopened.header_size as usize + 16 + 3;
+        assert!(reopened.mmap.as_ref().unwrap()[padding..padding + 5]
+            .iter()
+            .all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn test_index_data_overwrite_preserves_replaces_and_delete_clears() {
+        let dir = temp_dir();
+        let sub = dir.join("index_data_overwrite");
+        let _ = std::fs::remove_dir_all(&sub);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut seg = IndexSegment::create(&sub, 0, 4096, 4096, 1_000, 3).unwrap();
+        let original = IndexEntry::new(10, 1_000, 1);
+        seg.append_entry_with_index_data(&original, Some(&[1, 2, 3]))
+            .unwrap();
+
+        // No explicit bytes: a real -> real rewrite preserves the region.
+        let old = seg
+            .overwrite_entry_with_index_data(0, &IndexEntry::new(10, 1_010, 2), None)
+            .unwrap();
+        assert_eq!(old, original);
+        assert_eq!(
+            seg.find_entry_with_index_data_cs(10, false).unwrap().1,
+            vec![1, 2, 3]
+        );
+
+        // Explicit bytes replace the whole region.
+        seg.overwrite_entry_with_index_data(0, &IndexEntry::new(10, 1_020, 3), Some(&[4, 5, 6]))
+            .unwrap();
+        assert_eq!(
+            seg.find_entry_with_index_data_cs(10, false).unwrap().1,
+            vec![4, 5, 6]
+        );
+
+        // Wrong explicit length is rejected without touching the slot.
+        assert!(seg
+            .overwrite_entry_with_index_data(0, &IndexEntry::new(10, 1_030, 4), Some(&[9, 9]))
+            .is_err());
+        assert_eq!(
+            seg.find_entry_with_index_data_cs(10, false).unwrap().1,
+            vec![4, 5, 6]
+        );
+
+        // Delete clears the region even when old bytes were nonzero.
+        seg.overwrite_entry_with_index_data(
+            0,
+            &IndexEntry::new(10, BLOCK_OFFSET_FILLER, IN_BLOCK_OFFSET_FILLER),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            seg.find_entry_with_index_data_cs(10, false).unwrap().1,
+            vec![0, 0, 0]
+        );
+
+        // Default reinsertion treats a filler as a new real entry.
+        seg.overwrite_entry_with_index_data(0, &IndexEntry::new(10, 1_040, 5), None)
+            .unwrap();
+        assert_eq!(
+            seg.find_entry_with_index_data_cs(10, false).unwrap().1,
+            vec![0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn test_prepared_index_data_update_validates_and_commits() {
+        let dir = temp_dir();
+        let sub = dir.join("prepared_index_data_update");
+        let _ = std::fs::remove_dir_all(&sub);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut seg = IndexSegment::create(&sub, 0, 4096, 4096, 1_000, 3).unwrap();
+        let entry = IndexEntry::new(10, 1_000, 1);
+        seg.append_entry_with_index_data(&entry, Some(&[1, 2, 3]))
+            .unwrap();
+        seg.sync().unwrap();
+        assert!(seg.is_flushed);
+
+        // Wrong explicit length and wrong timestamp fail before writing.
+        assert!(seg.prepare_index_data_update(0, 10, Some(&[7, 7])).is_err());
+        assert!(seg.prepare_index_data_update(0, 11, None).is_err());
+        assert_eq!(
+            seg.find_entry_with_index_data_cs(10, false).unwrap().1,
+            vec![1, 2, 3]
+        );
+
+        let guard = seg
+            .prepare_index_data_update(0, 10, Some(&[9, 8, 7]))
+            .unwrap();
+        assert_eq!(guard.old_entry(), entry);
+        guard.commit();
+
+        assert_eq!(
+            seg.find_entry_with_index_data_cs(10, false).unwrap().1,
+            vec![9, 8, 7]
+        );
+        assert!(!seg.is_flushed, "commit must mark the segment dirty");
+
+        // `None` is a no-change guard: preserves bytes, no allocation, no dirtying.
+        seg.sync().unwrap();
+        assert!(seg.is_flushed);
+        let guard = seg.prepare_index_data_update(0, 10, None).unwrap();
+        guard.commit();
+        assert_eq!(
+            seg.find_entry_with_index_data_cs(10, false).unwrap().1,
+            vec![9, 8, 7]
+        );
+        assert!(
+            seg.is_flushed,
+            "None commit must not mark the segment dirty"
+        );
+    }
+
+    #[test]
+    fn test_prepared_index_data_update_zero_sized_commit_is_noop() {
+        let dir = temp_dir();
+        let sub = dir.join("prepared_index_data_zero_sized");
+        let _ = std::fs::remove_dir_all(&sub);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut seg = IndexSegment::create(&sub, 0, 4096, 4096, 1_000, 0).unwrap();
+        let entry = IndexEntry::new(10, 1_000, 1);
+        seg.append_entry(&entry).unwrap();
+        seg.sync().unwrap();
+        assert!(seg.is_flushed);
+
+        for index_data in [Some(&[][..]), None] {
+            let guard = seg.prepare_index_data_update(0, 10, index_data).unwrap();
+            assert_eq!(guard.old_entry(), entry);
+            guard.commit();
+            assert!(
+                seg.is_flushed,
+                "zero-size commit must not mark the segment dirty"
+            );
+        }
     }
 
     #[test]

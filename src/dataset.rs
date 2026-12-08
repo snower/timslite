@@ -19,7 +19,9 @@ use crate::dataset_state::DatasetStateFile;
 use crate::error::{Result, TmslError};
 use crate::header::{TIMESTAMP_MAX_SENTINEL, TIMESTAMP_MIN_SENTINEL};
 use crate::index::segment::{last_entry_timestamp, IndexEntry, IndexSegment, BLOCK_OFFSET_FILLER};
-use crate::index::{ArchivedIndexTimestampRangeSink, IndexEntryPosition, TimeIndex};
+use crate::index::{
+    ArchivedIndexTimestampRangeSink, IndexEntryPosition, PreparedIndexDataUpdate, TimeIndex,
+};
 use crate::meta::DataSetMeta;
 use crate::query::hot_block::HotBlockCache;
 use crate::query::iter::QueryIterator;
@@ -393,6 +395,42 @@ impl DataSet {
         })
     }
 
+    /// Write a record with explicit fixed-length index data.
+    pub fn write_with_index_data(
+        &self,
+        timestamp: i64,
+        data: &[u8],
+        index_data: &[u8],
+    ) -> Result<()> {
+        self.with_open_inner(|inner| inner.write_with_index_data(timestamp, data, index_data))
+    }
+
+    /// Write a record at the wall-clock timestamp with explicit index data.
+    pub fn write_now_with_index_data(&self, data: &[u8], index_data: &[u8]) -> Result<()> {
+        self.with_open_inner(|inner| {
+            let timestamp = inner.wall_clock_timestamp()?;
+            inner.write_with_index_data(timestamp, data, index_data)
+        })
+    }
+
+    /// Append a record with explicit fixed-length index data.
+    pub fn append_with_index_data(
+        &self,
+        timestamp: i64,
+        data: &[u8],
+        index_data: &[u8],
+    ) -> Result<()> {
+        self.with_open_inner(|inner| inner.append_with_index_data(timestamp, data, index_data))
+    }
+
+    /// Append a record at the wall-clock timestamp with explicit index data.
+    pub fn append_now_with_index_data(&self, data: &[u8], index_data: &[u8]) -> Result<()> {
+        self.with_open_inner(|inner| {
+            let timestamp = inner.wall_clock_timestamp()?;
+            inner.append_with_index_data(timestamp, data, index_data)
+        })
+    }
+
     pub fn delete(&self, timestamp: i64) -> Result<()> {
         self.with_open_inner(|inner| inner.delete(timestamp))
     }
@@ -403,6 +441,18 @@ impl DataSet {
 
     pub fn read_latest(&self) -> Result<Option<(i64, Vec<u8>)>> {
         self.with_open_inner(|inner| inner.read_latest())
+    }
+
+    /// Read a record with its fixed-length index data.
+    #[allow(clippy::type_complexity)]
+    pub fn read_with_index_data(&self, timestamp: i64) -> Result<Option<(i64, Vec<u8>, Vec<u8>)>> {
+        self.with_open_inner(|inner| inner.read_with_index_data(timestamp))
+    }
+
+    /// Read the latest record with its fixed-length index data.
+    #[allow(clippy::type_complexity)]
+    pub fn read_latest_with_index_data(&self) -> Result<Option<(i64, Vec<u8>, Vec<u8>)>> {
+        self.with_open_inner(|inner| inner.read_latest_with_index_data())
     }
 
     pub fn read_exist(&self, timestamp: i64) -> Result<bool> {
@@ -1056,6 +1106,17 @@ impl DataSetInner {
         Ok(())
     }
 
+    fn validate_explicit_index_data(&self, index_data: &[u8]) -> Result<()> {
+        if index_data.len() != self.config.index_data_size as usize {
+            return Err(TmslError::InvalidData(format!(
+                "index data length {} does not match index_data_size {}",
+                index_data.len(),
+                self.config.index_data_size
+            )));
+        }
+        Ok(())
+    }
+
     /// Write a record to this dataset.
     ///
     /// # Timestamp dispatch (both indexing modes)
@@ -1073,6 +1134,25 @@ impl DataSetInner {
     ///   **normal write**. In continuous mode only materializes filler entries in the previous
     ///   and current edge index segments.
     pub fn write(&mut self, timestamp: i64, data: &[u8]) -> Result<()> {
+        self.write_inner(timestamp, data, None)
+    }
+
+    pub fn write_with_index_data(
+        &mut self,
+        timestamp: i64,
+        data: &[u8],
+        index_data: &[u8],
+    ) -> Result<()> {
+        self.validate_explicit_index_data(index_data)?;
+        self.write_inner(timestamp, data, Some(index_data))
+    }
+
+    fn write_inner(
+        &mut self,
+        timestamp: i64,
+        data: &[u8],
+        index_data: Option<&[u8]>,
+    ) -> Result<()> {
         if self.runtime_context.read_only {
             return Err(TmslError::InvalidData(
                 "read-only dataset cannot be written".into(),
@@ -1080,7 +1160,8 @@ impl DataSetInner {
         }
         let cache = self.scoped_block_cache();
         let journal = self.runtime_context.journal.clone();
-        let outcome = self.write_with_cache_outcome(timestamp, data, cache.as_deref())?;
+        let outcome =
+            self.write_with_cache_outcome_inner(timestamp, data, index_data, cache.as_deref())?;
         if let Some(journal) = journal.as_ref() {
             journal.record_write(self.identifier, outcome.index_entry)?;
         }
@@ -1105,13 +1186,23 @@ impl DataSetInner {
         data: &[u8],
         cache: Option<&BlockCache>,
     ) -> Result<WriteOutcome> {
+        self.write_with_cache_outcome_inner(timestamp, data, None, cache)
+    }
+
+    fn write_with_cache_outcome_inner(
+        &mut self,
+        timestamp: i64,
+        data: &[u8],
+        index_data: Option<&[u8]>,
+        cache: Option<&BlockCache>,
+    ) -> Result<WriteOutcome> {
         validate_record_data_len(data.len())?;
         self.ensure_not_expired(timestamp)?;
 
         // Correction write: same timestamp as latest; in-place overwrite in
-        // the last pending raw block of the latest data segment. Index unchanged.
+        // the last pending raw block of the latest data segment.
         if self.latest_written_timestamp == Some(timestamp) {
-            return self.correct_write(timestamp, data, cache);
+            return self.correct_write(timestamp, data, index_data, cache);
         }
 
         // Out-of-order write: timestamp < latest; append to latest segment,
@@ -1121,7 +1212,7 @@ impl DataSetInner {
             .latest_written_timestamp
             .is_some_and(|latest| timestamp < latest)
         {
-            return self.out_of_order_write(timestamp, data, cache);
+            return self.out_of_order_write_with_index_data(timestamp, data, index_data, cache);
         }
 
         // Normal write: timestamp > latest
@@ -1133,12 +1224,14 @@ impl DataSetInner {
                     Some(&mut self.dataset_state as &mut dyn DataSegmentArchiveSink),
                 )?;
             let block_offset = seg_offset + block_rel_offset;
-            self.time_index.add_entry_with_archived_range_sink(
-                timestamp,
-                block_offset,
-                in_block_offset,
-                Some(&mut self.dataset_state as &mut dyn ArchivedIndexTimestampRangeSink),
-            )?;
+            self.time_index
+                .add_entry_with_index_data_and_archived_range_sink(
+                    timestamp,
+                    block_offset,
+                    in_block_offset,
+                    index_data,
+                    Some(&mut self.dataset_state as &mut dyn ArchivedIndexTimestampRangeSink),
+                )?;
             self.latest_written_timestamp = Some(timestamp);
             self.last_used_at = Instant::now();
             self.notify_queue();
@@ -1155,11 +1248,12 @@ impl DataSetInner {
                 )?;
             let block_offset = seg_offset + block_rel_offset;
             self.time_index
-                .add_sparse_continuous_entry_with_archived_range_sink(
+                .add_sparse_continuous_entry_with_index_data_and_archived_range_sink(
                     self.latest_written_timestamp,
                     timestamp,
                     block_offset,
                     in_block_offset,
+                    index_data,
                     Some(&mut self.dataset_state as &mut dyn ArchivedIndexTimestampRangeSink),
                 )?;
             self.latest_written_timestamp = Some(timestamp);
@@ -1173,6 +1267,25 @@ impl DataSetInner {
     }
 
     pub fn append(&mut self, timestamp: i64, data: &[u8]) -> Result<()> {
+        self.append_inner(timestamp, data, None)
+    }
+
+    pub fn append_with_index_data(
+        &mut self,
+        timestamp: i64,
+        data: &[u8],
+        index_data: &[u8],
+    ) -> Result<()> {
+        self.validate_explicit_index_data(index_data)?;
+        self.append_inner(timestamp, data, Some(index_data))
+    }
+
+    fn append_inner(
+        &mut self,
+        timestamp: i64,
+        data: &[u8],
+        index_data: Option<&[u8]>,
+    ) -> Result<()> {
         if self.runtime_context.read_only {
             return Err(TmslError::InvalidData(
                 "read-only dataset cannot be appended".into(),
@@ -1180,7 +1293,8 @@ impl DataSetInner {
         }
         let cache = self.scoped_block_cache();
         let journal = self.runtime_context.journal.clone();
-        let outcome = self.append_with_cache_outcome(timestamp, data, cache.as_deref())?;
+        let outcome =
+            self.append_with_cache_outcome_inner(timestamp, data, index_data, cache.as_deref())?;
         if let (Some(outcome), Some(journal)) = (outcome, journal.as_ref()) {
             journal.record_append(
                 self.identifier,
@@ -1196,6 +1310,16 @@ impl DataSetInner {
         &mut self,
         timestamp: i64,
         data: &[u8],
+        cache: Option<&BlockCache>,
+    ) -> Result<Option<AppendOutcome>> {
+        self.append_with_cache_outcome_inner(timestamp, data, None, cache)
+    }
+
+    fn append_with_cache_outcome_inner(
+        &mut self,
+        timestamp: i64,
+        data: &[u8],
+        index_data: Option<&[u8]>,
         cache: Option<&BlockCache>,
     ) -> Result<Option<AppendOutcome>> {
         validate_record_data_len(data.len())?;
@@ -1215,7 +1339,8 @@ impl DataSetInner {
             .latest_written_timestamp
             .is_none_or(|latest| timestamp > latest)
         {
-            let outcome = self.write_with_cache_outcome(timestamp, data, cache)?;
+            let outcome =
+                self.write_with_cache_outcome_inner(timestamp, data, index_data, cache)?;
             return Ok(Some(AppendOutcome {
                 index_entry: outcome.index_entry,
                 data_offset: 0,
@@ -1233,11 +1358,35 @@ impl DataSetInner {
             )));
         }
 
+        // Prepare the custom-region replacement before appending payload bytes.
+        // The guard holds the exclusive index borrow, so commit only after the
+        // append succeeds.
+        let prepared = match index_data {
+            Some(bytes) if !bytes.is_empty() => {
+                match self
+                    .time_index
+                    .prepare_index_data_update(timestamp, Some(bytes))?
+                {
+                    PreparedIndexDataUpdate::Real(guard) => Some(guard),
+                    PreparedIndexDataUpdate::Filler | PreparedIndexDataUpdate::Missing => {
+                        return Err(TmslError::NotFound(format!(
+                            "no index entry for append timestamp {}",
+                            timestamp
+                        )));
+                    }
+                }
+            }
+            _ => None,
+        };
+
         let data_len = data_len_u32(data.len())?;
 
         let actual_offset =
             self.segments
                 .append_to_last_record(entry.block_offset, entry.in_block_offset, data)?;
+        if let Some(guard) = prepared {
+            guard.commit();
+        }
         self.last_used_at = Instant::now();
         Ok(Some(AppendOutcome {
             index_entry: entry,
@@ -1267,6 +1416,16 @@ impl DataSetInner {
         data: &[u8],
         cache: Option<&BlockCache>,
     ) -> Result<WriteOutcome> {
+        self.out_of_order_write_with_index_data(timestamp, data, None, cache)
+    }
+
+    fn out_of_order_write_with_index_data(
+        &mut self,
+        timestamp: i64,
+        data: &[u8],
+        index_data: Option<&[u8]>,
+        cache: Option<&BlockCache>,
+    ) -> Result<WriteOutcome> {
         let (seg_offset, block_rel_offset, in_block_offset) =
             self.segments.append_with_archive_sink(
                 timestamp,
@@ -1277,19 +1436,24 @@ impl DataSetInner {
 
         let sink = Some(&mut self.dataset_state as &mut dyn ArchivedIndexTimestampRangeSink);
         let old_entry = if self.config.index_continuous == 0 {
-            self.time_index.upsert_sparse_entry(
+            self.time_index.upsert_sparse_entry_with_index_data(
                 timestamp,
                 new_block_offset,
                 in_block_offset,
+                index_data,
                 sink,
             )?
         } else {
-            Some(self.time_index.update_entry_with_archived_range_sink(
-                timestamp,
-                new_block_offset,
-                in_block_offset,
-                sink,
-            )?)
+            Some(
+                self.time_index
+                    .update_entry_with_index_data_and_archived_range_sink(
+                        timestamp,
+                        new_block_offset,
+                        in_block_offset,
+                        index_data,
+                        sink,
+                    )?,
+            )
         };
 
         if let Some(old_entry) = old_entry.filter(|old| old.block_offset != BLOCK_OFFSET_FILLER) {
@@ -1320,10 +1484,21 @@ impl DataSetInner {
         &mut self,
         timestamp: i64,
         data: &[u8],
+        index_data: Option<&[u8]>,
         cache: Option<&BlockCache>,
     ) -> Result<WriteOutcome> {
         match self.time_index.find_entry(timestamp)? {
             Some(entry) => {
+                // Prepare the custom-region replacement before payload mutation.
+                // Only explicit callers touch the index here; ordinary writes
+                // keep the existing bytes and skip the preparation cost.
+                let prepared = match index_data {
+                    Some(bytes) if !bytes.is_empty() => Some(
+                        self.time_index
+                            .prepare_index_data_update(timestamp, Some(bytes))?,
+                    ),
+                    _ => None,
+                };
                 match self.segments.overwrite_in_last_block(
                     entry.block_offset,
                     entry.in_block_offset,
@@ -1331,7 +1506,10 @@ impl DataSetInner {
                     data,
                 ) {
                     Ok(()) => {
-                        // latest_written_timestamp unchanged; index unchanged.
+                        if let Some(PreparedIndexDataUpdate::Real(guard)) = prepared {
+                            guard.commit();
+                        }
+                        // latest_written_timestamp unchanged.
                         self.invalidate_cache_for_entry(&entry, cache);
                         self.last_used_at = Instant::now();
                         Ok(WriteOutcome {
@@ -1341,9 +1519,10 @@ impl DataSetInner {
                     }
                     Err(_) => {
                         // Target block cannot be modified in place (sealed/compressed or
-                        // not the last block/record); fall back to out-of-order write:
-                        // append to latest segment, update index, increment invalid_record_count
-                        self.out_of_order_write(timestamp, data, cache)
+                        // not the last block/record); drop the prepared guard before the
+                        // out-of-order fallback, which updates the index itself.
+                        drop(prepared);
+                        self.out_of_order_write_with_index_data(timestamp, data, index_data, cache)
                     }
                 }
             }
@@ -1481,6 +1660,46 @@ impl DataSetInner {
         };
         let cache = self.scoped_block_cache();
         self.read_with_cache(timestamp, cache.as_deref())
+    }
+
+    /// Read a record together with a copy of its fixed-length index data.
+    ///
+    /// The custom bytes are copied only on this path; ordinary point reads use
+    /// the entry-only index lookup and do not allocate them.
+    #[allow(clippy::type_complexity)]
+    pub fn read_with_index_data(
+        &mut self,
+        timestamp: i64,
+    ) -> Result<Option<(i64, Vec<u8>, Vec<u8>)>> {
+        let cache = self.scoped_block_cache();
+        if self.is_timestamp_expired(timestamp)? {
+            return Ok(None);
+        }
+        let Some((entry, index_data)) = self.time_index.find_entry_with_index_data(timestamp)?
+        else {
+            return Ok(None);
+        };
+        if entry.block_offset == BLOCK_OFFSET_FILLER {
+            return Ok(None);
+        }
+        let re = ReadIndexEntry {
+            timestamp: entry.timestamp,
+            block_offset: entry.block_offset,
+            in_block_offset: entry.in_block_offset,
+        };
+        let (ts, data) = self.segments.read_at_index(&re, cache.as_deref())?;
+        Self::ensure_entry_record_timestamp(&entry, ts)?;
+        self.last_used_at = Instant::now();
+        Ok(Some((ts, data, index_data)))
+    }
+
+    /// Read the latest record with its index data; no fallback when deleted.
+    #[allow(clippy::type_complexity)]
+    pub fn read_latest_with_index_data(&mut self) -> Result<Option<(i64, Vec<u8>, Vec<u8>)>> {
+        let Some(timestamp) = self.latest_written_timestamp else {
+            return Ok(None);
+        };
+        self.read_with_index_data(timestamp)
     }
 
     /// Check if index entry exists for the given timestamp.
@@ -5229,6 +5448,309 @@ mod tests {
 
         let err = DataSetInner::open(id, dir.clone()).err().unwrap();
         assert!(format!("{err}").contains("padding"), "err: {err}");
+    }
+
+    #[test]
+    fn test_write_read_index_data_exact_and_nonaligned() {
+        for continuous in [0u8, 1] {
+            for size in [0u32, 3, 5] {
+                let name = format!("index_data_exact_n{size}_c{continuous}");
+                let (_id, _dir, mut ds) = create_with_index_data_size(&name, size, continuous);
+                let custom = vec![0x5Au8; size as usize];
+
+                ds.write_with_index_data(100, b"alpha", &custom).unwrap();
+                let (ts, data, got) = ds.read_with_index_data(100).unwrap().unwrap();
+                assert_eq!(ts, 100);
+                assert_eq!(data, b"alpha");
+                assert_eq!(got, custom);
+                assert_eq!(got.len(), size as usize);
+
+                // Ordinary point read still returns body only.
+                assert_eq!(ds.read(100).unwrap().unwrap().1, b"alpha");
+
+                if size > 0 {
+                    // 0x5A is a legal value, distinct from an absent custom region.
+                    assert!(got.iter().all(|b| *b == 0x5A));
+                }
+
+                assert!(ds.read_with_index_data(101).unwrap().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn test_explicit_index_data_length_validation_has_no_side_effects() {
+        let (_id, _dir, mut ds) = create_with_index_data_size("index_data_bad_len", 3, 0);
+        ds.write_with_index_data(100, b"body", &[1, 2, 3]).unwrap();
+
+        let err = ds
+            .write_with_index_data(100, b"replaced", &[1, 2])
+            .unwrap_err();
+        assert!(matches!(err, TmslError::InvalidData(_)), "err: {err}");
+        assert_eq!(ds.read(100).unwrap().unwrap().1, b"body");
+        assert_eq!(
+            ds.read_with_index_data(100).unwrap().unwrap().2,
+            vec![1, 2, 3]
+        );
+
+        let err = ds.write_with_index_data(200, b"new", &[]).unwrap_err();
+        assert!(matches!(err, TmslError::InvalidData(_)), "err: {err}");
+        assert!(ds.read(200).unwrap().is_none());
+
+        // Empty append validates its explicit index length even though it is a no-op.
+        let err = ds.append_with_index_data(100, b"", &[1, 2]).unwrap_err();
+        assert!(matches!(err, TmslError::InvalidData(_)), "err: {err}");
+        assert_eq!(ds.read(100).unwrap().unwrap().1, b"body");
+        assert_eq!(
+            ds.read_with_index_data(100).unwrap().unwrap().2,
+            vec![1, 2, 3]
+        );
+
+        // N = 0 accepts only an empty slice.
+        let (_id0, _dir0, mut zero) = create_with_index_data_size("index_data_bad_len_zero", 0, 0);
+        assert!(zero.write_with_index_data(1, b"a", &[9]).is_err());
+        zero.write_with_index_data(1, b"a", &[]).unwrap();
+        assert!(zero.read_with_index_data(1).unwrap().unwrap().2.is_empty());
+    }
+
+    #[test]
+    fn test_ordinary_writes_preserve_or_zero_custom_region() {
+        let (_id, _dir, mut ds) = create_with_index_data_size("index_data_ordinary_preserve", 3, 0);
+        ds.write_with_index_data(100, b"a", &[1, 2, 3]).unwrap();
+
+        // Ordinary correction and same-timestamp append preserve real custom bytes.
+        ds.write(100, b"corrected").unwrap();
+        assert_eq!(
+            ds.read_with_index_data(100).unwrap().unwrap().2,
+            vec![1, 2, 3]
+        );
+        ds.append(100, b"!").unwrap();
+        assert_eq!(
+            ds.read_with_index_data(100).unwrap().unwrap().2,
+            vec![1, 2, 3]
+        );
+
+        // Explicit same-timestamp append replaces, never concatenates.
+        ds.append_with_index_data(100, b"?", &[4, 5, 6]).unwrap();
+        let (_, data, custom) = ds.read_with_index_data(100).unwrap().unwrap();
+        assert_eq!(data, b"corrected!?");
+        assert_eq!(custom, vec![4, 5, 6]);
+
+        // Explicit ordinary correction replaces too.
+        ds.write_with_index_data(100, b"again", &[7, 8, 9]).unwrap();
+        assert_eq!(
+            ds.read_with_index_data(100).unwrap().unwrap().2,
+            vec![7, 8, 9]
+        );
+
+        // New record from the ordinary API starts with zeroed custom bytes.
+        ds.write(200, b"b").unwrap();
+        assert_eq!(
+            ds.read_with_index_data(200).unwrap().unwrap().2,
+            vec![0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn test_correction_in_place_and_fallback_replace_index_data() {
+        for continuous in [0u8, 1] {
+            let name = format!("index_data_correction_c{continuous}");
+            let (_id, _dir, mut ds) = create_with_index_data_size(&name, 4, continuous);
+
+            // In-place correction of the pending tail block.
+            ds.write_with_index_data(100, b"one", &[1, 1, 1, 1])
+                .unwrap();
+            ds.write_with_index_data(100, b"two", &[2, 2, 2, 2])
+                .unwrap();
+            let (_, data, custom) = ds.read_with_index_data(100).unwrap().unwrap();
+            assert_eq!(data, b"two");
+            assert_eq!(custom, vec![2, 2, 2, 2]);
+
+            // A single-record block over BLOCK_MAX_SIZE is sealed and compressed,
+            // forcing correction to fall back to an out-of-order rewrite.
+            let big = vec![0xABu8; crate::BLOCK_MAX_SIZE as usize + 1];
+            ds.write_with_index_data(200, &big, &[3, 3, 3, 3]).unwrap();
+            ds.write_with_index_data(200, b"small", &[4, 4, 4, 4])
+                .unwrap();
+            let (_, data, custom) = ds.read_with_index_data(200).unwrap().unwrap();
+            assert_eq!(data, b"small");
+            assert_eq!(custom, vec![4, 4, 4, 4]);
+        }
+    }
+
+    #[test]
+    fn test_failed_append_does_not_update_index_data() {
+        let (_id, _dir, mut ds) = create_with_index_data_size("index_data_failed_append", 3, 0);
+        let big = vec![0xABu8; crate::BLOCK_MAX_SIZE as usize + 1];
+        ds.write_with_index_data(100, &big, &[1, 2, 3]).unwrap();
+
+        // The latest record lives in a sealed+compressed single-record block, so
+        // appending in place fails after the prepared index update is dropped.
+        assert!(ds.append_with_index_data(100, b"x", &[4, 5, 6]).is_err());
+        let (_, data, custom) = ds.read_with_index_data(100).unwrap().unwrap();
+        assert_eq!(data, big);
+        assert_eq!(custom, vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn test_historical_upsert_replaces_index_data() {
+        for continuous in [0u8, 1] {
+            let name = format!("index_data_historical_c{continuous}");
+            let (_id, _dir, mut ds) = create_with_index_data_size(&name, 3, continuous);
+            ds.write_with_index_data(100, b"first", &[1, 2, 3]).unwrap();
+            ds.write_with_index_data(300, b"last", &[7, 8, 9]).unwrap();
+
+            ds.write_with_index_data(200, b"middle", &[4, 5, 6])
+                .unwrap();
+            assert_eq!(ds.latest_written_timestamp(), Some(300));
+
+            let (ts, data, custom) = ds.read_with_index_data(200).unwrap().unwrap();
+            assert_eq!(ts, 200);
+            assert_eq!(data, b"middle");
+            assert_eq!(custom, vec![4, 5, 6]);
+        }
+    }
+
+    #[test]
+    fn test_append_with_index_data_rules() {
+        let (_id, _dir, mut ds) = create_with_index_data_size("index_data_append_rules", 3, 0);
+        ds.write_with_index_data(100, b"A", &[1, 2, 3]).unwrap();
+
+        // Same timestamp, nonempty: payload concatenates, custom bytes replace.
+        ds.append_with_index_data(100, b"B", &[4, 5, 6]).unwrap();
+        let (_, data, custom) = ds.read_with_index_data(100).unwrap().unwrap();
+        assert_eq!(data, b"AB");
+        assert_eq!(custom, vec![4, 5, 6]);
+
+        // Empty append is a no-op but still validates the explicit length.
+        ds.append_with_index_data(100, b"", &[7, 8, 9]).unwrap();
+        assert_eq!(
+            ds.read_with_index_data(100).unwrap().unwrap().2,
+            vec![4, 5, 6]
+        );
+
+        // Forward append creates a new record with the supplied bytes.
+        ds.append_with_index_data(200, b"C", &[9, 8, 7]).unwrap();
+        let (_, data, custom) = ds.read_with_index_data(200).unwrap().unwrap();
+        assert_eq!(data, b"C");
+        assert_eq!(custom, vec![9, 8, 7]);
+
+        // Failed older append cannot mutate the index.
+        assert!(ds.append_with_index_data(50, b"old", &[1, 1, 1]).is_err());
+        assert!(ds.read_with_index_data(50).unwrap().is_none());
+        assert_eq!(
+            ds.read_with_index_data(100).unwrap().unwrap().2,
+            vec![4, 5, 6]
+        );
+    }
+
+    #[test]
+    fn test_deleted_latest_index_data_and_reinsert() {
+        let (_id, _dir, mut ds) = create_with_index_data_size("index_data_deleted_latest", 3, 1);
+        ds.write_with_index_data(100, b"a", &[1, 1, 1]).unwrap();
+        ds.write_with_index_data(200, b"b", &[2, 2, 2]).unwrap();
+        ds.delete(200).unwrap();
+
+        assert_eq!(ds.latest_written_timestamp(), Some(200));
+        assert!(ds.read_with_index_data(200).unwrap().is_none());
+        assert!(ds.read_latest_with_index_data().unwrap().is_none());
+
+        // Deletion clears the slot's custom region; reinserting a real value
+        // writes the explicit bytes.
+        let (entry, cleared) = ds
+            .time_index
+            .find_entry_with_index_data(200)
+            .unwrap()
+            .unwrap();
+        assert!(entry.is_filler());
+        assert_eq!(cleared, vec![0, 0, 0]);
+
+        ds.write_with_index_data(200, b"reinserted", &[3, 3, 3])
+            .unwrap();
+        let (_, data, custom) = ds.read_with_index_data(200).unwrap().unwrap();
+        assert_eq!(data, b"reinserted");
+        assert_eq!(custom, vec![3, 3, 3]);
+    }
+
+    #[test]
+    fn test_retention_expiry_hides_index_data() {
+        let dir = temp_dir("index_data_retention");
+        let id = DataSetKey {
+            name: "retention".into(),
+            dataset_type: "data".into(),
+        };
+        let mut ds = DataSetInner::create_with_compression(
+            id,
+            dir,
+            64 * 1024 * 1024,
+            4096,
+            6,
+            crate::compress::COMPRESS_TYPE_ZSTD,
+            0,
+            256 * 1024,
+            4096,
+            10, // threshold = latest - 10
+            0,
+            false,
+            3,
+            0,
+        )
+        .unwrap();
+
+        ds.write_with_index_data(100, b"old", &[1, 2, 3]).unwrap();
+        ds.write_with_index_data(200, b"new", &[4, 5, 6]).unwrap();
+
+        assert!(ds.read_with_index_data(100).unwrap().is_none());
+        assert!(ds.read(100).unwrap().is_none());
+        let err = ds.write_with_index_data(100, b"x", &[7, 8, 9]).unwrap_err();
+        assert!(matches!(err, TmslError::Expired(_)), "err: {err}");
+        let (_, data, custom) = ds.read_with_index_data(200).unwrap().unwrap();
+        assert_eq!(data, b"new");
+        assert_eq!(custom, vec![4, 5, 6]);
+    }
+
+    #[test]
+    fn test_reopen_preserves_nonaligned_index_data() {
+        let (id, dir, mut ds) = create_with_index_data_size("index_data_reopen_nonaligned", 5, 0);
+        ds.write_with_index_data(100, b"first", &[1, 2, 3, 4, 5])
+            .unwrap();
+        ds.write_with_index_data(200, b"second", &[9, 8, 7, 6, 5])
+            .unwrap();
+        ds.flush().unwrap();
+        drop(ds);
+
+        let mut reopened = DataSetInner::open(id.clone(), dir.clone()).unwrap();
+        let (ts, data, custom) = reopened.read_with_index_data(100).unwrap().unwrap();
+        assert_eq!(ts, 100);
+        assert_eq!(data, b"first");
+        assert_eq!(custom, vec![1, 2, 3, 4, 5]);
+        assert_eq!(custom.len(), 5); // no alignment padding returned
+        assert_eq!(
+            reopened.read_latest_with_index_data().unwrap().unwrap().2,
+            vec![9, 8, 7, 6, 5]
+        );
+
+        // Lazy-closed index segment reload still exposes exact custom bytes.
+        reopened.time_index.idle_close_all().unwrap();
+        assert_eq!(
+            reopened.read_with_index_data(200).unwrap().unwrap().2,
+            vec![9, 8, 7, 6, 5]
+        );
+
+        // Read-only reopen may read index data but must reject explicit writes.
+        drop(reopened);
+        let mut read_only = DataSetInner::open_read_only(id, dir).unwrap();
+        read_only.set_runtime_context(DataSetRuntimeContext::read_only());
+        assert_eq!(
+            read_only.read_with_index_data(100).unwrap().unwrap().2,
+            vec![1, 2, 3, 4, 5]
+        );
+        assert!(read_only
+            .write_with_index_data(300, b"x", &[0, 0, 0, 0, 0])
+            .is_err());
+        assert!(read_only
+            .append_with_index_data(100, b"x", &[0, 0, 0, 0, 0])
+            .is_err());
     }
 
     // ── Lane D regressions (unique tempfile dirs; safe to run standalone) ──

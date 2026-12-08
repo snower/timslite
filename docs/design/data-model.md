@@ -89,7 +89,7 @@ index_data_size bytes | zero padding to align_up(16 + index_data_size, 8)
 
 `index_data_size: u32` 默认 0，仅创建 dataset 时指定，dataset meta 和 index segment immutable meta 都保存。segment immutable `base_block_offset:u64` 来自触发创建的真实 entry 的 block 起点；filler 创建流程传递同一次真实写入的 block 起点。内存使用绝对 u64 offset，磁盘为相对 base 的差值。真实 delta 最大 `0xFFFFFFFFFFFE`，不足 base 或超限显式报错。磁盘 filler 为全 1 u48 与全 1 u16，解码恢复内存 `u64::MAX/u16::MAX`。
 
-in_block_offset_units 仍以 4 字节为单位；真实 record 禁止使用 0xFFFF。预留自定义区本轮没有读写 API，新建时清零，定位字段更新保留，删除清零；允许读取非零预留区。对齐 padding 必须全零。完整格式及校验见 [时间索引 §7.3](time-index.md)。不提供旧格式兼容或迁移。
+in_block_offset_units 仍以 4 字节为单位；真实 record 禁止使用 0xFFFF。Rust `DataSet` 的显式索引数据 API 读写恰好 `index_data_size` 字节。普通 API 新建时填零，更新时保留已有真实条目的扩展区，删除清零。对齐 padding 必须全零。完整格式及校验见 [时间索引 §7.3](time-index.md)。启用该 API 不改变当前格式。
 
 #### Block Offset 坐标系
 

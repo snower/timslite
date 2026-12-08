@@ -10,6 +10,8 @@
 |------|---------|------|---------|
 | `read(ts)` | `Option<(i64, Vec<u8>)>` | 读取单条完整记录 | 是 |
 | `read_latest()` | `Option<(i64, Vec<u8>)>` | 读取最大已写 timestamp 对应记录 | 是 |
+| `read_with_index_data(ts)` | `Option<(i64, Vec<u8>, Vec<u8>)>` | 读取精确 timestamp 的正文和固定长度索引数据 | 是 |
+| `read_latest_with_index_data()` | `Option<(i64, Vec<u8>, Vec<u8>)>` | 读取最大已写 timestamp 的正文和固定长度索引数据，不回退 | 是 |
 | `query(start, end)` | `Vec<(i64, Vec<u8>)>` | 范围查询完整记录 | 是 |
 | `query_iter(start, end)` | `QueryIterator` | 惰性范围查询迭代器 | 是 (按需) |
 | `read_exist(ts)` | `bool` | 检查单个时间戳当前是否有可见数据 | **否** |
@@ -23,6 +25,8 @@
 - **快**: `query_exist` — 索引范围查询，无数据段 I/O
 - **中**: `read_length`, `query_length`, `query_length_iter` — 需定位并读取 record header (12 bytes)
 - **慢**: `read`, `query`, `query_iter` — 需读取完整数据
+
+两个扩展点读 API 的第三项恰好为 `index_data_size` 字节，不含对齐填充。缺失、删除、过期均为 `Ok(None)`。它们不做过滤；使用索引数据进行解压前筛选是后续 `query` 的能力。
 
 ---
 
