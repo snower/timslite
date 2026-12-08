@@ -1,0 +1,15 @@
+# Dataset index filter query specification
+
+The approved [architecture and semantics](../../design/index-filter-query.md) are normative. Add six additive Rust dataset queries with a common final `index_filter: &CompiledIndexFilter` argument; the index-entry method remains crate-internal. Compile explicitly against the dataset's immutable index width. Queries check width once (including empty ranges), then filter visible slots before any body or length reads. Preserve closed timestamp ranges, bitmap origin and limits, retention, ordering, and lazy iterator direction/skip behavior. No disk, writes, wrapper, Queue, or Journal changes and no dependencies.
+
+## Rust document representation
+
+`pub type IndexFilter = Vec<(String, IndexFilterValue)>`; `IndexFilterValue` has `Object(IndexFilter)`, `Array(Vec<IndexFilterValue>)`, `I64(i64)`, `U64(u64)`, `F64(f64)` variants. Preserve insertion order and reject duplicate keys in every visited object. The compiler owns the resulting typed program and retains no input references. Cap depth at 32, nodes/conditions at 4096, and total membership elements at 65536; count before optimization. Use the field/operator/coercion rules in the architecture document. Compiler errors are `InvalidData` with condition paths.
+
+## Internal boundary
+
+The crate root re-exports `IndexFilter`, `IndexFilterValue`, and the cloneable opaque `CompiledIndexFilter`. The latter has crate-private `compile(filter: &IndexFilter, index_data_size: u32) -> Result<Self>`, `validate_size(&self, index_data_size: u32) -> Result<()>`, and `matches(&self, bytes: &[u8]) -> bool`; the public compilation entry is on `DataSet`. `IndexSegment::matches_index_data_at(&self, entry_index: usize, filter: &CompiledIndexFilter) -> Result<bool>` bounds-checks and borrows the custom region locally, returning only a boolean. No mmap slice escapes the segment. Time-index cursor helpers preserve existing no-filter behavior. The caller receives only the last returned matching position; rejected candidates advance local scan position. After a split invalidates a cursor, reseek using an exclusive bound derived from the last returned timestamp using checked addition/subtraction; endpoint overflow means exhausted. Both iterator directions and pending skip use filtered seeks under the same dataset lock. Keep low-then-high pending skip order, never project skipped matches, and store the optional shared filter on `IndexQueryIterator`.
+
+## Acceptance
+
+Exercise every operation and numeric format, malformed and unreachable subconditions, overflow and limits, sparse and continuous records across segments, filler/delete/retention, bitmap origin, iterator skip/reverse and reuse across widths. Use deterministic test-only instrumentation at the query projection entry (including hot-cache checks) to prove zero body/length attempts for index-entry, existence, and all-rejected queries, or skipped matches, and an expected projection after a match. Require the complete serial Rust suite, format check, and clippy.

@@ -46,6 +46,7 @@ mod dataset;
 mod dataset_state;
 mod header;
 mod index;
+mod index_filter;
 mod journal;
 mod meta;
 #[allow(clippy::module_inception)]
@@ -58,6 +59,7 @@ pub use bg::TickResult;
 pub use config::{DataSetConfig, DataSetConfigBuilder, StoreConfig, StoreConfigBuilder};
 pub use dataset::{DataSet, DataSetInfo, DataSetInspectResult, DataSetState};
 pub use error::{Result, TmslError};
+pub use index_filter::{CompiledIndexFilter, IndexFilter, IndexFilterValue};
 pub use journal::{
     JournalAppendInfo, JournalIndexInfo, JournalQueue, JournalQueueConsumer, JournalRecord,
     JournalRecordKind, JOURNAL_DATASET_NAME, JOURNAL_DATASET_TYPE,

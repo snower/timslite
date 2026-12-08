@@ -2,6 +2,7 @@
 
 use crate::dataset::DataSetInner;
 use crate::error::Result;
+use crate::CompiledIndexFilter;
 use std::sync::{Arc, Mutex};
 
 use super::hot_block::HotBlockCache;
@@ -15,8 +16,22 @@ pub struct QueryIterator {
 
 impl QueryIterator {
     pub(crate) fn new(dataset: Arc<Mutex<DataSetInner>>, start_ts: i64, end_ts: i64) -> Self {
+        Self::new_with_index_filter(dataset, start_ts, end_ts, None)
+    }
+
+    pub(crate) fn new_with_index_filter(
+        dataset: Arc<Mutex<DataSetInner>>,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: Option<CompiledIndexFilter>,
+    ) -> Self {
         Self {
-            index_iter: IndexQueryIterator::new(dataset, start_ts, end_ts),
+            index_iter: IndexQueryIterator::new_with_index_filter(
+                dataset,
+                start_ts,
+                end_ts,
+                index_filter,
+            ),
             hot_block: HotBlockCache::new(),
         }
     }
@@ -41,6 +56,8 @@ impl QueryIterator {
             ..
         } = self;
         index_iter.next_with(|inner, entry| {
+            #[cfg(test)]
+            crate::query::test_hooks::record_projection_attempt();
             if let Some(record) = inner.try_read_entry_from_hot_cache(entry, hot_block)? {
                 return Ok(Some(record));
             }
@@ -134,6 +151,140 @@ mod tests {
         assert_eq!(second.0, 2);
         assert_eq!(second.1, vec![0xABu8; 20_000]);
         assert_eq!(test_hooks::find_or_open_segment_calls(), 0);
+    }
+
+    #[test]
+    fn filtered_iterator_skips_and_rejects_before_projection() {
+        use crate::query::test_hooks as query_hooks;
+        use crate::{DataSetConfigBuilder, IndexFilterValue};
+
+        let dir = tempfile::Builder::new()
+            .prefix("timslite_filtered_iter_")
+            .tempdir()
+            .unwrap();
+        let config = StoreConfig::builder()
+            .enable_journal(false)
+            .enable_background_thread(false)
+            .build();
+        let mut store = Store::open(dir.path(), config).unwrap();
+        let ds = store
+            .create_dataset_with_config(
+                "filtered_iter",
+                "data",
+                Some(
+                    DataSetConfigBuilder::from_store(store.config())
+                        .index_data_size(4)
+                        .index_continuous(1),
+                ),
+            )
+            .unwrap();
+        let bytes = |value: u32| value.to_le_bytes();
+        ds.write_with_index_data(100, b"a", &bytes(10)).unwrap();
+        ds.write_with_index_data(101, b"bb", &bytes(20)).unwrap();
+        ds.write_with_index_data(102, b"ccc", &bytes(10)).unwrap();
+        ds.write_with_index_data(103, b"dddd", &bytes(20)).unwrap();
+        let filter = ds
+            .compile_index_filter(&vec![("<I0".to_string(), IndexFilterValue::U64(10))])
+            .unwrap();
+
+        query_hooks::reset_projection_attempts();
+        let skipped = ds
+            .query_iter_with_index_filter(100, 103, &filter)
+            .unwrap()
+            .skip(1)
+            .collect_all()
+            .unwrap();
+        assert_eq!(skipped, vec![(102, b"ccc".to_vec())]);
+        // Only the returned match is projected; the skipped match is not.
+        assert_eq!(query_hooks::projection_attempts(), 1);
+
+        query_hooks::reset_projection_attempts();
+        let reverse_skipped = ds
+            .query_iter_with_index_filter(100, 103, &filter)
+            .unwrap()
+            .reverse()
+            .skip(1)
+            .collect_all()
+            .unwrap();
+        assert_eq!(reverse_skipped, vec![(100, b"a".to_vec())]);
+        assert_eq!(query_hooks::projection_attempts(), 1);
+
+        query_hooks::reset_projection_attempts();
+        let skipped_lengths = ds
+            .query_length_iter_with_index_filter(100, 103, &filter)
+            .unwrap()
+            .skip(1)
+            .collect_all()
+            .unwrap();
+        assert_eq!(skipped_lengths, vec![(102, 3u32)]);
+        assert_eq!(query_hooks::projection_attempts(), 1);
+
+        let rejected = ds
+            .compile_index_filter(&vec![("<I0".to_string(), IndexFilterValue::U64(999))])
+            .unwrap();
+        query_hooks::reset_projection_attempts();
+        assert!(ds
+            .query_iter_with_index_filter(100, 103, &rejected)
+            .unwrap()
+            .collect_all()
+            .unwrap()
+            .is_empty());
+        assert_eq!(query_hooks::projection_attempts(), 0);
+    }
+
+    #[test]
+    fn filtered_iterator_projects_once_per_match_through_hot_cache() {
+        use crate::query::test_hooks as query_hooks;
+        use crate::{DataSetConfigBuilder, IndexFilterValue};
+
+        let dir = tempfile::Builder::new()
+            .prefix("timslite_filtered_hot_iter_")
+            .tempdir()
+            .unwrap();
+        let config = StoreConfig::builder()
+            .enable_journal(false)
+            .enable_background_thread(false)
+            .build();
+        let mut store = Store::open(dir.path(), config).unwrap();
+        let ds = store
+            .create_dataset_with_config(
+                "filtered_hot_iter",
+                "data",
+                Some(
+                    DataSetConfigBuilder::from_store(store.config())
+                        .index_data_size(1)
+                        .index_continuous(1),
+                ),
+            )
+            .unwrap();
+        let data = vec![0xABu8; 20_000];
+        for ts in 1..=20u8 {
+            ds.write_with_index_data(ts as i64, &data, &[ts]).unwrap();
+        }
+        let filter = ds
+            .compile_index_filter(&vec![(
+                "<B0".to_string(),
+                IndexFilterValue::Object(vec![(
+                    "$in".to_string(),
+                    IndexFilterValue::Array(vec![
+                        IndexFilterValue::U64(1),
+                        IndexFilterValue::U64(2),
+                    ]),
+                )]),
+            )])
+            .unwrap();
+
+        query_hooks::reset_projection_attempts();
+        let mut iter = ds.query_iter_with_index_filter(1, 20, &filter).unwrap();
+        assert_eq!(iter.next_entry().unwrap().unwrap().0, 1);
+        assert_eq!(query_hooks::projection_attempts(), 1);
+
+        test_hooks::reset_find_or_open_segment_calls();
+        assert_eq!(iter.next_entry().unwrap().unwrap().0, 2);
+        assert_eq!(query_hooks::projection_attempts(), 2);
+        // The second match is projected from the hot block cache.
+        assert_eq!(test_hooks::find_or_open_segment_calls(), 0);
+        assert!(iter.next_entry().unwrap().is_none());
     }
 
     // ── Lane D regression (unique tempdir; safe to run standalone) ──

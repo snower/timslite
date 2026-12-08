@@ -20,6 +20,7 @@ use crate::bg::SegmentDirtySink;
 use crate::config::index_entry_stride;
 use crate::error::{Result, TmslError};
 use crate::header::INDEX_HEADER_SIZE;
+use crate::CompiledIndexFilter;
 
 pub(crate) enum IndexSegmentEntryState {
     Open(IndexSegment),
@@ -1699,6 +1700,241 @@ impl TimeIndex {
         Ok(None)
     }
 
+    /// Next visible entry at or after `start_ts` that satisfies `filter`.
+    ///
+    /// Matching happens on the borrowed index slot before any data-segment
+    /// access. When a sparse split moves the cursor, scanning resumes strictly
+    /// after the last returned timestamp instead of rewalking the range.
+    pub(crate) fn next_filtered_query_entry_at_or_after(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        cursor: Option<IndexEntryPosition>,
+        filter: &CompiledIndexFilter,
+    ) -> Result<Option<(IndexEntryPosition, IndexEntry)>> {
+        if start_ts > end_ts {
+            return Ok(None);
+        }
+
+        let ic = self.index_continuous;
+        let mut scan_start = start_ts;
+        let mut cursor = cursor;
+        let mut key = cursor
+            .as_ref()
+            .map(|cursor| cursor.segment_start_timestamp)
+            .or_else(|| self.first_segment_key_for_range(scan_start, end_ts));
+
+        while let Some(segment_start_timestamp) = key {
+            if segment_start_timestamp > end_ts {
+                return Ok(None);
+            }
+
+            let position = cursor.take();
+            let seg = match self.try_open_index_segment(segment_start_timestamp)? {
+                Some(seg) => seg,
+                None if position.is_some() => {
+                    let last = position.as_ref().map_or(0, |p| p.timestamp);
+                    let Some(exclusive) = last.checked_add(1) else {
+                        return Ok(None);
+                    };
+                    scan_start = scan_start.max(exclusive);
+                    key = self.first_segment_key_for_range(scan_start, end_ts);
+                    continue;
+                }
+                None => {
+                    return Err(TmslError::NotFound(format!(
+                        "no index segment at {}",
+                        segment_start_timestamp
+                    )));
+                }
+            };
+            seg.ensure_open()?;
+
+            if !ic
+                && position
+                    .as_ref()
+                    .is_some_and(|position| !Self::cursor_slot_matches(seg, position))
+            {
+                let last = position.as_ref().map_or(0, |p| p.timestamp);
+                let Some(exclusive) = last.checked_add(1) else {
+                    return Ok(None);
+                };
+                scan_start = scan_start.max(exclusive);
+                key = self.first_segment_key_for_range(scan_start, end_ts);
+                continue;
+            }
+
+            let lower_bound = seg.lower_bound_cs(scan_start, ic);
+            let start_index = match position
+                .as_ref()
+                .filter(|position| position.segment_start_timestamp == segment_start_timestamp)
+            {
+                None => lower_bound,
+                Some(position) => match position.entry_index.checked_add(1) {
+                    Some(index) => index.max(lower_bound),
+                    None => {
+                        // A cursor at the last representable slot cannot advance
+                        // inside this segment; continue with the next segment
+                        // rather than restarting this one.
+                        key = self.next_segment_key_after(segment_start_timestamp);
+                        continue;
+                    }
+                },
+            };
+
+            for entry_index in start_index..seg.wrote_count {
+                let entry = seg.read_entry_at_index(entry_index)?;
+                if entry.timestamp < scan_start {
+                    continue;
+                }
+                if entry.timestamp > end_ts {
+                    return Ok(None);
+                }
+                if entry.is_filler() {
+                    continue;
+                }
+                if !seg.matches_index_data_at(entry_index, filter)? {
+                    continue;
+                }
+                return Ok(Some((
+                    IndexEntryPosition {
+                        segment_start_timestamp,
+                        entry_index,
+                        timestamp: entry.timestamp,
+                    },
+                    entry,
+                )));
+            }
+
+            key = self.next_segment_key_after(segment_start_timestamp);
+        }
+
+        Ok(None)
+    }
+
+    /// Previous visible entry at or before `end_ts` that satisfies `filter`.
+    ///
+    /// Mirrors the forward filtered cursor: slot matching stays local to the
+    /// segment and a split-invalidated cursor resumes strictly before the last
+    /// returned timestamp.
+    pub(crate) fn next_filtered_query_entry_at_or_before(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        cursor: Option<IndexEntryPosition>,
+        filter: &CompiledIndexFilter,
+    ) -> Result<Option<(IndexEntryPosition, IndexEntry)>> {
+        if start_ts > end_ts {
+            return Ok(None);
+        }
+
+        let ic = self.index_continuous;
+        let mut scan_end = end_ts;
+        let mut cursor = cursor;
+        let mut key = cursor
+            .as_ref()
+            .map(|cursor| cursor.segment_start_timestamp)
+            .or_else(|| self.last_segment_key_for_range(start_ts, scan_end));
+
+        while let Some(segment_start_timestamp) = key {
+            let position = cursor.take();
+            let seg = match self.try_open_index_segment(segment_start_timestamp)? {
+                Some(seg) => seg,
+                None if position.is_some() => {
+                    let last = position.as_ref().map_or(0, |p| p.timestamp);
+                    let Some(exclusive) = last.checked_sub(1) else {
+                        return Ok(None);
+                    };
+                    scan_end = scan_end.min(exclusive);
+                    if scan_end < start_ts {
+                        return Ok(None);
+                    }
+                    key = self.last_segment_key_for_range(start_ts, scan_end);
+                    continue;
+                }
+                None => {
+                    return Err(TmslError::NotFound(format!(
+                        "no index segment at {}",
+                        segment_start_timestamp
+                    )));
+                }
+            };
+            seg.ensure_open()?;
+
+            if !ic
+                && position
+                    .as_ref()
+                    .is_some_and(|position| !Self::cursor_slot_matches(seg, position))
+            {
+                let last = position.as_ref().map_or(0, |p| p.timestamp);
+                let Some(exclusive) = last.checked_sub(1) else {
+                    return Ok(None);
+                };
+                scan_end = scan_end.min(exclusive);
+                if scan_end < start_ts {
+                    return Ok(None);
+                }
+                key = self.last_segment_key_for_range(start_ts, scan_end);
+                continue;
+            }
+
+            let lower_bound = seg.lower_bound_cs(start_ts, ic);
+            let upper_bound = seg.upper_bound_cs(scan_end, ic);
+            if lower_bound >= upper_bound {
+                key = self.previous_segment_key_before(segment_start_timestamp);
+                continue;
+            }
+            let last_index = match position
+                .as_ref()
+                .filter(|position| position.segment_start_timestamp == segment_start_timestamp)
+            {
+                None => upper_bound - 1,
+                Some(position) => match position.entry_index.checked_sub(1) {
+                    Some(index) => index.min(upper_bound - 1),
+                    None => {
+                        // The cursor was the first slot of this segment: there is
+                        // nothing left behind it here, so move to the prior segment
+                        // instead of restarting this segment at its tail.
+                        key = self.previous_segment_key_before(segment_start_timestamp);
+                        continue;
+                    }
+                },
+            };
+            if last_index < lower_bound {
+                key = self.previous_segment_key_before(segment_start_timestamp);
+                continue;
+            }
+
+            for entry_index in (lower_bound..=last_index).rev() {
+                let entry = seg.read_entry_at_index(entry_index)?;
+                if entry.timestamp > scan_end {
+                    continue;
+                }
+                if entry.timestamp < start_ts {
+                    return Ok(None);
+                }
+                if entry.is_filler() {
+                    continue;
+                }
+                if !seg.matches_index_data_at(entry_index, filter)? {
+                    continue;
+                }
+                return Ok(Some((
+                    IndexEntryPosition {
+                        segment_start_timestamp,
+                        entry_index,
+                        timestamp: entry.timestamp,
+                    },
+                    entry,
+                )));
+            }
+
+            key = self.previous_segment_key_before(segment_start_timestamp);
+        }
+
+        Ok(None)
+    }
+
     // 鈹€鈹€鈹€ Lifecycle management 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
     pub fn sync_all(&mut self) -> Result<()> {
@@ -3221,6 +3457,283 @@ mod tests {
             idx.cursor_lookups, 1,
             "steady same-segment reverse advance must use one segment-map access"
         );
+    }
+
+    fn compiled_u8_eq(value: u64) -> CompiledIndexFilter {
+        let filter: crate::IndexFilter =
+            vec![("<B0".to_string(), crate::IndexFilterValue::U64(value))];
+        CompiledIndexFilter::compile(&filter, 1).unwrap()
+    }
+
+    fn add_u8_index_data_entry(idx: &mut TimeIndex, timestamp: i64, value: u8) {
+        idx.add_entry_with_index_data_and_archived_range_sink(
+            timestamp,
+            timestamp as u64 * 10,
+            0,
+            Some(&[value]),
+            None,
+        )
+        .unwrap();
+    }
+
+    fn collect_filtered_forward(
+        idx: &mut TimeIndex,
+        start_ts: i64,
+        end_ts: i64,
+        filter: &CompiledIndexFilter,
+    ) -> Vec<i64> {
+        let mut found = Vec::new();
+        let mut cursor = None;
+        let mut steps = 0usize;
+        while let Some((position, entry)) = idx
+            .next_filtered_query_entry_at_or_after(start_ts, end_ts, cursor, filter)
+            .unwrap()
+        {
+            if let Some(previous) = cursor.as_ref() {
+                assert!(
+                    position.timestamp > previous.timestamp,
+                    "forward filtered cursor did not advance: {} after {}",
+                    position.timestamp,
+                    previous.timestamp
+                );
+            }
+            found.push(entry.timestamp);
+            cursor = Some(position);
+            steps += 1;
+            assert!(steps <= 256, "forward filtered scan did not terminate");
+        }
+        found
+    }
+
+    fn collect_filtered_reverse(
+        idx: &mut TimeIndex,
+        start_ts: i64,
+        end_ts: i64,
+        filter: &CompiledIndexFilter,
+    ) -> Vec<i64> {
+        let mut found = Vec::new();
+        let mut cursor = None;
+        let mut steps = 0usize;
+        while let Some((position, entry)) = idx
+            .next_filtered_query_entry_at_or_before(start_ts, end_ts, cursor, filter)
+            .unwrap()
+        {
+            if let Some(previous) = cursor.as_ref() {
+                assert!(
+                    position.timestamp < previous.timestamp,
+                    "reverse filtered cursor did not advance: {} after {}",
+                    position.timestamp,
+                    previous.timestamp
+                );
+            }
+            found.push(entry.timestamp);
+            cursor = Some(position);
+            steps += 1;
+            assert!(steps <= 256, "reverse filtered scan did not terminate");
+        }
+        found
+    }
+
+    #[test]
+    fn test_index_filtered_forward_and_reverse_alternating_matches() {
+        let sub = fresh_subdir("filtered_alternating_matches");
+        let size = index_data_segment_capacity_size(8, 1);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
+        for (timestamp, value) in [(100, 1u8), (101, 0), (102, 1), (103, 0)] {
+            add_u8_index_data_entry(&mut idx, timestamp, value);
+        }
+
+        let filter = compiled_u8_eq(1);
+        assert_eq!(
+            collect_filtered_forward(&mut idx, 100, 103, &filter),
+            vec![100, 102]
+        );
+        assert_eq!(
+            collect_filtered_reverse(&mut idx, 100, 103, &filter),
+            vec![102, 100]
+        );
+    }
+
+    #[test]
+    fn test_index_filtered_rejects_filler_and_deleted_slots() {
+        let sub = fresh_subdir("filtered_rejects_filler");
+        let size = index_data_segment_capacity_size(8, 1);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
+        for (timestamp, value) in [(100, 0u8), (101, 1), (102, 0)] {
+            add_u8_index_data_entry(&mut idx, timestamp, value);
+        }
+        idx.find_and_delete_entry(101).unwrap();
+
+        // The deleted slot's custom region is zero, so a zero-matching filter
+        // would accept it unless filler slots are rejected first.
+        let filter = compiled_u8_eq(0);
+        assert_eq!(
+            collect_filtered_forward(&mut idx, 100, 102, &filter),
+            vec![100, 102]
+        );
+        assert_eq!(
+            collect_filtered_reverse(&mut idx, 100, 102, &filter),
+            vec![102, 100]
+        );
+    }
+
+    #[test]
+    fn test_index_filtered_cross_segment_forward_and_reverse() {
+        let sub = fresh_subdir("filtered_cross_segment");
+        let size = index_data_segment_capacity_size(4, 1);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
+        for timestamp in 100..108 {
+            add_u8_index_data_entry(&mut idx, timestamp, (timestamp % 2) as u8);
+        }
+        assert_eq!(idx.total_len(), 2);
+
+        let filter = compiled_u8_eq(1);
+        assert_eq!(
+            collect_filtered_forward(&mut idx, 100, 107, &filter),
+            vec![101, 103, 105, 107]
+        );
+        assert_eq!(
+            collect_filtered_reverse(&mut idx, 100, 107, &filter),
+            vec![107, 105, 103, 101]
+        );
+    }
+
+    #[test]
+    fn test_index_filtered_forward_reseek_after_split_uses_exclusive_bound() {
+        let sub = fresh_subdir("filtered_forward_split_reseek");
+        let size = index_data_segment_capacity_size(4, 1);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
+        for (timestamp, value) in [(100, 0u8), (105, 1), (110, 1), (120, 0)] {
+            add_u8_index_data_entry(&mut idx, timestamp, value);
+        }
+
+        let filter = compiled_u8_eq(1);
+        let (cursor, entry) = idx
+            .next_filtered_query_entry_at_or_after(100, 130, None, &filter)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.timestamp, 105);
+
+        // Splitting moves the cursor slot. Resuming must use 106 as an
+        // exclusive bound, so the earlier match at 102 is never returned again.
+        idx.upsert_sparse_entry_with_index_data(102, 1_020, 0, Some(&[1u8]), None)
+            .unwrap();
+        let (_, next) = idx
+            .next_filtered_query_entry_at_or_after(100, 130, Some(cursor), &filter)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.timestamp, 110);
+    }
+
+    #[test]
+    fn test_index_filtered_reverse_reseek_after_split_uses_exclusive_bound() {
+        let sub = fresh_subdir("filtered_reverse_split_reseek");
+        let size = index_data_segment_capacity_size(4, 1);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
+        for (timestamp, value) in [(100, 0u8), (105, 0), (110, 1), (120, 0)] {
+            add_u8_index_data_entry(&mut idx, timestamp, value);
+        }
+
+        let filter = compiled_u8_eq(1);
+        let (cursor, entry) = idx
+            .next_filtered_query_entry_at_or_before(100, 130, None, &filter)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.timestamp, 110);
+
+        // The split moves the cursor slot; resuming before 110 must not return
+        // 110 again and must reach the newly inserted match at 102.
+        idx.upsert_sparse_entry_with_index_data(102, 1_020, 0, Some(&[1u8]), None)
+            .unwrap();
+        let (_, next) = idx
+            .next_filtered_query_entry_at_or_before(100, 130, Some(cursor), &filter)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.timestamp, 102);
+    }
+
+    #[test]
+    fn test_index_filtered_scan_exhausts_and_rejects_all() {
+        let sub = fresh_subdir("filtered_exhausted");
+        let size = index_data_segment_capacity_size(8, 1);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
+        for timestamp in [100, 110, 120] {
+            add_u8_index_data_entry(&mut idx, timestamp, 0);
+        }
+
+        let filter = compiled_u8_eq(1);
+        assert!(collect_filtered_forward(&mut idx, 100, 120, &filter).is_empty());
+        assert!(collect_filtered_reverse(&mut idx, 100, 120, &filter).is_empty());
+        assert!(idx
+            .next_filtered_query_entry_at_or_after(200, 100, None, &filter)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn test_index_filtered_cursor_reseek_bound_overflow_exhausts() {
+        let sub = fresh_subdir("filtered_bound_overflow");
+        let size = index_data_segment_capacity_size(4, 1);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
+        add_u8_index_data_entry(&mut idx, 100, 1);
+        let filter = compiled_u8_eq(1);
+
+        let forward_cursor = IndexEntryPosition {
+            segment_start_timestamp: 250,
+            entry_index: 0,
+            timestamp: i64::MAX,
+        };
+        assert!(idx
+            .next_filtered_query_entry_at_or_after(100, 300, Some(forward_cursor), &filter)
+            .unwrap()
+            .is_none());
+
+        let reverse_cursor = IndexEntryPosition {
+            segment_start_timestamp: 50,
+            entry_index: 0,
+            timestamp: i64::MIN,
+        };
+        assert!(idx
+            .next_filtered_query_entry_at_or_before(100, 300, Some(reverse_cursor), &filter)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn test_index_filtered_cursor_same_segment_uses_single_lookup() {
+        let sub = fresh_subdir("filtered_single_lookup");
+        let size = index_data_segment_capacity_size(8, 1);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
+        for (timestamp, value) in [(50, 0u8), (100, 1), (200, 1), (300, 0)] {
+            add_u8_index_data_entry(&mut idx, timestamp, value);
+        }
+        let filter = compiled_u8_eq(1);
+
+        let (forward_position, entry) = idx
+            .next_filtered_query_entry_at_or_after(50, 400, None, &filter)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.timestamp, 100);
+        idx.cursor_lookups = 0;
+        let (_, found) = idx
+            .next_filtered_query_entry_at_or_after(50, 400, Some(forward_position), &filter)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.timestamp, 200);
+        assert_eq!(idx.cursor_lookups, 1);
+
+        let (reverse_position, entry) = idx
+            .next_filtered_query_entry_at_or_before(0, 400, None, &filter)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.timestamp, 200);
+        idx.cursor_lookups = 0;
+        let (_, found) = idx
+            .next_filtered_query_entry_at_or_before(0, 400, Some(reverse_position), &filter)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.timestamp, 100);
+        assert_eq!(idx.cursor_lookups, 1);
     }
 
     fn index_data_segment_capacity_size(capacity: usize, index_data_size: u32) -> u64 {

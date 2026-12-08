@@ -33,6 +33,7 @@ use crate::queue::{
 use crate::segment::data::MAX_RECORD_DATA_SIZE;
 use crate::segment::ReadIndexEntry;
 use crate::segment::{DataSegmentArchiveSink, DataSegmentSet, SegmentStats};
+use crate::{CompiledIndexFilter, IndexFilter};
 
 type QueueCondvarPair = Arc<QueueNotifier>;
 
@@ -463,8 +464,36 @@ impl DataSet {
         self.with_open_inner(|inner| inner.read_length(timestamp))
     }
 
+    /// Compile an index filter against this dataset's immutable index width.
+    pub fn compile_index_filter(&self, index_filter: &IndexFilter) -> Result<CompiledIndexFilter> {
+        self.with_inner_ref(|inner| {
+            CompiledIndexFilter::compile(index_filter, inner.config.index_data_size)
+        })
+    }
+
     pub fn query(&self, start_ts: i64, end_ts: i64) -> Result<Vec<(i64, Vec<u8>)>> {
         self.with_open_inner(|inner| inner.query(start_ts, end_ts))
+    }
+
+    pub fn query_with_index_filter(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<Vec<(i64, Vec<u8>)>> {
+        self.with_open_inner(|inner| inner.query_with_index_filter(start_ts, end_ts, index_filter))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn query_index_entries_with_index_filter(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<Vec<IndexEntry>> {
+        self.with_open_inner(|inner| {
+            inner.query_index_entries_with_index_filter(start_ts, end_ts, index_filter)
+        })
     }
 
     pub(crate) fn query_index_entries(
@@ -479,8 +508,30 @@ impl DataSet {
         self.with_open_inner(|inner| inner.query_exist(start_ts, end_ts))
     }
 
+    pub fn query_exist_with_index_filter(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<Vec<u8>> {
+        self.with_open_inner(|inner| {
+            inner.query_exist_with_index_filter(start_ts, end_ts, index_filter)
+        })
+    }
+
     pub fn query_length(&self, start_ts: i64, end_ts: i64) -> Result<Vec<(i64, u32)>> {
         self.with_open_inner(|inner| inner.query_length(start_ts, end_ts))
+    }
+
+    pub fn query_length_with_index_filter(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<Vec<(i64, u32)>> {
+        self.with_open_inner(|inner| {
+            inner.query_length_with_index_filter(start_ts, end_ts, index_filter)
+        })
     }
 
     pub fn query_iter(&self, start_ts: i64, end_ts: i64) -> Result<QueryIterator> {
@@ -491,12 +542,50 @@ impl DataSet {
         Ok(QueryIterator::new(self.inner_arc(), start_ts, end_ts))
     }
 
+    pub fn query_iter_with_index_filter(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<QueryIterator> {
+        let (start_ts, end_ts) = self.with_open_inner(|inner| {
+            index_filter.validate_size(inner.config.index_data_size)?;
+            let (start_ts, end_ts) = inner.clamp_query_range(start_ts, end_ts)?;
+            Ok((start_ts, end_ts))
+        })?;
+        Ok(QueryIterator::new_with_index_filter(
+            self.inner_arc(),
+            start_ts,
+            end_ts,
+            Some(index_filter.clone()),
+        ))
+    }
+
     pub fn query_length_iter(&self, start_ts: i64, end_ts: i64) -> Result<QueryLengthIterator> {
         let (start_ts, end_ts) = self.with_open_inner(|inner| {
             let (start_ts, end_ts) = inner.clamp_query_range(start_ts, end_ts)?;
             Ok((start_ts, end_ts))
         })?;
         Ok(QueryLengthIterator::new(self.inner_arc(), start_ts, end_ts))
+    }
+
+    pub fn query_length_iter_with_index_filter(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<QueryLengthIterator> {
+        let (start_ts, end_ts) = self.with_open_inner(|inner| {
+            index_filter.validate_size(inner.config.index_data_size)?;
+            let (start_ts, end_ts) = inner.clamp_query_range(start_ts, end_ts)?;
+            Ok((start_ts, end_ts))
+        })?;
+        Ok(QueryLengthIterator::new_with_index_filter(
+            self.inner_arc(),
+            start_ts,
+            end_ts,
+            Some(index_filter.clone()),
+        ))
     }
 
     pub(crate) fn read_entry_at_index(&self, entry: &IndexEntry) -> Result<(i64, Vec<u8>)> {
@@ -1767,11 +1856,69 @@ impl DataSetInner {
             .next_query_entry_at_or_before(start_ts, end_ts, cursor)
     }
 
+    pub(crate) fn next_filtered_query_index_entry_from_position(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        cursor: Option<IndexEntryPosition>,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<Option<(IndexEntryPosition, IndexEntry)>> {
+        self.ensure_open()?;
+        if start_ts > end_ts {
+            return Ok(None);
+        }
+        self.time_index.next_filtered_query_entry_at_or_after(
+            start_ts,
+            end_ts,
+            cursor,
+            index_filter,
+        )
+    }
+
+    pub(crate) fn previous_filtered_query_index_entry_from_position(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        cursor: Option<IndexEntryPosition>,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<Option<(IndexEntryPosition, IndexEntry)>> {
+        self.ensure_open()?;
+        if start_ts > end_ts {
+            return Ok(None);
+        }
+        self.time_index.next_filtered_query_entry_at_or_before(
+            start_ts,
+            end_ts,
+            cursor,
+            index_filter,
+        )
+    }
+
     pub(crate) fn skip_query_index_entries_forward(
+        &mut self,
+        next_ts: i64,
+        end_ts: i64,
+        count: usize,
+    ) -> Result<Option<i64>> {
+        self.skip_query_index_entries_forward_impl(next_ts, end_ts, count, None)
+    }
+
+    pub(crate) fn skip_query_index_entries_forward_filtered(
+        &mut self,
+        next_ts: i64,
+        end_ts: i64,
+        count: usize,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<Option<i64>> {
+        self.skip_query_index_entries_forward_impl(next_ts, end_ts, count, Some(index_filter))
+    }
+
+    fn skip_query_index_entries_forward_impl(
         &mut self,
         mut next_ts: i64,
         end_ts: i64,
         count: usize,
+        index_filter: Option<&CompiledIndexFilter>,
     ) -> Result<Option<i64>> {
         self.ensure_open()?;
         if next_ts > end_ts {
@@ -1784,10 +1931,15 @@ impl DataSetInner {
         let mut skipped = 0usize;
         let mut cursor = None;
         loop {
-            let Some((position, entry)) = self
-                .time_index
-                .next_query_entry_at_or_after(next_ts, end_ts, cursor)?
-            else {
+            let next = match index_filter {
+                Some(filter) => self
+                    .time_index
+                    .next_filtered_query_entry_at_or_after(next_ts, end_ts, cursor, filter)?,
+                None => self
+                    .time_index
+                    .next_query_entry_at_or_after(next_ts, end_ts, cursor)?,
+            };
+            let Some((position, entry)) = next else {
                 return Ok(None);
             };
             cursor = Some(position);
@@ -1808,8 +1960,28 @@ impl DataSetInner {
     pub(crate) fn skip_query_index_entries_reverse(
         &mut self,
         start_ts: i64,
+        end_ts: i64,
+        count: usize,
+    ) -> Result<Option<i64>> {
+        self.skip_query_index_entries_reverse_impl(start_ts, end_ts, count, None)
+    }
+
+    pub(crate) fn skip_query_index_entries_reverse_filtered(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        count: usize,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<Option<i64>> {
+        self.skip_query_index_entries_reverse_impl(start_ts, end_ts, count, Some(index_filter))
+    }
+
+    fn skip_query_index_entries_reverse_impl(
+        &mut self,
+        start_ts: i64,
         mut end_ts: i64,
         count: usize,
+        index_filter: Option<&CompiledIndexFilter>,
     ) -> Result<Option<i64>> {
         self.ensure_open()?;
         if start_ts > end_ts {
@@ -1822,10 +1994,15 @@ impl DataSetInner {
         let mut skipped = 0usize;
         let mut cursor = None;
         loop {
-            let Some((position, entry)) = self
-                .time_index
-                .next_query_entry_at_or_before(start_ts, end_ts, cursor)?
-            else {
+            let next = match index_filter {
+                Some(filter) => self
+                    .time_index
+                    .next_filtered_query_entry_at_or_before(start_ts, end_ts, cursor, filter)?,
+                None => self
+                    .time_index
+                    .next_query_entry_at_or_before(start_ts, end_ts, cursor)?,
+            };
+            let Some((position, entry)) = next else {
                 return Ok(None);
             };
             cursor = Some(position);
@@ -1962,6 +2139,39 @@ impl DataSetInner {
         Ok(result)
     }
 
+    /// Query records in [start_ts, end_ts] whose index data matches.
+    /// Non-matching candidates never reach the data segment.
+    pub fn query_with_index_filter(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<Vec<(i64, Vec<u8>)>> {
+        index_filter.validate_size(self.config.index_data_size)?;
+        let (start_ts, end_ts) = self.clamp_query_range(start_ts, end_ts)?;
+        if start_ts > end_ts {
+            return Ok(Vec::new());
+        }
+        let mut result = Vec::new();
+        let mut hot_block = HotBlockCache::new();
+        let mut cursor = None;
+        let mut next_ts = start_ts;
+        while let Some(entry) =
+            self.next_filtered_query_entry(end_ts, &mut cursor, &mut next_ts, index_filter)?
+        {
+            #[cfg(test)]
+            crate::query::test_hooks::record_projection_attempt();
+            if let Some(record) = self.try_read_entry_from_hot_cache(&entry, &hot_block)? {
+                result.push(record);
+                continue;
+            }
+            if let Some(record) = self.read_entry_with_hot_cache(&entry, &mut hot_block)? {
+                result.push(record);
+            }
+        }
+        Ok(result)
+    }
+
     /// Advance the cursor-based query scan without materializing the range.
     fn next_query_entry(
         &mut self,
@@ -1980,12 +2190,55 @@ impl DataSetInner {
         Ok(Some(entry))
     }
 
+    fn next_filtered_query_entry(
+        &mut self,
+        end_ts: i64,
+        cursor: &mut Option<IndexEntryPosition>,
+        next_ts: &mut i64,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<Option<IndexEntry>> {
+        let Some((position, entry)) = self.time_index.next_filtered_query_entry_at_or_after(
+            *next_ts,
+            end_ts,
+            *cursor,
+            index_filter,
+        )?
+        else {
+            return Ok(None);
+        };
+        *cursor = Some(position);
+        *next_ts = entry.timestamp.saturating_add(1);
+        Ok(Some(entry))
+    }
+
     pub fn query_index_entries(&mut self, start_ts: i64, end_ts: i64) -> Result<Vec<IndexEntry>> {
         let (start_ts, end_ts) = self.clamp_query_range(start_ts, end_ts)?;
         if start_ts > end_ts {
             return Ok(vec![]);
         }
         self.time_index.query(start_ts, end_ts)
+    }
+
+    pub fn query_index_entries_with_index_filter(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<Vec<IndexEntry>> {
+        index_filter.validate_size(self.config.index_data_size)?;
+        let (start_ts, end_ts) = self.clamp_query_range(start_ts, end_ts)?;
+        if start_ts > end_ts {
+            return Ok(Vec::new());
+        }
+        let mut result = Vec::new();
+        let mut cursor = None;
+        let mut next_ts = start_ts;
+        while let Some(entry) =
+            self.next_filtered_query_entry(end_ts, &mut cursor, &mut next_ts, index_filter)?
+        {
+            result.push(entry);
+        }
+        Ok(result)
     }
 
     /// Check visible data existence in [start_ts, end_ts].
@@ -2031,6 +2284,54 @@ impl DataSetInner {
         Ok(bitmap)
     }
 
+    /// Check visible data existence in [start_ts, end_ts] whose index data
+    /// matches. The bitmap keeps its original `start_ts` origin; retention only
+    /// moves the scan start.
+    pub fn query_exist_with_index_filter(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<Vec<u8>> {
+        index_filter.validate_size(self.config.index_data_size)?;
+        if start_ts > end_ts {
+            return Ok(Vec::new());
+        }
+        let count = end_ts
+            .checked_sub(start_ts)
+            .and_then(|delta| delta.checked_add(1))
+            .ok_or_else(|| TmslError::InvalidData("query_exist range overflow".into()))?
+            as usize;
+        let byte_count = count.div_ceil(8);
+        if byte_count > QUERY_EXIST_MAX_BITMAP_BYTES {
+            return Err(TmslError::InvalidData(format!(
+                "query_exist bitmap exceeds 4 MiB limit: {byte_count} bytes"
+            )));
+        }
+        let mut bitmap = vec![0u8; byte_count];
+
+        let effective_start = self
+            .retention_threshold()?
+            .map_or(start_ts, |threshold| start_ts.max(threshold));
+        if effective_start > end_ts {
+            return Ok(bitmap);
+        }
+
+        let mut cursor = None;
+        let mut next_ts = effective_start;
+        while let Some(entry) =
+            self.next_filtered_query_entry(end_ts, &mut cursor, &mut next_ts, index_filter)?
+        {
+            let offset = (entry.timestamp - start_ts) as usize;
+            let byte_index = offset / 8;
+            let bit_index = offset % 8;
+            if byte_index < bitmap.len() {
+                bitmap[byte_index] |= 1 << bit_index;
+            }
+        }
+        Ok(bitmap)
+    }
+
     /// Query data lengths for timestamps in [start_ts, end_ts].
     /// Returns Vec<(timestamp, data_len)> for valid records only (skips filler).
     pub fn query_length(&mut self, start_ts: i64, end_ts: i64) -> Result<Vec<(i64, u32)>> {
@@ -2046,6 +2347,43 @@ impl DataSetInner {
             if entry.block_offset == BLOCK_OFFSET_FILLER {
                 continue;
             }
+            if let Some(data_len) =
+                self.try_read_entry_data_len_from_hot_cache(&entry, &hot_block)?
+            {
+                result.push((entry.timestamp, data_len));
+                continue;
+            }
+            if let Some(data_len) =
+                self.read_entry_data_len_with_hot_cache(&entry, &mut hot_block)?
+            {
+                result.push((entry.timestamp, data_len));
+            }
+        }
+        Ok(result)
+    }
+
+    /// Query data lengths for matching records in [start_ts, end_ts].
+    /// Non-matching candidates never reach the data segment.
+    pub fn query_length_with_index_filter(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<Vec<(i64, u32)>> {
+        index_filter.validate_size(self.config.index_data_size)?;
+        let (start_ts, end_ts) = self.clamp_query_range(start_ts, end_ts)?;
+        if start_ts > end_ts {
+            return Ok(Vec::new());
+        }
+        let mut result = Vec::new();
+        let mut hot_block = HotBlockCache::new();
+        let mut cursor = None;
+        let mut next_ts = start_ts;
+        while let Some(entry) =
+            self.next_filtered_query_entry(end_ts, &mut cursor, &mut next_ts, index_filter)?
+        {
+            #[cfg(test)]
+            crate::query::test_hooks::record_projection_attempt();
             if let Some(data_len) =
                 self.try_read_entry_data_len_from_hot_cache(&entry, &hot_block)?
             {
@@ -5422,6 +5760,86 @@ mod tests {
         ds.out_of_order_write(200, b"reinserted", None).unwrap();
         assert_eq!(ds.read(200).unwrap().unwrap().1, b"reinserted");
         assert_eq!(ds.read(300).unwrap().unwrap().1, b"c");
+    }
+
+    #[test]
+    fn test_index_filter_bulk_projection_attempts_and_index_entries() {
+        use crate::query::test_hooks;
+        use crate::{CompiledIndexFilter, IndexFilterValue};
+
+        let (_id, _dir, mut ds) = create_with_index_data_size("index_filter_bulk_projection", 4, 1);
+        ds.write_with_index_data(100, b"a", &10u32.to_le_bytes())
+            .unwrap();
+        ds.write_with_index_data(101, b"bb", &20u32.to_le_bytes())
+            .unwrap();
+        ds.write_with_index_data(102, b"ccc", &10u32.to_le_bytes())
+            .unwrap();
+        ds.write_with_index_data(103, b"dddd", &20u32.to_le_bytes())
+            .unwrap();
+
+        let filter =
+            CompiledIndexFilter::compile(&vec![("<I0".to_string(), IndexFilterValue::U64(10))], 4)
+                .unwrap();
+
+        test_hooks::reset_projection_attempts();
+        let entries = ds
+            .query_index_entries_with_index_filter(100, 103, &filter)
+            .unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.timestamp)
+                .collect::<Vec<_>>(),
+            vec![100, 102]
+        );
+        assert_eq!(test_hooks::projection_attempts(), 0);
+
+        test_hooks::reset_projection_attempts();
+        assert_eq!(
+            ds.query_with_index_filter(100, 103, &filter).unwrap(),
+            vec![(100, b"a".to_vec()), (102, b"ccc".to_vec())]
+        );
+        assert_eq!(test_hooks::projection_attempts(), 2);
+
+        test_hooks::reset_projection_attempts();
+        assert_eq!(
+            ds.query_length_with_index_filter(100, 103, &filter)
+                .unwrap(),
+            vec![(100, 1u32), (102, 3u32)]
+        );
+        assert_eq!(test_hooks::projection_attempts(), 2);
+
+        test_hooks::reset_projection_attempts();
+        assert_eq!(
+            ds.query_exist_with_index_filter(100, 103, &filter).unwrap(),
+            vec![0b0000_0101]
+        );
+        assert_eq!(test_hooks::projection_attempts(), 0);
+
+        let rejected =
+            CompiledIndexFilter::compile(&vec![("<I0".to_string(), IndexFilterValue::U64(999))], 4)
+                .unwrap();
+        test_hooks::reset_projection_attempts();
+        assert!(ds
+            .query_with_index_filter(100, 103, &rejected)
+            .unwrap()
+            .is_empty());
+        assert!(ds
+            .query_length_with_index_filter(100, 103, &rejected)
+            .unwrap()
+            .is_empty());
+        assert!(ds
+            .query_index_entries_with_index_filter(100, 103, &rejected)
+            .unwrap()
+            .is_empty());
+        assert_eq!(test_hooks::projection_attempts(), 0);
+
+        let (_other_id, _other_dir, mut other) =
+            create_with_index_data_size("index_filter_width_mismatch", 2, 1);
+        assert!(matches!(
+            other.query_index_entries_with_index_filter(200, 199, &filter),
+            Err(TmslError::InvalidData(_))
+        ));
     }
 
     #[test]

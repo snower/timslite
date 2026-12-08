@@ -2,6 +2,7 @@
 
 use crate::dataset::DataSetInner;
 use crate::error::Result;
+use crate::CompiledIndexFilter;
 use std::sync::{Arc, Mutex};
 
 use super::hot_block::HotBlockCache;
@@ -15,8 +16,22 @@ pub struct QueryLengthIterator {
 
 impl QueryLengthIterator {
     pub(crate) fn new(dataset: Arc<Mutex<DataSetInner>>, start_ts: i64, end_ts: i64) -> Self {
+        Self::new_with_index_filter(dataset, start_ts, end_ts, None)
+    }
+
+    pub(crate) fn new_with_index_filter(
+        dataset: Arc<Mutex<DataSetInner>>,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: Option<CompiledIndexFilter>,
+    ) -> Self {
         Self {
-            index_iter: IndexQueryIterator::new(dataset, start_ts, end_ts),
+            index_iter: IndexQueryIterator::new_with_index_filter(
+                dataset,
+                start_ts,
+                end_ts,
+                index_filter,
+            ),
             hot_block: HotBlockCache::new(),
         }
     }
@@ -41,6 +56,8 @@ impl QueryLengthIterator {
             ..
         } = self;
         index_iter.next_with(|inner, entry| {
+            #[cfg(test)]
+            crate::query::test_hooks::record_projection_attempt();
             if let Some(data_len) =
                 inner.try_read_entry_data_len_from_hot_cache(entry, hot_block)?
             {

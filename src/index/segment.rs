@@ -14,6 +14,7 @@ use crate::bg::{SegmentDirtySink, SegmentFlushTarget};
 use crate::config::index_entry_stride;
 use crate::error::{Result, TmslError};
 use crate::header::{write_index_wrote_position_to_mmap, IndexFileMetadata, FIXED_PREFIX_SIZE};
+use crate::CompiledIndexFilter;
 
 // ─── IndexEntry ──────────────────────────────────────────────────────────────
 
@@ -1468,6 +1469,36 @@ impl IndexSegment {
             self.entry_stride,
             self.index_data_size,
         )
+    }
+
+    /// Test the filter against one slot's custom index region.
+    ///
+    /// The borrow is bounded locally and only a boolean escapes. Filler
+    /// rejection is the caller's responsibility because deleted slots keep
+    /// their zero-filled custom region.
+    pub(crate) fn matches_index_data_at(
+        &self,
+        entry_index: usize,
+        filter: &CompiledIndexFilter,
+    ) -> Result<bool> {
+        if entry_index >= self.wrote_count {
+            return Err(TmslError::InvalidData(format!(
+                "entry index {} out of range [0, {})",
+                entry_index, self.wrote_count
+            )));
+        }
+        let mmap = self
+            .mmap
+            .as_ref()
+            .ok_or_else(|| TmslError::MmapError("index segment closed".into()))?;
+        let pos = self.entry_pos(entry_index) + CUSTOM_OFFSET;
+        let end = pos + self.index_data_size as usize;
+        if end > mmap.len() {
+            return Err(TmslError::InvalidData(format!(
+                "index entry {entry_index} custom region at {pos} is beyond file bounds"
+            )));
+        }
+        Ok(filter.matches(&mmap[pos..end]))
     }
 
     pub(crate) fn last_timestamp(&mut self) -> Option<i64> {

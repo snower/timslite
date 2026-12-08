@@ -2,6 +2,7 @@ use crate::dataset::DataSetInner;
 use crate::error::{Result, TmslError};
 use crate::index::segment::IndexEntry;
 use crate::index::IndexEntryPosition;
+use crate::CompiledIndexFilter;
 use std::sync::{Arc, Mutex};
 
 pub(crate) struct IndexQueryIterator {
@@ -12,6 +13,7 @@ pub(crate) struct IndexQueryIterator {
     direction: QueryDirection,
     pending_skip_low: usize,
     pending_skip_high: usize,
+    index_filter: Option<CompiledIndexFilter>,
     done: bool,
 }
 
@@ -23,6 +25,15 @@ enum QueryDirection {
 
 impl IndexQueryIterator {
     pub(crate) fn new(dataset: Arc<Mutex<DataSetInner>>, start_ts: i64, end_ts: i64) -> Self {
+        Self::new_with_index_filter(dataset, start_ts, end_ts, None)
+    }
+
+    pub(crate) fn new_with_index_filter(
+        dataset: Arc<Mutex<DataSetInner>>,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: Option<CompiledIndexFilter>,
+    ) -> Self {
         Self {
             dataset,
             start_ts,
@@ -31,6 +42,7 @@ impl IndexQueryIterator {
             direction: QueryDirection::Forward,
             pending_skip_low: 0,
             pending_skip_high: 0,
+            index_filter,
             done: start_ts > end_ts,
         }
     }
@@ -81,13 +93,27 @@ impl IndexQueryIterator {
                 return Ok(None);
             }
 
-            let next = match self.direction {
-                QueryDirection::Forward => inner.next_query_index_entry_from_position(
+            let next = match (self.direction, self.index_filter.as_ref()) {
+                (QueryDirection::Forward, Some(filter)) => inner
+                    .next_filtered_query_index_entry_from_position(
+                        self.start_ts,
+                        self.end_ts,
+                        self.cursor,
+                        filter,
+                    )?,
+                (QueryDirection::Reverse, Some(filter)) => inner
+                    .previous_filtered_query_index_entry_from_position(
+                        self.start_ts,
+                        self.end_ts,
+                        self.cursor,
+                        filter,
+                    )?,
+                (QueryDirection::Forward, None) => inner.next_query_index_entry_from_position(
                     self.start_ts,
                     self.end_ts,
                     self.cursor,
                 )?,
-                QueryDirection::Reverse => inner.previous_query_index_entry_from_position(
+                (QueryDirection::Reverse, None) => inner.previous_query_index_entry_from_position(
                     self.start_ts,
                     self.end_ts,
                     self.cursor,
@@ -132,7 +158,18 @@ impl IndexQueryIterator {
 
         if self.pending_skip_low > 0 {
             let count = std::mem::take(&mut self.pending_skip_low);
-            match inner.skip_query_index_entries_forward(self.start_ts, self.end_ts, count)? {
+            let skipped = match self.index_filter.as_ref() {
+                Some(filter) => inner.skip_query_index_entries_forward_filtered(
+                    self.start_ts,
+                    self.end_ts,
+                    count,
+                    filter,
+                )?,
+                None => {
+                    inner.skip_query_index_entries_forward(self.start_ts, self.end_ts, count)?
+                }
+            };
+            match skipped {
                 Some(next_start) => {
                     self.start_ts = next_start;
                     self.cursor = None;
@@ -147,7 +184,18 @@ impl IndexQueryIterator {
 
         if self.pending_skip_high > 0 {
             let count = std::mem::take(&mut self.pending_skip_high);
-            match inner.skip_query_index_entries_reverse(self.start_ts, self.end_ts, count)? {
+            let skipped = match self.index_filter.as_ref() {
+                Some(filter) => inner.skip_query_index_entries_reverse_filtered(
+                    self.start_ts,
+                    self.end_ts,
+                    count,
+                    filter,
+                )?,
+                None => {
+                    inner.skip_query_index_entries_reverse(self.start_ts, self.end_ts, count)?
+                }
+            };
+            match skipped {
                 Some(next_end) => {
                     self.end_ts = next_end;
                     self.cursor = None;
