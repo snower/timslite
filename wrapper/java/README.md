@@ -60,11 +60,16 @@ CreateDatasetOptions options = CreateDatasetOptionsBuilder.builder()
         .config(DatasetConfigBuilder.builder()
                 .indexContinuous((byte) 0)
                 .retentionWindow(0)
+                // Optional: omit to inherit the core default (1024 sparse / 0 continuous).
+                // Explicit 0 disables sparse tail reservation.
+                .indexReservedSize(0)
                 .build())
         .build();
 
 store.createDataset("metrics", "cpu", options);
 ```
+
+Sparse datasets reserve index tail space for out-of-order backfills by default. A nonzero `indexReservedSize` is rejected when `indexContinuous` is `1`.
 
 ### Writing and Reading Data
 

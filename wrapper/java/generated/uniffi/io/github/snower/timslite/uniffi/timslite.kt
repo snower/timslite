@@ -4608,6 +4608,8 @@ data class DatasetConfig (
     var `indexDataSize`: kotlin.UInt?
     ,
     var `enableJournal`: kotlin.Boolean?
+    ,
+    var `indexReservedSize`: kotlin.ULong?
 
 ){
     
@@ -4635,6 +4637,7 @@ public object FfiConverterTypeDatasetConfig: FfiConverterRustBuffer<DatasetConfi
             FfiConverterOptionalULong.read(buf),
             FfiConverterOptionalUInt.read(buf),
             FfiConverterOptionalBoolean.read(buf),
+            FfiConverterOptionalULong.read(buf),
         )
     }
 
@@ -4649,7 +4652,8 @@ public object FfiConverterTypeDatasetConfig: FfiConverterRustBuffer<DatasetConfi
             FfiConverterOptionalULong.allocationSize(value.`retentionWindow`) +
             FfiConverterOptionalULong.allocationSize(value.`timestampUnitsPerSeconds`) +
             FfiConverterOptionalUInt.allocationSize(value.`indexDataSize`) +
-            FfiConverterOptionalBoolean.allocationSize(value.`enableJournal`)
+            FfiConverterOptionalBoolean.allocationSize(value.`enableJournal`) +
+            FfiConverterOptionalULong.allocationSize(value.`indexReservedSize`)
     )
 
     override fun write(value: DatasetConfig, buf: ByteBuffer) {
@@ -4664,6 +4668,7 @@ public object FfiConverterTypeDatasetConfig: FfiConverterRustBuffer<DatasetConfi
             FfiConverterOptionalULong.write(value.`timestampUnitsPerSeconds`, buf)
             FfiConverterOptionalUInt.write(value.`indexDataSize`, buf)
             FfiConverterOptionalBoolean.write(value.`enableJournal`, buf)
+            FfiConverterOptionalULong.write(value.`indexReservedSize`, buf)
     }
 }
 

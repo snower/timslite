@@ -46,6 +46,8 @@ store.close();
 
 Timestamps are exposed as `bigint` to preserve the Rust `i64` timestamp range.
 
+Sparse datasets accept out-of-order `write()` calls and backfill the missing index entry, so historical points appear in later data and length queries. `createDataset(..., { indexReservedSize })` tunes the sparse index tail reservation in bytes; omit it for the core default (1024 sparse, 0 continuous), or pass an explicit `0` to disable reservation. Continuous index mode rejects a nonzero reservation.
+
 ## Development
 
 ```bash

@@ -75,6 +75,7 @@ pub struct DatasetConfig {
     pub retention_window: Option<u64>,
     pub timestamp_units_per_seconds: Option<u64>,
     pub index_data_size: Option<u32>,
+    pub index_reserved_size: Option<u64>,
     pub enable_journal: Option<bool>,
 }
 
@@ -112,6 +113,9 @@ impl DatasetConfig {
         }
         if let Some(v) = self.index_data_size {
             builder = builder.index_data_size(v);
+        }
+        if let Some(v) = self.index_reserved_size {
+            builder = builder.index_reserved_size(v);
         }
         if let Some(v) = self.enable_journal {
             builder = builder.enable_journal(v);

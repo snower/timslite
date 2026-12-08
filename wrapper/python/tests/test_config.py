@@ -139,6 +139,95 @@ class TestConfig:
             assert store.inspect_dataset("compact-three", "data").info.index_data_size == 3
             assert store.inspect_dataset("compact-sixteen", "data").info.index_data_size == 16
 
+    def test_index_reserved_size_default_sparse_backfill_ordered_queries(self, tmpdir):
+        """Default sparse reserve allows out-of-order backfill with ordered iterators."""
+        with timslite.Store.open(tmpdir) as store:
+            store.create_dataset("sparse-backfill", "data")
+            ds = store.open_dataset("sparse-backfill", "data")
+            ds.write(100, b"a")
+            ds.write(150, b"ccc")
+            ds.write(120, b"bb")  # sparse out-of-order backfill
+
+            assert ds.read(120) == (120, b"bb")
+            assert list(ds.query(1, 200)) == [
+                (100, b"a"),
+                (120, b"bb"),
+                (150, b"ccc"),
+            ]
+            assert list(ds.query_length(1, 200)) == [
+                (100, 1),
+                (120, 2),
+                (150, 3),
+            ]
+
+    def test_index_reserved_size_explicit_zero_reverse_cursor_split(self, tmpdir):
+        """Explicit zero keeps the 208-byte split fixture live for both iterators."""
+        import os
+
+        config = timslite.StoreConfig(
+            enable_background_thread=False,
+            enable_journal=False,
+        )
+        with timslite.Store.open(tmpdir, config) as store:
+            store.create_dataset(
+                "sparse-split",
+                "data",
+                index_segment_size=208,
+                initial_index_segment_size=208,
+                index_reserved_size=0,
+            )
+            ds = store.open_dataset("sparse-split", "data")
+            for ts in [100, 110, 130, 140, 150]:
+                ds.write(ts, b"seed")
+
+            index_dir = os.path.join(ds.data_dir, "index")
+            before = sorted(name for name in os.listdir(index_dir) if name.isdigit())
+            assert len(before) == 1
+
+            records = ds.query(100, 150)
+            records.reverse()
+            lengths = ds.query_length(100, 150)
+            lengths.reverse()
+            assert next(records)[0] == 150
+            assert next(lengths)[0] == 150
+
+            # The backfill overflows the 208-byte segment and forces a split.
+            ds.write(120, b"backfill")
+
+            after = sorted(name for name in os.listdir(index_dir) if name.isdigit())
+            assert len(after) == 2
+
+            expected = [140, 130, 120, 110, 100]
+            assert [next(records)[0] for _ in range(5)] == expected
+            assert [next(lengths)[0] for _ in range(5)] == expected
+            assert list(records) == []
+            assert list(lengths) == []
+
+    def test_index_reserved_size_rejects_continuous_nonzero(self, tmpdir):
+        """Continuous index mode rejects an explicit non-zero reserve."""
+        with timslite.Store.open(tmpdir) as store:
+            with pytest.raises(timslite.TmslInvalidDataError):
+                store.create_dataset(
+                    "continuous-reserved",
+                    "data",
+                    index_continuous=True,
+                    index_reserved_size=1024,
+                )
+
+    def test_index_reserved_size_zero_allowed_in_continuous_mode(self, tmpdir):
+        """Continuous index mode accepts explicit zero reserve."""
+        with timslite.Store.open(tmpdir) as store:
+            store.create_dataset(
+                "continuous-zero",
+                "data",
+                index_continuous=True,
+                index_reserved_size=0,
+            )
+            ds = store.open_dataset("continuous-zero", "data")
+            ds.write(100, b"a")
+            ds.write(200, b"b")
+            assert list(ds.query(1, 300)) == [(100, b"a"), (200, b"b")]
+
     def test_create_dataset_enable_journal_true(self, tmpdir):
         """Dataset-level enable_journal=True records this dataset's records."""
         with timslite.Store.open(tmpdir) as store:

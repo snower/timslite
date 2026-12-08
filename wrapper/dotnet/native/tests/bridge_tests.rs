@@ -368,3 +368,193 @@ fn iterator_empty_range_returns_none() {
     let result = iter.next().unwrap();
     assert!(result.is_none());
 }
+
+#[test]
+fn dataset_config_index_reserved_size_defaults_to_sparse_reserve() {
+    let ds_config = DatasetConfig::default();
+    let store_config = timslite::StoreConfig::default();
+    let built = ds_config
+        .apply_to_builder(timslite::DataSetConfigBuilder::from_store(&store_config))
+        .build()
+        .unwrap();
+    assert_eq!(built.index_continuous(), 0);
+    assert_eq!(built.index_reserved_size(), 1024);
+}
+
+#[test]
+fn dataset_config_index_reserved_size_explicit_zero_disables_reserve() {
+    let ds_config = DatasetConfig {
+        index_reserved_size: Some(0),
+        ..Default::default()
+    };
+    let store_config = timslite::StoreConfig::default();
+    let built = ds_config
+        .apply_to_builder(timslite::DataSetConfigBuilder::from_store(&store_config))
+        .build()
+        .unwrap();
+    assert_eq!(built.index_continuous(), 0);
+    assert_eq!(built.index_reserved_size(), 0);
+}
+
+#[test]
+fn dataset_config_continuous_rejects_nonzero_index_reserved_size() {
+    let ds_config = DatasetConfig {
+        index_continuous: Some(1),
+        index_reserved_size: Some(1024),
+        ..Default::default()
+    };
+    let store_config = timslite::StoreConfig::default();
+    let err = ds_config
+        .apply_to_builder(timslite::DataSetConfigBuilder::from_store(&store_config))
+        .build()
+        .unwrap_err();
+    assert!(
+        format!("{err}").contains("index_reserved_size"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn dataset_config_continuous_accepts_zero_index_reserved_size() {
+    let ds_config = DatasetConfig {
+        index_continuous: Some(1),
+        index_reserved_size: Some(0),
+        ..Default::default()
+    };
+    let store_config = timslite::StoreConfig::default();
+    let built = ds_config
+        .apply_to_builder(timslite::DataSetConfigBuilder::from_store(&store_config))
+        .build()
+        .unwrap();
+    assert_eq!(built.index_continuous(), 1);
+    assert_eq!(built.index_reserved_size(), 0);
+}
+
+#[test]
+fn sparse_backfill_keeps_data_and_length_queries_ordered() {
+    let dir = temp_dir("sparse_backfill_ordered");
+    let store = StoreBridge::open(dir, StoreConfig::default()).unwrap();
+    store
+        .create_dataset(
+            "sparse".into(),
+            "data".into(),
+            CreateDatasetOptions::default(),
+        )
+        .unwrap();
+    let ds = store.open_dataset("sparse".into(), "data".into()).unwrap();
+
+    ds.write(100, b"a".to_vec()).unwrap();
+    ds.write(150, b"ccc".to_vec()).unwrap();
+    ds.write(120, b"bb".to_vec()).unwrap();
+
+    let record = ds.read(120).unwrap().unwrap();
+    assert_eq!(record.timestamp, 120);
+    assert_eq!(record.data, b"bb");
+
+    let data_ts: Vec<i64> = ds
+        .query(1, 200)
+        .unwrap()
+        .iter()
+        .map(|record| record.timestamp)
+        .collect();
+    assert_eq!(data_ts, vec![100, 120, 150]);
+
+    let lengths: Vec<(i64, u32)> = ds
+        .query_length(1, 200)
+        .unwrap()
+        .iter()
+        .map(|entry| (entry.timestamp, entry.length))
+        .collect();
+    assert_eq!(lengths, vec![(100, 1), (120, 2), (150, 3)]);
+}
+
+#[test]
+fn sparse_backfill_explicit_zero_reserve_stays_ordered() {
+    let dir = temp_dir("sparse_backfill_zero");
+    let store = StoreBridge::open(dir, StoreConfig::default()).unwrap();
+    store
+        .create_dataset(
+            "sparse-zero".into(),
+            "data".into(),
+            CreateDatasetOptions {
+                config: Some(DatasetConfig {
+                    index_reserved_size: Some(0),
+                    ..Default::default()
+                }),
+            },
+        )
+        .unwrap();
+    let ds = store
+        .open_dataset("sparse-zero".into(), "data".into())
+        .unwrap();
+
+    ds.write(100, b"a".to_vec()).unwrap();
+    ds.write(150, b"ccc".to_vec()).unwrap();
+    ds.write(120, b"bb".to_vec()).unwrap();
+
+    let data_ts: Vec<i64> = ds
+        .query(1, 200)
+        .unwrap()
+        .iter()
+        .map(|record| record.timestamp)
+        .collect();
+    assert_eq!(data_ts, vec![100, 120, 150]);
+}
+
+#[test]
+fn sparse_backfill_live_iterators_resume_without_duplicates() {
+    let dir = temp_dir("sparse_backfill_live");
+    let store = StoreBridge::open(dir, StoreConfig::default()).unwrap();
+    store
+        .create_dataset(
+            "live".into(),
+            "data".into(),
+            CreateDatasetOptions::default(),
+        )
+        .unwrap();
+    let ds = store.open_dataset("live".into(), "data".into()).unwrap();
+
+    ds.write(100, b"first".to_vec()).unwrap();
+    ds.write(120, b"latest".to_vec()).unwrap();
+
+    let data_iter = ds.query_iter(0, 200).unwrap();
+    let length_iter = ds.query_length_iter(0, 200).unwrap();
+    assert_eq!(data_iter.next().unwrap().unwrap().timestamp, 100);
+    assert_eq!(length_iter.next().unwrap().unwrap().timestamp, 100);
+
+    ds.write(85, b"before".to_vec()).unwrap();
+    ds.write(70, b"earlier".to_vec()).unwrap();
+    ds.write(110, b"between".to_vec()).unwrap();
+
+    let mut live_data = Vec::new();
+    while let Some(record) = data_iter.next().unwrap() {
+        live_data.push(record.timestamp);
+    }
+    assert_eq!(live_data, vec![110, 120]);
+
+    let mut live_lengths = Vec::new();
+    while let Some(entry) = length_iter.next().unwrap() {
+        live_lengths.push(entry.timestamp);
+    }
+    assert_eq!(live_lengths, vec![110, 120]);
+
+    let fresh_data_ts: Vec<i64> = ds
+        .query(0, 200)
+        .unwrap()
+        .iter()
+        .map(|record| record.timestamp)
+        .collect();
+    assert_eq!(fresh_data_ts, vec![70, 85, 100, 110, 120]);
+
+    let fresh_length_ts: Vec<i64> = ds
+        .query_length(0, 200)
+        .unwrap()
+        .iter()
+        .map(|entry| entry.timestamp)
+        .collect();
+    assert_eq!(fresh_length_ts, vec![70, 85, 100, 110, 120]);
+
+    // Backfill must not advance the latest pointer or relax append ordering.
+    assert_eq!(ds.read_latest().unwrap().unwrap().timestamp, 120);
+    assert!(ds.append(110, b"not-tail".to_vec()).is_err());
+}

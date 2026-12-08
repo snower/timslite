@@ -15,6 +15,15 @@ public sealed record DatasetConfig
     public ulong? RetentionWindow { get; init; }
     public ulong? TimestampUnitsPerSeconds { get; init; }
     public uint? IndexDataSize { get; init; }
+
+    /// <summary>
+    /// Sparse index tail reservation in bytes for out-of-order backfill.
+    /// Unset uses core defaults (1024 sparse, 0 continuous); explicit 0 disables
+    /// the reserve but still allows sparse backfill. Non-zero is rejected in
+    /// continuous index mode.
+    /// </summary>
+    public ulong? IndexReservedSize { get; init; }
+
     public bool? EnableJournal { get; init; }
 
     internal uniffi.timslite.DatasetConfig ToNative()
@@ -30,6 +39,7 @@ public sealed record DatasetConfig
             RetentionWindow: RetentionWindow,
             TimestampUnitsPerSeconds: TimestampUnitsPerSeconds,
             IndexDataSize: IndexDataSize,
+            IndexReservedSize: IndexReservedSize,
             EnableJournal: EnableJournal
         );
     }

@@ -2,6 +2,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_uchar, c_void};
 use std::ptr;
 
+use timslite::{INDEX_ENTRY_SIZE, INDEX_HEADER_SIZE};
 use timslitecffi::*;
 
 fn err_buf() -> Vec<c_char> {
@@ -1042,5 +1043,238 @@ fn cffi_dataset_negative_timestamp_operations() {
     );
 
     assert_eq!(tmsl_dataset_close(dataset, err.as_mut_ptr(), err.len()), 0);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}
+// ─── Opt-in sparse index reserved size ──────────────────────────────────────
+
+fn sparse_dataset_config(index_continuous: u8, index_segment_size: u64) -> TmslDatasetConfigFFI {
+    TmslDatasetConfigFFI {
+        version: 5,
+        data_segment_size: 1024 * 1024,
+        index_segment_size,
+        initial_data_segment_size: 1024 * 1024,
+        initial_index_segment_size: index_segment_size,
+        retention_window: 0,
+        timestamp_units_per_seconds: 0,
+        compress_level: 6,
+        compress_type: 0,
+        index_continuous,
+        enable_journal: 0,
+        index_data_size: 0,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CreatePath {
+    Legacy,
+    Config,
+    Reserved(u64),
+}
+
+fn error_text(err: &[c_char]) -> String {
+    unsafe { CStr::from_ptr(err.as_ptr()) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn open_cffi_store() -> (tempfile::TempDir, CString, *mut c_void, Vec<c_char>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = CString::new(tmp.path().to_string_lossy().as_bytes()).unwrap();
+    let kind = CString::new("temperature").unwrap();
+    let mut err = err_buf();
+    let store = tmsl_store_open(dir.as_ptr(), err.as_mut_ptr(), err.len());
+    assert!(!store.is_null(), "store open failed: {}", error_text(&err));
+    (tmp, kind, store, err)
+}
+
+fn create_dataset(
+    store: *mut c_void,
+    kind: &CString,
+    name: &str,
+    config: &TmslDatasetConfigFFI,
+    path: CreatePath,
+    err: &mut [c_char],
+) -> *mut c_void {
+    let name = CString::new(name).unwrap();
+    match path {
+        CreatePath::Legacy => tmsl_dataset_create(
+            store, name.as_ptr(), kind.as_ptr(), config.data_segment_size,
+            config.index_segment_size, config.compress_level, config.index_continuous,
+            config.retention_window, err.as_mut_ptr(), err.len(),
+        ),
+        CreatePath::Config => tmsl_dataset_create_with_config(
+            store, name.as_ptr(), kind.as_ptr(), config, err.as_mut_ptr(), err.len(),
+        ),
+        CreatePath::Reserved(size) => tmsl_dataset_create_with_config_and_index_reserved_size(
+            store, name.as_ptr(), kind.as_ptr(), config, size, err.as_mut_ptr(), err.len(),
+        ),
+    }
+}
+
+fn write(dataset: *mut c_void, ts: i64, payload: &[u8], err: &mut [c_char]) {
+    assert_eq!(
+        tmsl_dataset_write(dataset, ts, payload.as_ptr(), payload.len(), err.as_mut_ptr(), err.len()),
+        0,
+        "write ts {ts} failed: {}",
+        error_text(err)
+    );
+}
+
+fn close_dataset(dataset: *mut c_void, err: &mut [c_char]) {
+    assert_eq!(tmsl_dataset_close(dataset, err.as_mut_ptr(), err.len()), 0);
+}
+
+fn assert_sparse_backfill_queries(dataset: *mut c_void, err: &mut [c_char]) {
+    write(dataset, 100, b"first", err);
+    write(dataset, 150, b"last", err);
+    write(dataset, 125, b"middle", err);
+
+    let iter = tmsl_dataset_query(dataset, 0, 200, err.as_mut_ptr(), err.len());
+    assert!(!iter.is_null(), "query failed: {}", error_text(err));
+    let mut entries: *mut TmslDataEntry = ptr::null_mut();
+    let mut count = 0usize;
+    assert_eq!(
+        tmsl_iter_collect_all(iter, &mut entries, &mut count, err.as_mut_ptr(), err.len()),
+        0,
+        "collect failed: {}",
+        error_text(err)
+    );
+    let mut data_rows = Vec::new();
+    for idx in 0..count {
+        let entry = unsafe { &*entries.add(idx) };
+        data_rows.push((
+            entry.timestamp,
+            unsafe { std::slice::from_raw_parts(entry.data, entry.data_len) }.to_vec(),
+        ));
+    }
+    tmsl_data_entry_array_free(entries, count);
+    assert_eq!(data_rows, vec![
+        (100, b"first".to_vec()),
+        (125, b"middle".to_vec()),
+        (150, b"last".to_vec()),
+    ]);
+
+    let mut lengths: *mut TmslLengthEntry = ptr::null_mut();
+    let mut length_count = 0usize;
+    assert_eq!(
+        tmsl_dataset_query_length(dataset, 0, 200, &mut lengths, &mut length_count, err.as_mut_ptr(), err.len()),
+        0,
+        "query_length failed: {}",
+        error_text(err)
+    );
+    let mut length_rows = Vec::new();
+    for idx in 0..length_count {
+        let entry = unsafe { &*lengths.add(idx) };
+        length_rows.push((entry.timestamp, entry.data_len));
+    }
+    tmsl_data_free(lengths.cast::<c_void>());
+    assert_eq!(length_rows, vec![(100, 5u32), (125, 6u32), (150, 4u32)]);
+}
+
+fn forward_writes(dataset: *mut c_void, err: &mut [c_char], start: i64, count: i64) {
+    for ts in start..start + count {
+        write(dataset, ts, b"x", err);
+    }
+}
+
+fn index_segment_count(store: *mut c_void, kind: &CString, name: &str, err: &mut [c_char]) -> u32 {
+    let name = CString::new(name).unwrap();
+    let mut result: TmslInspectResult = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        tmsl_store_inspect_dataset(store, name.as_ptr(), kind.as_ptr(), &mut result, err.as_mut_ptr(), err.len()),
+        0,
+        "inspect failed: {}",
+        error_text(err)
+    );
+    let count = result.state.index_segments;
+    tmsl_free_inspect_result(&mut result);
+    count
+}
+
+fn assert_reserved_create_error(
+    store: *mut c_void,
+    kind: &CString,
+    name: &str,
+    config: *const TmslDatasetConfigFFI,
+    reserved_size: u64,
+    needle: &str,
+    err: &mut [c_char],
+) {
+    err.fill(0);
+    let name = CString::new(name).unwrap();
+    let dataset = tmsl_dataset_create_with_config_and_index_reserved_size(
+        store, name.as_ptr(), kind.as_ptr(), config, reserved_size, err.as_mut_ptr(), err.len(),
+    );
+    assert!(dataset.is_null(), "create should fail");
+    assert!(error_text(err).contains(needle), "unexpected error: {}", error_text(err));
+}
+
+#[test]
+fn cffi_dataset_create_index_reserved_size_sparse_backfill_queries() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    for (name, path) in [
+        ("legacy-default", CreatePath::Legacy),
+        ("config-default", CreatePath::Config),
+        ("explicit-zero", CreatePath::Reserved(0)),
+        ("explicit-nonzero", CreatePath::Reserved(2048)),
+    ] {
+        let config = sparse_dataset_config(0, 4096);
+        let dataset = create_dataset(store, &kind, name, &config, path, &mut err);
+        assert!(!dataset.is_null(), "create {name} failed: {}", error_text(&err));
+        assert_sparse_backfill_queries(dataset, &mut err);
+        close_dataset(dataset, &mut err);
+    }
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}
+
+#[test]
+fn cffi_dataset_create_index_reserved_size_controls_sparse_tail_rotation() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let segment_size = INDEX_HEADER_SIZE + 4 * INDEX_ENTRY_SIZE as u64;
+    for (name, path, expected_segments) in [
+        ("default-tail", CreatePath::Config, 5u32),
+        ("zero-tail", CreatePath::Reserved(0), 2),
+        ("partial-tail", CreatePath::Reserved(32), 3),
+    ] {
+        let config = sparse_dataset_config(0, segment_size);
+        let dataset = create_dataset(store, &kind, name, &config, path, &mut err);
+        assert!(!dataset.is_null(), "create {name} failed: {}", error_text(&err));
+        forward_writes(dataset, &mut err, 100, 5);
+        assert_eq!(index_segment_count(store, &kind, name, &mut err), expected_segments, "{name}");
+        close_dataset(dataset, &mut err);
+    }
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}
+
+#[test]
+fn cffi_dataset_create_index_reserved_size_validation_and_continuous_mode() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+
+    let continuous = sparse_dataset_config(1, 4096);
+    assert_reserved_create_error(
+        store, &kind, "continuous-nonzero", &continuous, 1024, "index_reserved_size", &mut err,
+    );
+
+    for (name, path) in [
+        ("continuous-zero", CreatePath::Reserved(0)),
+        ("continuous-default", CreatePath::Config),
+    ] {
+        let config = sparse_dataset_config(1, 4096);
+        let dataset = create_dataset(store, &kind, name, &config, path, &mut err);
+        assert!(!dataset.is_null(), "create {name} failed: {}", error_text(&err));
+        close_dataset(dataset, &mut err);
+    }
+
+    assert_reserved_create_error(
+        store, &kind, "null-config", ptr::null(), 0, "dataset config is null", &mut err,
+    );
+
+    let mut bad_version = sparse_dataset_config(0, 4096);
+    bad_version.version = 4;
+    assert_reserved_create_error(
+        store, &kind, "bad-version", &bad_version, 0,
+        "unsupported dataset config version", &mut err,
+    );
+
     assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
 }

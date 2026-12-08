@@ -222,6 +222,7 @@ interface CreateDatasetOptions {
   retentionWindow?: number | bigint;
   timestampUnitsPerSeconds?: number | bigint;
   indexDataSize?: number;
+  indexReservedSize?: number | bigint;
   enableJournal?: boolean;
 }
 ```
@@ -229,6 +230,7 @@ interface CreateDatasetOptions {
 缺省值来自 Store config。`compressType` 使用当前 Rust contract: `0=zstd`, `1=deflate`。
 `timestampUnitsPerSeconds` defaults to `0`. At `0`, `retentionWindow` keeps legacy retention based on the latest written timestamp. A nonzero value specifies dataset timestamp units per Unix second and makes retention wall-clock based.
 `indexDataSize` defaults to `0` and is immutable after creation. It reserves that many custom bytes per index entry; `0` stores the 16-byte core only.
+`indexReservedSize` is the sparse index tail reservation in bytes. When omitted it uses the core default (`1024` sparse, `0` continuous); an explicit `0` disables reservation. Continuous index mode rejects a nonzero value at creation.
 
 ### 5.6 Dataset
 

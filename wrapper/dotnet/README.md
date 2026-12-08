@@ -40,6 +40,34 @@ foreach (var r in ds.Query(1700000000, 1700000060))
 Console.WriteLine($"timslite {TimsliteInfo.Version()}");
 ```
 
+## Sparse Backfill
+
+Non-continuous (sparse) datasets accept occasional out-of-order writes near the
+tail without erroring, and query results stay ordered by timestamp:
+
+```csharp
+using Timslite;
+
+using var store = Store.Open("/path/to/data");
+store.CreateDataset("sensor", "waveform");
+
+using var ds = store.OpenDataset("sensor", "waveform");
+ds.Write(100, new byte[] { 1 });
+ds.Write(150, new byte[] { 3 });
+ds.Write(120, new byte[] { 2 }); // sparse backfill
+
+foreach (var record in ds.Query(1, 200))
+{
+    // 100, 120, 150
+    Console.WriteLine(record.Timestamp);
+}
+```
+
+`DatasetConfig.IndexReservedSize` controls the sparse index tail reservation in
+bytes. Leaving it unset uses the core defaults (1024 sparse, 0 continuous); `0`
+only disables the reservation and still allows backfill. Continuous index mode
+rejects a non-zero reservation.
+
 ## Queue Example
 
 ```csharp

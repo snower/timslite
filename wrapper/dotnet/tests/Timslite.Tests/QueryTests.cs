@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
+using Timslite.Errors;
 
 namespace Timslite.Tests;
 
@@ -150,5 +152,83 @@ public class QueryTests : IDisposable
             }
         }
         Assert.Equal(5, count);
+    }
+
+    [Fact]
+    public void SparseBackfill_LiveIteratorsResumeWithoutDuplicates()
+    {
+        _dataset.Write(100, Encoding.UTF8.GetBytes("first"));
+        _dataset.Write(120, Encoding.UTF8.GetBytes("latest"));
+
+        // Eager Query/QueryLength are snapshots; live iterators keep cursors.
+        var snapshottedData = _dataset.Query(0, 200);
+        var snapshottedLengths = _dataset.QueryLength(0, 200);
+        using var dataIter = _dataset.QueryIter(0, 200);
+        using var lengthIter = _dataset.QueryLengthIter(0, 200);
+
+        Assert.True(dataIter.MoveNext());
+        Assert.Equal(100, dataIter.Current.Timestamp);
+        Assert.True(lengthIter.MoveNext());
+        Assert.Equal(100, lengthIter.Current.Timestamp);
+
+        // Sparse out-of-order writes backfill instead of being rejected.
+        _dataset.Write(85, Encoding.UTF8.GetBytes("before"));
+        _dataset.Write(70, Encoding.UTF8.GetBytes("earlier"));
+        _dataset.Write(110, Encoding.UTF8.GetBytes("between"));
+
+        var liveData = new List<long>();
+        while (dataIter.MoveNext())
+        {
+            liveData.Add(dataIter.Current.Timestamp);
+        }
+        Assert.Equal(new long[] { 110, 120 }, liveData);
+
+        var liveLengths = new List<long>();
+        while (lengthIter.MoveNext())
+        {
+            liveLengths.Add(lengthIter.Current.Timestamp);
+        }
+        Assert.Equal(new long[] { 110, 120 }, liveLengths);
+
+        // Snapshot queries taken before backfill are unaffected.
+        Assert.Equal(2, snapshottedData.Count);
+        Assert.Equal(2, snapshottedLengths.Count);
+
+        // Fresh scans see every backfilled timestamp in order.
+        var freshData = _dataset.Query(0, 200);
+        Assert.Equal(5, freshData.Count);
+        Assert.Equal(new long[] { 70, 85, 100, 110, 120 }, Timestamps(freshData));
+
+        var freshLengths = _dataset.QueryLength(0, 200);
+        Assert.Equal(5, freshLengths.Count);
+        Assert.Equal(new long[] { 70, 85, 100, 110, 120 }, LengthTimestamps(freshLengths));
+
+        // Backfill must not advance the latest pointer or relax append ordering.
+        var latest = _dataset.ReadLatest();
+        Assert.NotNull(latest);
+        Assert.Equal(120, latest!.Timestamp);
+
+        var ex = Assert.Throws<TmslException>(() => _dataset.Append(110, Encoding.UTF8.GetBytes("not-tail")));
+        Assert.Equal(TmslErrorCode.InvalidData, ex.Code);
+    }
+
+    private static long[] Timestamps(IReadOnlyList<Record> records)
+    {
+        var timestamps = new long[records.Count];
+        for (int i = 0; i < records.Count; i++)
+        {
+            timestamps[i] = records[i].Timestamp;
+        }
+        return timestamps;
+    }
+
+    private static long[] LengthTimestamps(IReadOnlyList<LengthEntry> entries)
+    {
+        var timestamps = new long[entries.Count];
+        for (int i = 0; i < entries.Count; i++)
+        {
+            timestamps[i] = entries[i].Timestamp;
+        }
+        return timestamps;
     }
 }

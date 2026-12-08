@@ -20,6 +20,7 @@
 | NODE-8 | 跨层文档同步 | ✅ 完成 | root README/plan.md 状态同步 |
 | NODE-9 | CI/prebuild 发布准备 | ✅ 完成 | root npm package, prebuilt artifacts, source fallback |
 | NODE-10 | 集成测试 | ✅ 完成 | 77 tests, 6 test files |
+| NODE-11 | 稀疏索引预留与乱序补点 | ✅ 完成 | `indexReservedSize`, backfill 回归 |
 
 实现与集成测试完成。
 

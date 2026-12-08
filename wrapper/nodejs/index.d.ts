@@ -28,6 +28,7 @@ export interface CreateDatasetOptions {
   retentionWindow?: number | bigint
   timestampUnitsPerSeconds?: number | bigint
   indexDataSize?: number
+  indexReservedSize?: number | bigint
   enableJournal?: boolean
 }
 

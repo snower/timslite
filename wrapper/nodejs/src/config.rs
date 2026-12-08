@@ -34,6 +34,7 @@ pub struct CreateDatasetOptions {
     pub retention_window: Option<Either<BigInt, f64>>,
     pub timestamp_units_per_seconds: Option<Either<BigInt, f64>>,
     pub index_data_size: Option<u32>,
+    pub index_reserved_size: Option<Either<BigInt, f64>>,
     pub enable_journal: Option<bool>,
 }
 
@@ -164,6 +165,9 @@ pub fn build_dataset_config(
     }
     if let Some(v) = opts.index_data_size {
         builder = builder.index_data_size(v);
+    }
+    if let Some(ref v) = opts.index_reserved_size {
+        builder = builder.index_reserved_size(number_or_bigint_to_u64(v, "indexReservedSize")?);
     }
     if let Some(v) = opts.enable_journal {
         builder = builder.enable_journal(v);

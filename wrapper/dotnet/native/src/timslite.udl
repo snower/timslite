@@ -54,6 +54,7 @@ dictionary DatasetConfig {
     u64? retention_window;
     u64? timestamp_units_per_seconds;
     u32? index_data_size;
+    u64? index_reserved_size;
     boolean? enable_journal;
 };
 

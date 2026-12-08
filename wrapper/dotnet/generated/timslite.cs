@@ -5461,6 +5461,7 @@ internal record DatasetConfig (
     ulong? RetentionWindow, 
     ulong? TimestampUnitsPerSeconds,
     uint? IndexDataSize,
+    ulong? IndexReservedSize,
     bool? EnableJournal
 ) {
 }
@@ -5480,6 +5481,7 @@ class FfiConverterTypeDatasetConfig: FfiConverterRustBuffer<DatasetConfig> {
             RetentionWindow: FfiConverterOptionalUInt64.INSTANCE.Read(stream),
             TimestampUnitsPerSeconds: FfiConverterOptionalUInt64.INSTANCE.Read(stream),
             IndexDataSize: FfiConverterOptionalUInt32.INSTANCE.Read(stream),
+            IndexReservedSize: FfiConverterOptionalUInt64.INSTANCE.Read(stream),
             EnableJournal: FfiConverterOptionalBoolean.INSTANCE.Read(stream)
         );
     }
@@ -5496,6 +5498,7 @@ class FfiConverterTypeDatasetConfig: FfiConverterRustBuffer<DatasetConfig> {
             + FfiConverterOptionalUInt64.INSTANCE.AllocationSize(value.RetentionWindow)
             + FfiConverterOptionalUInt64.INSTANCE.AllocationSize(value.TimestampUnitsPerSeconds)
             + FfiConverterOptionalUInt32.INSTANCE.AllocationSize(value.IndexDataSize)
+            + FfiConverterOptionalUInt64.INSTANCE.AllocationSize(value.IndexReservedSize)
             + FfiConverterOptionalBoolean.INSTANCE.AllocationSize(value.EnableJournal);
     }
 
@@ -5510,6 +5513,7 @@ class FfiConverterTypeDatasetConfig: FfiConverterRustBuffer<DatasetConfig> {
             FfiConverterOptionalUInt64.INSTANCE.Write(value.RetentionWindow, stream);
             FfiConverterOptionalUInt64.INSTANCE.Write(value.TimestampUnitsPerSeconds, stream);
             FfiConverterOptionalUInt32.INSTANCE.Write(value.IndexDataSize, stream);
+            FfiConverterOptionalUInt64.INSTANCE.Write(value.IndexReservedSize, stream);
             FfiConverterOptionalBoolean.INSTANCE.Write(value.EnableJournal, stream);
     }
 }

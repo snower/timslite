@@ -262,6 +262,33 @@ void* tmsl_dataset_create_with_config(void* store,
                                       char* err_buf, size_t err_buf_len);
 
 /**
+ * Create a new dataset with explicit config and sparse index tail reservation.
+ *
+ * The reservation is the number of bytes kept available at the tail of each
+ * sparse index segment for out-of-order backfill. This entry point is opt-in:
+ * `tmsl_dataset_create` and `tmsl_dataset_create_with_config` keep the core
+ * defaults (1024 bytes for sparse index mode, 0 for continuous index mode).
+ *
+ * @param store               Opaque store pointer.
+ * @param name                Dataset name, must match ^[0-9A-Za-z_-]+$.
+ * @param dataset_type        Dataset type, must match ^[0-9A-Za-z_-]+$.
+ * @param config              Versioned dataset config pointer (must not be NULL).
+ * @param index_reserved_size Sparse index tail reservation in bytes. 0 disables
+ *                            reservation. Must be 0 when the config selects
+ *                            continuous index mode.
+ * @param err_buf             Buffer for error message.
+ * @param err_buf_len         Length of error buffer.
+ * @return Opaque dataset pointer, or NULL on error.
+ */
+void* tmsl_dataset_create_with_config_and_index_reserved_size(
+    void* store,
+    const char* name,
+    const char* dataset_type,
+    const TmslDatasetConfigFFI* config,
+    uint64_t index_reserved_size,
+    char* err_buf, size_t err_buf_len);
+
+/**
  * Drop (delete) an entire dataset.
  * @param store        Opaque store pointer.
  * @param name         Dataset name, must match ^[0-9A-Za-z_-]+$.

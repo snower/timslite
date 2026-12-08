@@ -25,6 +25,7 @@ public final class DatasetConfigBuilder {
     private Long timestampUnitsPerSeconds;
     private Long indexDataSize;
     private Boolean enableJournal;
+    private Long indexReservedSize;
 
     private DatasetConfigBuilder() {
     }
@@ -186,6 +187,26 @@ public final class DatasetConfigBuilder {
     }
 
     /**
+     * Sets the sparse index tail reservation in bytes.
+     *
+     * <p>Leaving this unset inherits the core default: 1024 bytes for the
+     * sparse index and 0 for the continuous index. An explicit {@code 0}
+     * disables sparse reservation; a nonzero value is rejected when creating a
+     * continuous-index dataset.</p>
+     *
+     * @param indexReservedSize reservation bytes, must be non-negative
+     * @return this builder
+     */
+    public DatasetConfigBuilder indexReservedSize(long indexReservedSize) {
+        if (indexReservedSize < 0) {
+            throw new IllegalArgumentException(
+                    "indexReservedSize must be non-negative, got " + indexReservedSize);
+        }
+        this.indexReservedSize = indexReservedSize;
+        return this;
+    }
+
+    /**
      * Builds the {@link DatasetConfig}.
      *
      * @return the built config
@@ -202,7 +223,8 @@ public final class DatasetConfigBuilder {
                 retentionWindow,
                 timestampUnitsPerSeconds,
                 indexDataSize,
-                enableJournal
+                enableJournal,
+                indexReservedSize
         );
     }
 }

@@ -108,6 +108,27 @@ class ConfigTest {
     }
 
     @Test
+    void datasetConfigIndexReservedSizePreserved() {
+        DatasetConfig config = DatasetConfigBuilder.builder()
+                .indexContinuous((byte) 0)
+                .indexReservedSize(0L)
+                .build();
+        assertNotNull(config);
+
+        DatasetConfig nonzero = DatasetConfigBuilder.builder()
+                .indexContinuous((byte) 0)
+                .indexReservedSize(2048L)
+                .build();
+        assertNotNull(nonzero);
+    }
+
+    @Test
+    void negativeIndexReservedSizeThrows() {
+        assertThrows(IllegalArgumentException.class, () ->
+                DatasetConfigBuilder.builder().indexReservedSize(-1L));
+    }
+
+    @Test
     void defaultQueueConsumerConfigProducesNonNullResult() {
         QueueConsumerConfig config = QueueConsumerConfigBuilder.builder().build();
         assertNotNull(config);

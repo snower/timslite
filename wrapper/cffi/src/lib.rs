@@ -576,6 +576,29 @@ fn dataset_config_from_ffi(
         .index_data_size(config.index_data_size))
 }
 
+fn create_dataset_with_config_impl(
+    store: *mut c_void,
+    name: *const c_char,
+    dataset_type: *const c_char,
+    config: *const TmslDatasetConfigFFI,
+    index_reserved_size: Option<u64>,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> *mut c_void {
+    run_ptr(err_buf, err_buf_len, || {
+        let name = cstr_to_str(name, "name")?;
+        let dataset_type = cstr_to_str(dataset_type, "dataset_type")?;
+        let mut config = dataset_config_from_ffi(config)?;
+        if let Some(size) = index_reserved_size {
+            config = config.index_reserved_size(size);
+        }
+        with_store_mut(store, |store| {
+            let dataset = store.create_dataset_with_config(name, dataset_type, Some(config))?;
+            Ok(Box::into_raw(Box::new(FfiDataset { dataset })) as *mut c_void)
+        })
+    })
+}
+
 fn consumer_config_from_ffi(
     ptr: *const TmslQueueConsumerConfigFFI,
 ) -> timslite::Result<QueueConsumerConfig> {
@@ -927,15 +950,36 @@ pub extern "C" fn tmsl_dataset_create_with_config(
     err_buf: *mut c_char,
     err_buf_len: usize,
 ) -> *mut c_void {
-    run_ptr(err_buf, err_buf_len, || {
-        let name = cstr_to_str(name, "name")?;
-        let dataset_type = cstr_to_str(dataset_type, "dataset_type")?;
-        let config = dataset_config_from_ffi(config)?;
-        with_store_mut(store, |store| {
-            let dataset = store.create_dataset_with_config(name, dataset_type, Some(config))?;
-            Ok(Box::into_raw(Box::new(FfiDataset { dataset })) as *mut c_void)
-        })
-    })
+    create_dataset_with_config_impl(
+        store,
+        name,
+        dataset_type,
+        config,
+        None,
+        err_buf,
+        err_buf_len,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_create_with_config_and_index_reserved_size(
+    store: *mut c_void,
+    name: *const c_char,
+    dataset_type: *const c_char,
+    config: *const TmslDatasetConfigFFI,
+    index_reserved_size: u64,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> *mut c_void {
+    create_dataset_with_config_impl(
+        store,
+        name,
+        dataset_type,
+        config,
+        Some(index_reserved_size),
+        err_buf,
+        err_buf_len,
+    )
 }
 
 #[no_mangle]

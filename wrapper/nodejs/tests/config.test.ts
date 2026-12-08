@@ -180,6 +180,106 @@ describe("config", () => {
     }
   });
 
+  it("CreateDatasetOptions indexReservedSize defaults to sparse 1024 reserve", () => {
+    const dir = makeTmpDir();
+    try {
+      const store = Store.open(dir, { enableBackgroundThread: false, enableJournal: false });
+      store.createDataset("reserve-default", "data", {
+        initialIndexSegmentSize: 2208,
+        indexSegmentSize: 2208,
+      });
+      const ds = store.openDataset("reserve-default", "data");
+      for (let i = 1n; i <= 100n; i++) {
+        ds.write(i, Buffer.from("x"));
+      }
+      ds.flush();
+      // 130-slot segment minus the default 64 reserved slots rotates after 66 entries.
+      assert.equal(
+        store.inspectDataset("reserve-default", "data").state.indexSegments,
+        2,
+      );
+      ds.close();
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("CreateDatasetOptions indexReservedSize explicit zero disables sparse reserve", () => {
+    const dir = makeTmpDir();
+    try {
+      const store = Store.open(dir, { enableBackgroundThread: false, enableJournal: false });
+      store.createDataset("reserve-zero", "data", {
+        initialIndexSegmentSize: 2208,
+        indexSegmentSize: 2208,
+        indexReservedSize: 0,
+      });
+      const ds = store.openDataset("reserve-zero", "data");
+      for (let i = 1n; i <= 100n; i++) {
+        ds.write(i, Buffer.from("x"));
+      }
+      ds.flush();
+      assert.equal(
+        store.inspectDataset("reserve-zero", "data").state.indexSegments,
+        1,
+      );
+      ds.close();
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("CreateDatasetOptions indexReservedSize accepts number and bigint", () => {
+    const dir = makeTmpDir();
+    try {
+      const store = Store.open(dir, { enableBackgroundThread: false, enableJournal: false });
+      store.createDataset("reserve-number", "data", { indexReservedSize: 2048 });
+      store.createDataset("reserve-bigint", "data", { indexReservedSize: 2048n });
+      const numberInfo = store.inspectDataset("reserve-number", "data").info;
+      const bigintInfo = store.inspectDataset("reserve-bigint", "data").info;
+      assert.equal(numberInfo.datasetType, "data");
+      assert.equal(bigintInfo.datasetType, "data");
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("CreateDatasetOptions indexReservedSize rejects nonzero reserve in continuous mode", () => {
+    const dir = makeTmpDir();
+    try {
+      const store = Store.open(dir, { enableBackgroundThread: false, enableJournal: false });
+      assert.throws(() =>
+        store.createDataset("continuous-reserve", "data", {
+          indexContinuous: true,
+          indexReservedSize: 1024,
+        }),
+      );
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("CreateDatasetOptions indexReservedSize explicit zero is accepted in continuous mode", () => {
+    const dir = makeTmpDir();
+    try {
+      const store = Store.open(dir, { enableBackgroundThread: false, enableJournal: false });
+      store.createDataset("continuous-zero", "data", {
+        indexContinuous: true,
+        indexReservedSize: 0,
+      });
+      assert.equal(
+        store.inspectDataset("continuous-zero", "data").info.indexContinuous,
+        1,
+      );
+      store.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("CreateDatasetOptions segment sizes accept plain numbers", () => {
     const dir = makeTmpDir();
     try {
@@ -268,6 +368,11 @@ describe("config", () => {
           dataSegmentSize: 2 ** 64,
         }),
       );
+      assert.throws(() =>
+        store.createDataset("num-2pow64-reserve", "data", {
+          indexReservedSize: 2 ** 64,
+        }),
+      );
       store.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -292,6 +397,11 @@ describe("config", () => {
       assert.throws(() =>
         store.createDataset("unsafe-segsize", "data", {
           dataSegmentSize: 2 ** 54,
+        }),
+      );
+      assert.throws(() =>
+        store.createDataset("unsafe-reserve", "data", {
+          indexReservedSize: 2 ** 54,
         }),
       );
       store.close();

@@ -190,6 +190,8 @@ tmsl_store_close(store, err, sizeof(err));
 
 Python、Node.js、Java、.NET 和 C ABI wrapper 都应依赖 `timslite` 的公开 Rust API:
 
+- 稀疏 `write` 支持插入缺失的历史时间点；`append` 顺序限制不变。范围查询使用核心索引扫描，wrapper 不重复实现游标逻辑，也不改变各自已有的惰性迭代或快照语义。
+- 创建 dataset 时可显式设置 `index_reserved_size`（字节）；省略时沿用核心默认值（稀疏 1024、连续 0），显式 0 禁用预留但不禁用稀疏补点。C ABI 通过 `tmsl_dataset_create_with_config_and_index_reserved_size` 传入此值，不扩大现有配置结构体。
 - Store wrapper 可保留语言层自己的 object id, 但不得依赖主 crate 的 FFI handle registry。
 - Dataset wrapper 应直接持有 `DataSet` 或 `Arc<DataSet>`。
 - Queue wrapper 应通过 `DataSet::open_queue()` 打开普通 queue。

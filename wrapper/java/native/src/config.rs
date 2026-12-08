@@ -76,6 +76,7 @@ pub struct DatasetConfig {
     pub timestamp_units_per_seconds: Option<u64>,
     pub index_data_size: Option<u32>,
     pub enable_journal: Option<bool>,
+    pub index_reserved_size: Option<u64>,
 }
 
 impl DatasetConfig {
@@ -113,7 +114,80 @@ impl DatasetConfig {
         if let Some(v) = self.enable_journal {
             builder = builder.enable_journal(v);
         }
+        if let Some(v) = self.index_reserved_size {
+            builder = builder.index_reserved_size(v);
+        }
         builder
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DatasetConfig;
+
+    fn build(config: &DatasetConfig) -> timslite::DataSetConfig {
+        config
+            .apply_to_builder(timslite::DataSetConfigBuilder::default())
+            .build()
+            .expect("dataset config should be valid")
+    }
+
+    #[test]
+    fn unset_index_reserved_size_inherits_sparse_default() {
+        let config = DatasetConfig {
+            index_continuous: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(build(&config).index_reserved_size(), 1024);
+    }
+
+    #[test]
+    fn explicit_zero_index_reserved_size_disables_reservation() {
+        let config = DatasetConfig {
+            index_continuous: Some(0),
+            index_reserved_size: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(build(&config).index_reserved_size(), 0);
+    }
+
+    #[test]
+    fn explicit_nonzero_index_reserved_size_is_preserved() {
+        let config = DatasetConfig {
+            index_continuous: Some(0),
+            index_reserved_size: Some(2048),
+            ..Default::default()
+        };
+        assert_eq!(build(&config).index_reserved_size(), 2048);
+    }
+
+    #[test]
+    fn continuous_index_rejects_nonzero_index_reserved_size() {
+        let config = DatasetConfig {
+            index_continuous: Some(1),
+            index_reserved_size: Some(1024),
+            ..Default::default()
+        };
+        let result = config
+            .apply_to_builder(timslite::DataSetConfigBuilder::default())
+            .build();
+        assert!(matches!(result, Err(timslite::TmslError::InvalidData(_))));
+    }
+
+    #[test]
+    fn continuous_index_allows_unset_or_zero_index_reserved_size() {
+        let unset = DatasetConfig {
+            index_continuous: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(build(&unset).index_reserved_size(), 0);
+
+        let zero = DatasetConfig {
+            index_continuous: Some(1),
+            index_reserved_size: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(build(&zero).index_reserved_size(), 0);
     }
 }
 

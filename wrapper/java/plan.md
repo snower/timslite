@@ -17,11 +17,11 @@
 | JAVA-5 | 数据读写与查询 | ✅ 完成 | write/read/query/length/exist APIs, 69 tests |
 | JAVA-6 | Queue 与 Journal API | ✅ 完成 | queue poll/ack, journal read/query/queue, 85 tests |
 | JAVA-7 | Java facade、README 与 Javadoc | ✅ 完成 | Java public API, usage docs |
-| JAVA-8 | 集成测试与回归验证 | ✅ 完成 | 88 tests, all verification checks pass |
+| JAVA-8 | 集成测试与回归验证 | ✅ 完成 | 114 tests, all verification checks pass |
 | JAVA-9 | Maven/CI/native 发布准备 | ✅ 完成 | Maven Central config, CI workflows, all-platform JAR |
 | JAVA-10 | 跨层文档同步 | ✅ 完成 | root README/design/plan, wrapper design/plan updates |
 
-当前所有阶段已完成。88 Java tests pass，所有验证检查通过。
+当前所有阶段已完成。114 Java tests pass，所有验证检查通过。
 
 ---
 

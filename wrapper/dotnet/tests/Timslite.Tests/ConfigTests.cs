@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Text;
+using Timslite.Errors;
 
 namespace Timslite.Tests;
 
@@ -134,6 +136,107 @@ public class ConfigTests : IDisposable
 
         Assert.Equal(3U, store.InspectDataset("compact-three", "ds").Info.IndexDataSize);
         Assert.Equal(16U, store.InspectDataset("compact-sixteen", "ds").Info.IndexDataSize);
+    }
+
+    [Fact]
+    public void DatasetConfig_IndexReservedSize_DefaultAllowsSparseBackfillWithOrderedQueries()
+    {
+        using var store = Store.Open(_tempDir);
+        store.CreateDataset("sparse-default", "ds");
+        using var ds = store.OpenDataset("sparse-default", "ds");
+
+        ds.Write(100, Encoding.UTF8.GetBytes("a"));
+        ds.Write(150, Encoding.UTF8.GetBytes("ccc"));
+        ds.Write(120, Encoding.UTF8.GetBytes("bb"));
+
+        var record = ds.Read(120);
+        Assert.NotNull(record);
+        Assert.Equal(new byte[] { (byte)'b', (byte)'b' }, record!.Data);
+
+        var records = ds.Query(1, 200);
+        Assert.Equal(3, records.Count);
+        Assert.Equal(100, records[0].Timestamp);
+        Assert.Equal(120, records[1].Timestamp);
+        Assert.Equal(150, records[2].Timestamp);
+
+        var lengths = ds.QueryLength(1, 200);
+        Assert.Equal(3, lengths.Count);
+        Assert.Equal(100, lengths[0].Timestamp);
+        Assert.Equal(1U, lengths[0].Length);
+        Assert.Equal(120, lengths[1].Timestamp);
+        Assert.Equal(2U, lengths[1].Length);
+        Assert.Equal(150, lengths[2].Timestamp);
+        Assert.Equal(3U, lengths[2].Length);
+    }
+
+    [Fact]
+    public void DatasetConfig_IndexReservedSize_ExplicitZeroStillAllowsSparseBackfill()
+    {
+        using var store = Store.Open(_tempDir);
+        store.CreateDataset("sparse-zero", "ds", new CreateDatasetOptions
+        {
+            Config = new DatasetConfig { IndexReservedSize = 0 },
+        });
+        using var ds = store.OpenDataset("sparse-zero", "ds");
+
+        ds.Write(100, Encoding.UTF8.GetBytes("a"));
+        ds.Write(150, Encoding.UTF8.GetBytes("ccc"));
+        ds.Write(120, Encoding.UTF8.GetBytes("bb"));
+
+        var records = ds.Query(1, 200);
+        Assert.Equal(3, records.Count);
+        Assert.Equal(100, records[0].Timestamp);
+        Assert.Equal(120, records[1].Timestamp);
+        Assert.Equal(150, records[2].Timestamp);
+
+        var lengths = ds.QueryLength(1, 200);
+        Assert.Equal(3, lengths.Count);
+        Assert.Equal(120, lengths[1].Timestamp);
+        Assert.Equal(2U, lengths[1].Length);
+    }
+
+    [Fact]
+    public void DatasetConfig_IndexReservedSize_ContinuousNonZeroRejected()
+    {
+        using var store = Store.Open(_tempDir);
+
+        var ex = Assert.Throws<TmslException>(() => store.CreateDataset(
+            "continuous-reserved",
+            "ds",
+            new CreateDatasetOptions
+            {
+                Config = new DatasetConfig
+                {
+                    IndexContinuous = 1,
+                    IndexReservedSize = 1024,
+                },
+            }));
+
+        Assert.Equal(TmslErrorCode.InvalidData, ex.Code);
+        Assert.Contains("index_reserved_size", ex.Message);
+    }
+
+    [Fact]
+    public void DatasetConfig_IndexReservedSize_ContinuousZeroAllowed()
+    {
+        using var store = Store.Open(_tempDir);
+        store.CreateDataset("continuous-zero", "ds", new CreateDatasetOptions
+        {
+            Config = new DatasetConfig
+            {
+                IndexContinuous = 1,
+                IndexReservedSize = 0,
+            },
+        });
+        using var ds = store.OpenDataset("continuous-zero", "ds");
+
+        ds.Write(100, Encoding.UTF8.GetBytes("a"));
+        ds.Write(200, Encoding.UTF8.GetBytes("b"));
+
+        var records = ds.Query(1, 300);
+        Assert.Equal(2, records.Count);
+        Assert.Equal(100, records[0].Timestamp);
+        Assert.Equal(200, records[1].Timestamp);
     }
 
     [Fact]

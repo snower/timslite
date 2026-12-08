@@ -280,7 +280,7 @@ impl PyStore {
     /// inherit from StoreConfig defaults unless overridden.
     ///
     /// Returns a Dataset object for read/write operations.
-    #[pyo3(signature = (name, dataset_type, *, data_segment_size=None, index_segment_size=None, compress_level=None, index_continuous=false, initial_data_segment_size=None, initial_index_segment_size=None, timestamp_units_per_seconds=0, index_data_size=0, enable_journal=false))]
+    #[pyo3(signature = (name, dataset_type, *, data_segment_size=None, index_segment_size=None, compress_level=None, index_continuous=false, initial_data_segment_size=None, initial_index_segment_size=None, timestamp_units_per_seconds=0, index_data_size=0, index_reserved_size=None, enable_journal=false))]
     #[allow(clippy::too_many_arguments)]
     fn create_dataset(
         &mut self,
@@ -294,6 +294,7 @@ impl PyStore {
         initial_index_segment_size: Option<u64>,
         timestamp_units_per_seconds: u64,
         index_data_size: u32,
+        index_reserved_size: Option<u64>,
         enable_journal: bool,
     ) -> PyResult<PyDataset> {
         let store = self
@@ -322,6 +323,9 @@ impl PyStore {
         }
         builder = builder.timestamp_units_per_seconds(timestamp_units_per_seconds);
         builder = builder.index_data_size(index_data_size);
+        if let Some(v) = index_reserved_size {
+            builder = builder.index_reserved_size(v);
+        }
         builder = builder.enable_journal(enable_journal);
 
         let dataset = wrap(store.create_dataset_with_config(name, dataset_type, Some(builder)))?;

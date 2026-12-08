@@ -141,6 +141,7 @@ class Store:
         retention_window: int = None,
         timestamp_units_per_seconds: int = 0,
         index_data_size: int = 0,
+        index_reserved_size: int = None,
         initial_data_segment_size: int = None,
         initial_index_segment_size: int = None,
     ) -> None:
@@ -155,10 +156,11 @@ class Store:
             data_segment_size: Max data segment file size (bytes).
             index_segment_size: Max index segment file size (bytes).
             compress_level: Compression level 0-9, interpreted by the selected algorithm (default: 6).
-            index_continuous: Allow out-of-order / backfill writes.
+            index_continuous: Use the continuous fixed-grid index mode.
             retention_window: Retention duration in dataset timestamp units; 0 disables retention.
             timestamp_units_per_seconds: Dataset timestamp units per Unix second. Default 0 keeps legacy latest-written-timestamp retention; a nonzero value makes retention wall-clock based.
             index_data_size: Immutable custom index bytes reserved per entry at creation. Default 0 uses the 16-byte core only.
+            index_reserved_size: Sparse index tail reservation (bytes) for out-of-order backfill. Unset uses core defaults (1024 sparse, 0 continuous); explicit 0 disables the reserve. Non-zero is rejected in continuous mode.
             initial_data_segment_size: Initial file size (lazy alloc).
             initial_index_segment_size: Initial index file size.
 

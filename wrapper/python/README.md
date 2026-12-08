@@ -52,6 +52,25 @@ with timslite.Store.open("/data/timslite") as store:
     ds.delete(1)
 ```
 
+### Sparse Backfill
+
+Non-continuous (sparse) datasets accept occasional out-of-order writes near the
+tail without erroring, and query results stay ordered by timestamp:
+
+```python
+store.create_dataset("sensor", "waveform")
+ds = store.open_dataset("sensor", "waveform")
+ds.write(100, b"a")
+ds.write(150, b"c")
+ds.write(120, b"b")  # backfill
+assert list(ds.query(1, 200)) == [(100, b"a"), (120, b"b"), (150, b"c")]
+```
+
+`create_dataset(..., index_reserved_size=N)` controls the sparse index tail
+reservation in bytes. Leaving it unset uses the core defaults (1024 sparse, 0
+continuous); `0` only disables the reservation and still allows backfill.
+Continuous mode rejects a non-zero reservation.
+
 ### Manual Background Tasks
 
 When `enable_background_thread=False`, the store does not spawn an internal

@@ -51,6 +51,35 @@ object UniFFIBridge {
         timestampUnitsPerSeconds: java.lang.Long?,
         indexDataSize: java.lang.Long?,
         enableJournal: java.lang.Boolean?
+    ): DatasetConfig = buildDatasetConfig(
+        dataSegmentSize,
+        indexSegmentSize,
+        initialDataSegmentSize,
+        initialIndexSegmentSize,
+        compressLevel,
+        compressType,
+        indexContinuous,
+        retentionWindow,
+        timestampUnitsPerSeconds,
+        indexDataSize,
+        enableJournal,
+        null
+    )
+
+    @JvmStatic
+    fun buildDatasetConfig(
+        dataSegmentSize: java.lang.Long?,
+        indexSegmentSize: java.lang.Long?,
+        initialDataSegmentSize: java.lang.Long?,
+        initialIndexSegmentSize: java.lang.Long?,
+        compressLevel: java.lang.Byte?,
+        compressType: java.lang.Byte?,
+        indexContinuous: java.lang.Byte?,
+        retentionWindow: java.lang.Long?,
+        timestampUnitsPerSeconds: java.lang.Long?,
+        indexDataSize: java.lang.Long?,
+        enableJournal: java.lang.Boolean?,
+        indexReservedSize: java.lang.Long?
     ): DatasetConfig = DatasetConfig(
         dataSegmentSize?.toLong()?.toULong(),
         indexSegmentSize?.toLong()?.toULong(),
@@ -62,7 +91,8 @@ object UniFFIBridge {
         retentionWindow?.toLong()?.toULong(),
         timestampUnitsPerSeconds?.toLong()?.toULong(),
         indexDataSize?.toInt()?.toUInt(),
-        enableJournal?.let { it.booleanValue() }
+        enableJournal?.let { it.booleanValue() },
+        indexReservedSize?.toLong()?.toULong()
     )
 
     @JvmStatic

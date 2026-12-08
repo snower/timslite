@@ -55,6 +55,7 @@ dictionary DatasetConfig {
     u64? timestamp_units_per_seconds;
     u32? index_data_size;
     boolean? enable_journal;
+    u64? index_reserved_size;
 };
 
 dictionary CreateDatasetOptions {

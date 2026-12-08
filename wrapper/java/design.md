@@ -219,30 +219,28 @@ public final class Store implements AutoCloseable {
 Java public API uses immutable config objects with builders. Generated UniFFI records stay internal.
 
 ```java
-StoreConfig config = StoreConfig.builder()
+StoreConfig config = StoreConfigBuilder.builder()
     .enableBackgroundThread(false)
     .enableJournal(true)
-    .readOnly(StoreReadOnly.AUTO)
+    .readOnly(false)
     .build();
 
-CreateDatasetOptions options = CreateDatasetOptions.builder()
-    .indexContinuous(true)
-    .retentionWindow(0L)
-    .timestampUnitsPerSeconds(0L)
-    .indexDataSize(0L)
+CreateDatasetOptions options = CreateDatasetOptionsBuilder.builder()
+    .config(DatasetConfigBuilder.builder()
+        .indexContinuous((byte) 0)
+        .retentionWindow(0L)
+        .timestampUnitsPerSeconds(0L)
+        .indexDataSize(0L)
+        .indexReservedSize(0L)
+        .build())
     .build();
 ```
 
 `timestampUnitsPerSeconds` defaults to `0L`. At `0L`, `retentionWindow` keeps legacy retention based on the latest written timestamp. A nonzero value specifies dataset timestamp units per Unix second and makes retention wall-clock based.
 `indexDataSize` defaults to `0L` and is immutable after creation. It reserves that many custom bytes per index entry; `0` stores the 16-byte core only.
+`indexReservedSize` is optional. When unset, the core default applies: 1024 bytes for the sparse index and 0 for the continuous index. An explicit `0` disables sparse tail reservation, while a nonzero value combined with continuous index mode is rejected at dataset creation.
 
-`StoreReadOnly` is a Java enum:
-
-| Java value | Rust semantic |
-|------------|---------------|
-| `AUTO` | `None`: try writable `.lock`, fall back to read-only |
-| `WRITABLE_REQUIRED` | `Some(false)`: writable lock required |
-| `READ_ONLY` | `Some(true)`: force read-only |
+`readOnly` is an optional Java `boolean` on `StoreConfigBuilder`. Leaving it unset keeps automatic lock detection (writable when the store lock can be acquired); `true` forces read-only and `false` requires a writable store.
 
 ### 5.4 Dataset
 

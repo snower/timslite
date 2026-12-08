@@ -258,12 +258,17 @@ var createOptions = new CreateDatasetOptions
         IndexContinuous = false,
         RetentionWindow = 0,
         IndexDataSize = 0,
+        // Optional: sparse index tail reservation in bytes for backfill.
+        // Omit to use the core default (1024 sparse, 0 continuous).
+        IndexReservedSize = 1024,
         EnableJournal = true,
     },
 };
 ```
 
 `IndexDataSize` defaults to `0` and is immutable after creation. It reserves that many custom bytes per index entry; `0` stores the 16-byte core only.
+
+`IndexReservedSize` is optional and controls the sparse index tail reservation used for out-of-order backfill. Unset uses the core defaults (`1024` bytes for sparse, `0` for continuous); explicit `0` disables the reservation while keeping sparse backfill enabled. Continuous index mode rejects an explicit non-zero value. The resolved value is persisted in dataset metadata, and datasets created before this field existed keep their on-disk value.
 
 `StoreReadOnly` maps to Rust `Option<bool>`:
 
@@ -524,7 +529,7 @@ Each integration test must use an isolated temporary directory.
 | Config | defaults, options objects, read-only tri-state |
 | Lifecycle | create/open/drop/recreate datasets, open by identifier |
 | Dataset IO | write, write now, append, append now, delete, read, read latest, flush |
-| Query | iterator, query all, exist bitmap, read length, query length |
+| Query | iterator, query all, exist bitmap, read length, query length, sparse backfill ordering and live iterator resumption |
 | Persistence | close/reopen and data survives |
 | Inspect | dataset info/state nullability and numeric fields |
 | Queue | push, poll timeout, ack, flush, inspect, consumer group listing |

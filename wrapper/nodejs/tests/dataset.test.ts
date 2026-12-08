@@ -730,6 +730,90 @@ describe("dataset", () => {
     });
   });
 
+  describe("sparse backfill", () => {
+    it("live data and length scans resume after backfill without duplicating seen records", () => {
+      withStore((store) => {
+        store.createDataset("backfill", "data", { indexContinuous: false });
+        const ds = store.openDataset("backfill", "data");
+        ds.write(100n, Buffer.from("first"));
+        ds.write(120n, Buffer.from("latest"));
+
+        const dataIter = ds.query(0n, 200n);
+        const lengthIter = ds.queryLength(0n, 200n);
+        assert.equal(dataIter.next().value?.[0], 100);
+        assert.equal(lengthIter.next().value?.[0], 100);
+
+        // Sparse out-of-order writes backfill instead of being rejected.
+        ds.write(85n, Buffer.from("before"));
+        ds.write(70n, Buffer.from("earlier"));
+        ds.write(110n, Buffer.from("between"));
+
+        const liveData: number[] = [];
+        for (const [ts] of dataIter) {
+          liveData.push(ts);
+        }
+        const liveLengths: number[] = [];
+        for (const [ts] of lengthIter) {
+          liveLengths.push(ts);
+        }
+        assert.deepEqual(liveData, [110, 120]);
+        assert.deepEqual(liveLengths, [110, 120]);
+
+        // Fresh data and length scans see every backfilled timestamp.
+        assert.deepEqual(
+          ds.queryAll(0n, 200n).map(([ts]) => ts),
+          [70n, 85n, 100n, 110n, 120n],
+        );
+        assert.deepEqual(
+          ds.queryLengthAll(0n, 200n).map(([ts]) => ts),
+          [70n, 85n, 100n, 110n, 120n],
+        );
+
+        const backfilled = ds.read(70n);
+        assert(backfilled !== null);
+        assert.equal(backfilled[0], 70n);
+        assert.deepEqual(Buffer.from(backfilled[1]), Buffer.from("earlier"));
+        assert.equal(ds.readLength(70n), 7);
+        assert.equal(ds.readLatest()?.[0], 120n);
+        assert.throws(() => ds.append(110n, Buffer.from("not-tail")));
+        ds.close();
+      });
+    });
+
+    it("live reverse data and length scans reseek after backfill", () => {
+      withStore((store) => {
+        store.createDataset("backfill-reverse", "data", { indexContinuous: false });
+        const ds = store.openDataset("backfill-reverse", "data");
+        for (const ts of [100n, 120n, 140n]) {
+          ds.write(ts, Buffer.from("seed"));
+        }
+
+        const dataIter = ds.query(100n, 140n);
+        const lengthIter = ds.queryLength(100n, 140n);
+        dataIter.reverse();
+        lengthIter.reverse();
+        assert.equal(dataIter.next().value?.[0], 140);
+        assert.equal(lengthIter.next().value?.[0], 140);
+        assert.equal(dataIter.next().value?.[0], 120);
+        assert.equal(lengthIter.next().value?.[0], 120);
+
+        ds.write(110n, Buffer.from("backfill"));
+
+        const dataTs: number[] = [];
+        for (const [ts] of dataIter) {
+          dataTs.push(ts);
+        }
+        const lengthTs: number[] = [];
+        for (const [ts] of lengthIter) {
+          lengthTs.push(ts);
+        }
+        assert.deepEqual(dataTs, [110, 100]);
+        assert.deepEqual(lengthTs, [110, 100]);
+        ds.close();
+      });
+    });
+  });
+
   describe("flush and inspect", () => {
     it("flush does not throw", () => {
       withStore((store) => {
