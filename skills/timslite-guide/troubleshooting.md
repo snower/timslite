@@ -6,29 +6,11 @@
 
 ## Write Errors
 
-### `InvalidData`: timestamp must be >= latest_written_timestamp
+### A late record is rejected
 
-**Cause**: In sparse mode, you tried to write a timestamp older than the latest written timestamp, and the timestamp has no existing index entry.
-
-**Solution**:
-- If you need to update an existing timestamp → use `write()` with the same timestamp (correction write) or `append()`
-- If the timestamp already has an index entry → `write()` performs an out-of-order rewrite (sparse mode only)
-- If you need backward writes in continuous mode → not supported; redesign your write path
-
-```rust
-// WRONG: writing backward to a non-existent timestamp
-ds.write(5, b"data")?;
-ds.write(3, b"data")?;  // ERROR if ts=3 has no index entry
-
-// CORRECT: correction write (same timestamp)
-ds.write(5, b"wrong")?;
-ds.write(5, b"correct")?;  // OK, corrects the latest record
-
-// CORRECT: out-of-order rewrite (timestamp already exists)
-ds.write(1, b"a")?;
-ds.write(2, b"b")?;
-ds.write(1, b"updated")?;  // OK, rewrites timestamp 1
-```
+- **Using `append()`?** It rejects timestamps older than the latest. Use sparse `write()` to insert a missing point or replace an existing record. See [Scenario 11](scenarios.md#scenario-11-out-of-order-write-in-sparse-mode).
+- **Using continuous `write()`?** It can backfill its grid, but not before the first written timestamp (`base_timestamp`).
+- **Outside retention?** `write()` cannot backfill expired timestamps. Check the configured retention window and timestamp units.
 
 ### `InvalidData`: record data length exceeds 4 MiB
 

@@ -127,8 +127,8 @@ try (Dataset ds = store.openDataset("metrics", "cpu")) {
 ### Timestamps
 
 - All timestamps are signed 64-bit values (`long`)
-- In sparse mode: timestamps must be `>= latest_written_timestamp`
-- In continuous mode: timestamps must be `>= latest_written_timestamp`
+- Sparse `write()` can insert missing older points or replace records. The typical workload is occasional late arrivals within a short window near the write tail.
+- Continuous `write()` can backfill at or after the first written timestamp. `append()` rejects timestamps older than the latest in both modes.
 - Use `readLatest()` to get the most recent record
 - Use `read(-1L)` to read the record at timestamp `-1` (not the latest)
 

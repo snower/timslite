@@ -17,7 +17,7 @@ with timslite.Store.open("/data/sensors") as store:
 
     ds = store.open_dataset("temp_sensor", "readings")
 
-    # Write sensor readings (timestamps must be monotonically increasing)
+ # Write sensor readings in timestamp order on the common path.
     for i in range(1000):
         data = f'{{"temp": {20.0 + i * 0.1}, "ts": {i}}}'.encode()
         ds.write(i + 1, data)
@@ -40,7 +40,7 @@ with timslite.Store.open("/data/sensors") as store:
 ```
 
 **Key points**:
-- Timestamps must be `>= latest_written_timestamp` in sparse mode
+- Sparse `write()` also accepts late readings within retention; the typical case is a short delay near the write tail.
 - `query()` returns a lazy iterator; use `query_all()` for an eager list
 - `read_latest()` is the only way to get the latest; `read(-1)` reads timestamp `-1`
 
@@ -418,12 +418,13 @@ try:
         except timslite.TmslInvalidDataError:
             print("Record too large")
 
-        # Try to write out-of-order (sparse mode)
-        ds.write(100, b"data_100")
+        # Sparse write inserts a missing late point; append cannot target it.
+        ds.write(150, b"data_150")
+        ds.write(120, b"data_120")
         try:
-            ds.write(50, b"data_50")  # 50 < 100
+            ds.append(120, b"more")
         except timslite.TmslInvalidDataError:
-            print("Out-of-order write not allowed in sparse mode")
+            print("Cannot append at a timestamp older than the latest")
 
 except timslite.TmslError as e:
     print(f"General timslite error: {e}")

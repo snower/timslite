@@ -49,7 +49,7 @@ Returns whether this store resolved to read-only mode at open time.
 
 ### 2.2 Dataset Management
 
-#### `store.create_dataset(name, dataset_type, *, data_segment_size=None, index_segment_size=None, compress_level=None, index_continuous=False, initial_data_segment_size=None, initial_index_segment_size=None, enable_journal=False) -> Dataset`
+#### `store.create_dataset(name, dataset_type, *, data_segment_size=None, index_segment_size=None, compress_level=None, index_continuous=False, initial_data_segment_size=None, initial_index_segment_size=None, timestamp_units_per_seconds=0, index_data_size=0, index_reserved_size=None, enable_journal=False) -> Dataset`
 
 Creates a new dataset and returns a `Dataset` object. All configuration parameters are optional keyword arguments that override store defaults.
 
@@ -62,6 +62,7 @@ Creates a new dataset and returns a `Dataset` object. All configuration paramete
 - `index_continuous`: `False` = sparse mode, `True` = continuous mode
 - `initial_data_segment_size`: Initial data segment file size in bytes
 - `initial_index_segment_size`: Initial index segment file size in bytes
+- `index_reserved_size`: Sparse tail reserve in bytes; `None` uses 1024 in sparse mode or 0 in continuous mode. Explicit 0 disables the reserve, not backfill. Continuous mode rejects nonzero values.
 - `enable_journal`: Whether to write journal entries for this dataset
 
 **Returns**: `Dataset` object for read/write operations.
@@ -156,9 +157,8 @@ Property. Returns the `latest_written_timestamp` for this dataset, or `None` if 
 Writes a record at the given timestamp.
 
 **Rules**:
-- `timestamp >= latest_written_timestamp` → new write (or correction if equal)
-- `timestamp < latest_written_timestamp` and index entry exists → out-of-order rewrite (sparse mode only)
-- `timestamp < latest_written_timestamp` and no index entry → error
+- A timestamp newer than the latest creates a record; an equal timestamp corrects the latest record.
+- In sparse mode, an older timestamp replaces an existing record or inserts a missing point, subject to retention. `append()` still rejects older timestamps.
 - `len(data) <= 4 MiB` (otherwise `TmslInvalidDataError`)
 
 #### `ds.write_now(data: bytes) -> None`
@@ -588,7 +588,7 @@ TmslError                      # Base exception for all timslite errors
 ├── TmslIoError                # I/O error (file not found, permission denied, etc.)
 ├── TmslNotFoundError          # Dataset, segment, or handle not found
 ├── TmslAlreadyExistsError     # Dataset already exists
-├── TmslInvalidDataError       # Invalid data: bad timestamp, out-of-order, duplicate, corrupt block
+├── TmslInvalidDataError       # Invalid data, e.g. append at a timestamp older than the latest
 ├── TmslSegmentFullError       # Segment file is full (expansion needed)
 ├── TmslMmapError              # Memory-mapping error
 ├── TmslCompressionError       # Compression failure
@@ -620,7 +620,7 @@ except timslite.TmslError as e:
 
 - Binary search on `(timestamp, block_offset)` pairs
 - Supports arbitrary timestamp values
-- Out-of-order writes allowed (if timestamp already exists)
+- Typical backfill workload: occasional late arrivals within a short window near the write tail.
 - Choose when: timestamps are irregular, event-driven, or have large gaps
 
 ### Continuous Mode (`index_continuous=True`)

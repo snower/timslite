@@ -33,7 +33,7 @@ let ds = store.create_dataset(
     0,                 // retention_window (0 = no limit)
 )?;
 
-// Write records (timestamps must be >= latest_written_timestamp)
+// Write records in timestamp order on the common path.
 ds.write(1, b"temperature=23.5")?;
 ds.write(2, b"temperature=24.0")?;
 
@@ -75,8 +75,8 @@ store.close()?;
 ### Timestamps
 
 - All timestamps are `i64` values
-- In sparse mode: timestamps must be `>= latest_written_timestamp`
-- In continuous mode: timestamps must be `>= latest_written_timestamp`
+- Sparse `write()` can insert missing older points or replace records. The typical workload is occasional late arrivals within a short window near the write tail.
+- Continuous `write()` can backfill at or after the first written timestamp. `append()` rejects timestamps older than the latest in both modes.
 - Use `read_latest()` to get the most recent record
 - Use `read(-1)` to read the record at timestamp `-1` (not the latest)
 

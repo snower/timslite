@@ -28,7 +28,7 @@ let ds = store.create_dataset(
     0,                 // retention_window (0 = no limit, in timestamp units)
 )?;
 
-// 3. Write records (timestamp must be >= latest_written_timestamp)
+// 3. Write records in timestamp order on the common path.
 ds.write(1, b"event_0")?;
 ds.write(2, b"event_1")?;
 
@@ -130,22 +130,22 @@ let ds = store.create_dataset("events", "logs", 64*1024*1024, 4*1024*1024, 6, 0,
 
 // Normal write (timestamp > latest_written_timestamp)
 ds.write(1, b"first event")?;
-ds.write(2, b"second event")?;
+ds.write(3, b"third event")?;
 
 // Correction write (timestamp == latest_written_timestamp)
-ds.correct(2, b"corrected second event")?;
-
-// Out-of-order write (timestamp < latest_written_timestamp)
-// Appends data to latest segment and updates index entry
-ds.write(1, b"corrected first event")?;
+ds.correct(3, b"corrected third event")?;
 
 // Append to existing record (timestamp == latest_written_timestamp)
 // Only works on uncompressed tail record
-ds.append(2, b" appended data")?;
+ds.append(3, b" appended data")?;
+
+// Sparse backfill inserts a missing timestamp near the write tail.
+ds.write(2, b"late second event")?;
+assert!(ds.append(2, b"more").is_err()); // Timestamp 3 is still the latest.
 
 // Forward append (timestamp > latest_written_timestamp)
 // Creates new record
-ds.append(3, b"new record")?;
+ds.append(4, b"new record")?;
 
 // Delete record
 ds.delete(1)?;

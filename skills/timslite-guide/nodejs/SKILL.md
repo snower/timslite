@@ -67,8 +67,8 @@ store.close();
 ### Timestamps
 
 - All timestamps are `bigint` values to preserve the Rust `i64` timestamp range
-- In sparse mode: timestamps must be `>= latest_written_timestamp`
-- In continuous mode: timestamps must be `>= latest_written_timestamp`
+- Sparse `write()` can insert missing older points or replace records. The typical workload is occasional late arrivals within a short window near the write tail.
+- Continuous `write()` can backfill at or after the first written timestamp. `append()` rejects timestamps older than the latest in both modes.
 - Use `readLatest()` to get the most recent record
 - Use `read(-1n)` to read the record at timestamp `-1` (not the latest)
 

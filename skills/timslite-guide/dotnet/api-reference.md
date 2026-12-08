@@ -229,14 +229,13 @@ Returns whether this dataset handle has been disposed.
 
 #### `Dataset.Write(long timestamp, byte[] data)`
 
-Writes a record. Timestamp must be `>= latest_written_timestamp`.
+Writes a record. In sparse mode this can insert a missing older timestamp or replace an existing record, subject to retention. The typical workload is short delays near the write tail.
 
 **Parameters**:
-- `timestamp`: Record timestamp (must be monotonically increasing)
+- `timestamp`: Record timestamp
 - `data`: Record data (max 4 MiB)
 
 **Throws**:
-- `TmslException` with `TmslErrorCode.InvalidData` if timestamp < latest
 - `TmslException` with `TmslErrorCode.InvalidData` if data > 4 MiB
 
 #### `Dataset.WriteNow(byte[] data)`
@@ -637,6 +636,8 @@ var config = new StoreConfig
 ```
 
 ### 9.2 DatasetConfig
+
+`IndexReservedSize` (`ulong?`) reserves sparse index tail bytes. Unset uses 1024 in sparse mode or 0 in continuous mode. Explicit 0 disables the reserve, not backfill. Continuous mode rejects nonzero values.
 
 Immutable per-dataset configuration overrides. All properties are optional.
 

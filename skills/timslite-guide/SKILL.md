@@ -132,16 +132,23 @@ Download prebuilt `libtimslite` from [GitHub Releases](https://github.com/snower
 | `compress_level` | from StoreConfig | Compression level (0-9) |
 | `compress_type` | from StoreConfig | 0=zstd, 1=deflate |
 | `index_continuous` | 0 (sparse) | 0=sparse, 1=continuous |
+| `index_reserved_size` | 1024 bytes sparse; 0 continuous | Sparse tail space reserved for backfill; explicit `0` disables the reserve, not backfill. Continuous mode requires `0`. |
 | `retention_window` | 0 (no limit) | Retention in timestamp units |
 | `timestamp_units_per_seconds` | 0 | Dataset timestamp units per Unix second; 0 keeps legacy latest-written-timestamp retention, nonzero enables wall-clock retention |
 | `enable_journal` | true | Whether to journal this dataset |
+
+## Out-of-Order Writes
+
+**Typical workload: occasional records arriving a short time late, near the write tail.** For example, after writing timestamps `100` and `150`, sparse `write(120, data)` inserts the missing point. It does not move the latest timestamp backward. `append(120, data)` still rejects the older timestamp.
+
+Sparse backfill can target older in-retention timestamps, but frequent random writes deep in history are not the workload it is optimized for. A historical insertion may shift index slots or split a full segment. See [Scenario 11](scenarios.md#scenario-11-out-of-order-write-in-sparse-mode) for an example and [Index Modes](api-reference.md#10-index-modes) for continuous-mode behavior.
 
 ## Common Mistakes
 
 | Mistake | Fix |
 |---------|-----|
 | Calling `create_dataset` on existing name | Check with `list_datasets` first or handle `AlreadyExists` |
-| Writing with `timestamp < latest_written_timestamp` | Use `append` for same-timestamp or accept out-of-order rejection |
+| Using `append()` for a late record | Use sparse `write()` for a missing historical timestamp; `append()` rejects timestamps older than the latest. |
 | Record data > 4 MiB | Split data or use external blob storage |
 | Not calling `flush()` before process exit in manual bg mode | Call `ds.flush()` or `store.close()` which flushes |
 | Polling queue without opening consumer first | Call `open_consumer` before `queue_poll` |

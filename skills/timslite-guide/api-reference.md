@@ -172,11 +172,10 @@ Queries the delay until the next background task is due, without executing anyth
 Writes a record at the given timestamp.
 
 **Rules**:
-- `timestamp` must be `>= latest_written_timestamp` (for sparse mode)
 - `data.len()` must be `<= 4 MiB` (4,194,304 bytes)
 - If `timestamp == latest_written_timestamp`, triggers correction write (in-place modify if latest record is in a pending raw block)
 - If `timestamp > latest_written_timestamp`, creates a new record
-- In sparse mode, `timestamp < latest_written_timestamp` with existing index entry → out-of-order rewrite; without existing entry → error
+- In sparse mode, an older timestamp replaces an existing record or inserts a missing point, subject to retention.
 - In continuous mode, `time_step = 1`; timestamps fill sequentially with filler entries for gaps
 
 **Updates `latest_written_timestamp`** to `max(latest, timestamp)` on success.
@@ -615,6 +614,7 @@ The C header is at `include/timslite.h`. The library compiles as `cdylib` (`libt
 | `tmsl_store_next_background_delay` | Query next task delay |
 | `tmsl_dataset_create` | Create dataset |
 | `tmsl_dataset_create_with_config` | Create with full config |
+| `tmsl_dataset_create_with_config_and_index_reserved_size` | Create with full config and explicit `uint64_t index_reserved_size` before the error-buffer arguments; existing config layout is unchanged |
 | `tmsl_dataset_open` | Open dataset |
 | `tmsl_dataset_open_by_identifier` | Open by numeric ID |
 | `tmsl_dataset_drop` | Drop dataset |
@@ -818,16 +818,19 @@ maturin develop --release  # Release build
 
 ### Sparse Mode (`index_continuous = 0`, default)
 
-- Index entries appended in write order
+- Index entries are sorted by timestamp; in-order writes append to the index.
 - No filler entries for missing timestamps
 - `write(ts)` with `ts < latest` and existing index entry → out-of-order rewrite
-- `write(ts)` with `ts < latest` and no index entry → **error**
+- `write(ts)` with `ts < latest` and no index entry → insert a missing point. The latest timestamp does not move backward; `append()` still rejects older timestamps.
+- **Typical workload:** occasional arrivals a short time late, near the write tail. Older inserts within retention can shift slots or split a full segment; benchmark sustained random historical writes separately.
+- Set `index_reserved_size` on the dataset config builder to override the 1024-byte sparse default. Explicit `0` disables the reserve, not backfill. Continuous mode defaults to `0` and requires it.
 - `write(ts)` with `ts == latest` → correction write (in-place modify if pending)
 
 ### Continuous Mode (`index_continuous = 1`)
 
 - Fixed `time_step = 1` (adjacent integers in your timestamp unit)
 - First real write sets `base_timestamp`
+- Historical `write()` can fill missing grid positions or replace records at or after `base_timestamp`, subject to retention. Writes before the base are rejected.
 - Missing timestamps within a materialized segment are filler entries
 - Large gaps: only the tail of the previous segment and head of the new segment are materialized; middle segments are NOT created (logical holes)
 - `write(ts)` fills the appropriate position, creating filler prefixes as needed

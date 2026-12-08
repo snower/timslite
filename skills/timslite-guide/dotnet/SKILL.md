@@ -116,6 +116,8 @@ ds.Append(1700000000L, new byte[] { 4, 5 });
 ds.Delete(1700000000L);
 ```
 
+Sparse `Write()` can insert missing older points within retention or replace records. The typical workload is occasional late arrivals within a short window near the write tail. `Append()` still rejects timestamps older than the latest. See [`IndexReservedSize`](api-reference.md#92-datasetconfig) for the create-time reserve.
+
 ### Querying Data with Range
 
 ```csharp

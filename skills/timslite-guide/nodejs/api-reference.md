@@ -129,14 +129,13 @@ Manually triggers background tasks (flush, idle-close, cache eviction, retention
 
 #### `dataset.write(ts: bigint, data: Uint8Array): void`
 
-Writes a record at timestamp `ts`.
+Writes a record at timestamp `ts`. In sparse mode, older timestamps can insert missing points (typically short delays near the write tail) or replace existing records, subject to retention.
 
 **Parameters**:
-- `ts`: Timestamp (must be `>= latest_written_timestamp`)
+- `ts`: Record timestamp
 - `data`: Record payload (max 4 MiB)
 
 **Errors**:
-- `InvalidData` if `ts < latest_written_timestamp`
 - `InvalidData` if `data.length > 4 MiB`
 - `DatasetClosed` if dataset is closed
 
@@ -509,6 +508,7 @@ Closes the journal consumer handle.
   compressLevel?: number,
   compressType?: 0 | 1,             // 0=deflate, 1=zstd
   indexContinuous?: boolean,        // false=sparse, true=continuous (default: false)
+  indexReservedSize?: number | bigint, // bytes: default 1024 sparse / 0 continuous; explicit 0 disables reserve only; continuous requires 0
   retentionWindow?: number | bigint, // 0=unlimited
   enableJournal?: boolean,          // default: false
 }

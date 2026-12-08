@@ -22,7 +22,7 @@ let ds = store.create_dataset("temp_sensor", "readings",
     0,                 // no retention
 )?;
 
-// Write sensor readings (timestamps must be monotonically increasing)
+// Write sensor readings in timestamp order on the common path.
 for i in 0..1000i64 {
     let data = format!("{{\"temp\": {:.1}, \"ts\": {}}}", 20.0 + i as f64 * 0.1, i).into_bytes();
     ds.write(i + 1, &data)?;
@@ -59,7 +59,7 @@ with timslite.Store.open("/data/sensors") as store:
 ```
 
 **Key points**:
-- Timestamps must be `>= latest_written_timestamp` in sparse mode
+- Use sparse `write()` for occasional late readings near the write tail (see Scenario 11).
 - `query()` is eager (loads all into memory); use `query_iter()` for large ranges
 - `read_latest()` is the only way to get the latest; `read(-1)` reads timestamp `-1`
 
@@ -101,7 +101,7 @@ assert_eq!(entries.len(), 3);  // only timestamps 1, 5, 100
 **When NOT to use continuous mode**:
 - Timestamps are event-driven and irregular
 - Timestamps have large random gaps (wastes index space on fillers)
-- You need out-of-order writes (continuous mode requires `ts >= latest`)
+- You expect occasional late arrivals near the write tail and want sparse indexing without a dense timestamp grid. Continuous `write()` can also fill historical grid positions, but uses different storage rules.
 
 ---
 
@@ -302,7 +302,7 @@ let old = ds.read(now - 800000)?;
 - `retention_window = 0` means no limit
 - Unit is the same as your timestamp unit (seconds, milliseconds, etc.)
 - `read(ts)` returns `None` for expired timestamps
-- Delete, out-of-order rewrite, and correction are refused on expired timestamps
+- Delete, historical backfill or rewrite, and correction are refused on expired timestamps
 - Reclaim only deletes entire expired segments (data and index may not reclaim synchronously)
 - `retention_check_hour` is UTC hour (0-23) for daily reclaim
 
@@ -459,30 +459,23 @@ ds.write(100, b"corrected_data")?;
 
 ---
 
-## Scenario 11: Out-of-Order Write (Sparse Mode Only)
+## Scenario 11: Out-of-Order Write in Sparse Mode
 
-**When**: In sparse mode, you need to rewrite a past timestamp that already has an index entry.
+**Typical workload**: A mostly ordered stream sometimes receives a record a short time late, near the write tail. Use `write()` to insert the missing timestamp or replace a record at an existing timestamp.
 
 ```rust
 let ds = /* ... */;
 
-ds.write(1, b"first")?;
-ds.write(2, b"second")?;
-ds.write(3, b"third")?;
+ds.write(100, b"first")?;
+ds.write(150, b"latest")?;
+ds.write(120, b"late")?; // Inserts a previously unwritten timestamp.
 
-// latest_written_timestamp = 3
-
-// Out-of-order write: timestamp < latest, but index entry exists
-ds.write(2, b"updated_second")?;  // rewrites timestamp 2
-
-// Reading returns the updated data
-assert_eq!(ds.read(2)?, Some((2, b"updated_second".to_vec())));
-
-// Out-of-order write to a timestamp with NO index entry → ERROR
-// ds.write(1, b"data")?;  // would fail if timestamp 1 didn't exist
+assert_eq!(ds.read(120)?, Some((120, b"late".to_vec())));
+assert_eq!(ds.read_latest()?, Some((150, b"latest".to_vec())));
+assert!(ds.append(120, b"more").is_err()); // Still older than latest.
 ```
 
-**In continuous mode**: Out-of-order writes are not supported. Timestamps must be `>= latest_written_timestamp`.
+`index_reserved_size` keeps index slots available for sparse backfill when rolling segments. The sparse default is 1024 bytes; explicit `0` disables the reserve, not backfill. Older inserts within retention can still succeed, but may shift more slots or split a segment. For sustained random historical writes, benchmark your timestamp distribution before relying on tail-write performance.
 
 ---
 

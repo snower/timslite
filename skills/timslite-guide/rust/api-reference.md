@@ -277,14 +277,14 @@ Returns a lazy iterator for data lengths in `[start_ts, end_ts]`.
 Writes a record to the dataset. Dispatch behavior depends on timestamp relative to `latest_written_timestamp`:
 - `timestamp > latest_written_timestamp`: Normal write (append)
 - `timestamp == latest_written_timestamp`: Correction write (in-place overwrite if uncompressed, else out-of-order)
-- `timestamp < latest_written_timestamp`: Out-of-order write (append + index update)
+- `timestamp < latest_written_timestamp`: Sparse `write` inserts a missing point or replaces an existing record, subject to retention, without advancing the latest timestamp. Typical late arrivals are close to the write tail. Continuous mode can backfill its timestamp grid at or after the base timestamp.
 
 **Parameters**:
-- `timestamp`: Record timestamp (must be > 0)
+- `timestamp`: Signed 64-bit record timestamp
 - `data`: Record data (max 4 MiB)
 
 **Errors**:
-- `InvalidData` if read-only, timestamp <= 0, or data > 4 MiB
+- `InvalidData` if the payload exceeds 4 MiB or a continuous-mode write targets a timestamp before the base timestamp
 - `SegmentFull` if segment cannot fit the record
 
 #### `DataSet::correct(&mut self, timestamp: i64, data: &[u8]) -> Result<()>`
@@ -572,6 +572,7 @@ let builder = DataSetConfigBuilder::new()
 - `index_segment_size(size: u64) -> Self`
 - `initial_data_segment_size(size: u64) -> Self`
 - `initial_index_segment_size(size: u64) -> Self`
+- `index_reserved_size(size: u64) -> Self`: Create-time sparse tail reserve in bytes. Defaults to 1024 in sparse mode or 0 in continuous mode. Explicit 0 disables the reserve, not backfill; continuous mode rejects nonzero values.
 - `compress_level(level: u8) -> Self` — 0-9 (clamped)
 - `compress_type(compress_type: u8) -> Self` — 0=zstd, 1=deflate
 - `index_continuous(value: u8) -> Self` — 0=sparse, 1=continuous (clamped)

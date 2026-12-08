@@ -23,7 +23,7 @@ let ds = store.create_dataset(
     0,                 // no retention
 )?;
 
-// Write sensor readings (timestamps must be monotonically increasing)
+// Write sensor readings in timestamp order on the common path.
 for i in 0..1000i64 {
     let data = format!("{{\"temp\": {:.1}, \"ts\": {}}}", 20.0 + i as f64 * 0.1, i).into_bytes();
     ds.write(i + 1, &data)?;
@@ -56,7 +56,7 @@ store.close()?;
 ```
 
 **Key points**:
-- Timestamps must be `>= latest_written_timestamp` in sparse mode
+- Sparse `write()` also accepts late readings within retention; the typical case is a short delay near the write tail.
 - `query()` is eager (loads all into memory); use `query_iter()` for large ranges
 - `read_latest()` is the only way to get the latest; `read(-1)` reads timestamp `-1`
 

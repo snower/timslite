@@ -190,7 +190,7 @@ StoreConfig config = StoreConfigBuilder.builder()
 
 #### `dataset.write(long timestamp, byte[] data) -> void`
 
-Writes a record at the given timestamp. If a record already exists at that timestamp, a correction is applied.
+Writes or replaces a record at the given timestamp. In sparse mode, `write` can also insert a missing older point, subject to retention; the typical workload is short delays near the write tail.
 
 **Parameters**:
 - `timestamp`: Signed 64-bit timestamp
@@ -199,7 +199,6 @@ Writes a record at the given timestamp. If a record already exists at that times
 **Errors**:
 - `InvalidDataException` if data exceeds 4 MiB
 - `ExpiredException` if timestamp falls outside retention window
-- `InvalidDataException` if timestamp < latest_written_timestamp (sparse mode)
 
 #### `dataset.append(long timestamp, byte[] data) -> void`
 
@@ -330,6 +329,7 @@ Use `DatasetConfigBuilder` to create a `DatasetConfig`:
 | `indexSegmentSize` | `long` | inherit | Max index segment file size |
 | `initialDataSegmentSize` | `long` | inherit | Initial data segment allocation |
 | `initialIndexSegmentSize` | `long` | inherit | Initial index segment allocation |
+| `indexReservedSize` | `long` | 1024 bytes sparse / 0 continuous | Sparse tail reserve. Explicit 0 disables the reserve, not backfill; continuous mode rejects nonzero values. |
 | `compressLevel` | `byte` | inherit | Compression level (0-9) |
 | `compressType` | `byte` | auto | Compression type (auto-selected if not set) |
 | `indexContinuous` | `byte` | 0 | Index mode: 0=sparse, 1=continuous |

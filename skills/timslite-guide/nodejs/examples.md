@@ -24,7 +24,7 @@ store.createDataset("temp_sensor", "readings", {
 
 const ds = store.openDataset("temp_sensor", "readings");
 
-// Write sensor readings (timestamps must be monotonically increasing)
+// Write sensor readings in timestamp order on the common path.
 for (let i = 0n; i < 1000n; i++) {
   const data = Buffer.from(JSON.stringify({ temp: 20.0 + Number(i) * 0.1, ts: Number(i) }));
   ds.write(i + 1n, data);
@@ -55,7 +55,7 @@ store.close();
 ```
 
 **Key points**:
-- Timestamps must be `>= latest_written_timestamp` in sparse mode
+- Sparse `write()` also accepts late readings within retention; the typical case is a short delay near the write tail.
 - `query()` returns a lazy iterator; use `queryAll()` for an eager array
 - `readLatest()` is the only way to get the latest; `read(-1n)` reads timestamp `-1`
 

@@ -25,7 +25,7 @@ try (Store store = Store.open("/data/sensors", config)) {
     store.createDataset("temp_sensor", "readings", options);
 
     try (Dataset ds = store.openDataset("temp_sensor", "readings")) {
-        // Write sensor readings (timestamps must be monotonically increasing)
+ // Write sensor readings in timestamp order on the common path.
         for (long i = 1; i <= 1000; i++) {
             String data = String.format("{\"temp\": %.1f, \"ts\": %d}", 20.0 + i * 0.1, i);
             ds.write(i, data.getBytes());
@@ -60,7 +60,7 @@ try (Store store = Store.open("/data/sensors", config)) {
 ```
 
 **Key points**:
-- Timestamps must be `>= latest_written_timestamp` in sparse mode
+- Sparse `write()` also accepts late readings within retention; the typical case is a short delay near the write tail.
 - `query()` is eager (loads all into memory); use `queryIter()` for large ranges
 - `readLatest()` is the only way to get the latest; `read(-1L)` reads timestamp `-1`
 
@@ -544,12 +544,13 @@ try {
                 System.out.println("Record too large");
             }
 
-            // Try to write out-of-order (sparse mode)
-            ds.write(100, "data_100".getBytes());
+            // Sparse write inserts a missing late point; append cannot target it.
+            ds.write(150, "data_150".getBytes());
+            ds.write(120, "data_120".getBytes());
             try {
-                ds.write(50, "data_50".getBytes());  // 50 < 100
+                ds.append(120, "more".getBytes());
             } catch (InvalidDataException e) {
-                System.out.println("Out-of-order write not allowed in sparse mode");
+                System.out.println("Cannot append at a timestamp older than the latest");
             }
         }
     }

@@ -67,8 +67,8 @@ with timslite.Store.open("/data/timslite") as store:
 ### Timestamps
 
 - All timestamps are `i64` values (Python `int`)
-- In sparse mode: timestamps must be `>= latest_written_timestamp`
-- In continuous mode: timestamps must be `>= latest_written_timestamp`
+- Sparse `write()` can insert missing older points or replace records. The typical workload is occasional late arrivals within a short window near the write tail.
+- Continuous `write()` can backfill at or after the first written timestamp. `append()` rejects timestamps older than the latest in both modes.
 - Use `read_latest()` to get the most recent record
 - Use `read(-1)` to read the record at timestamp `-1` (not the latest)
 
