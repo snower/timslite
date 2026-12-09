@@ -7,6 +7,7 @@ mod dataset;
 mod dictionary;
 mod exceptions;
 mod index_filter;
+mod index_struct;
 mod query;
 mod queue;
 mod store;
@@ -27,6 +28,7 @@ fn timslite(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<dataset::PyDataset>()?;
     m.add_class::<dictionary::PyDatasetDictionary>()?;
     m.add_class::<index_filter::PyCompiledIndexFilter>()?;
+    m.add_class::<index_struct::PyCompiledIndexStruct>()?;
     m.add_class::<query::PyQueryIterator>()?;
     m.add_class::<queue::PyDatasetQueue>()?;
     m.add_class::<queue::PyDatasetQueueConsumer>()?;

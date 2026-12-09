@@ -395,6 +395,8 @@ Returns a lazy iterator for query lengths.
 
 `Dataset.CompileIndexFilter(IReadOnlyDictionary<string, object?> indexFilter) -> CompiledIndexFilter` accepts a dictionary with nested dictionaries, sequences, and numeric operands. The filter is `IDisposable`; use `using` or call `Dispose()`. See [syntax and examples](../index-filter-query.md).
 
+`Dataset.CompileIndexStruct(string format)` returns an `IDisposable` codec. `Encode(IReadOnlyList<object>)` takes boxed CLR numeric primitives and returns `byte[]`; `Decode(byte[])` returns `object[]`. See [Compiled Index Layouts](../index-struct.md).
+
 Each method below takes `(long startTs, long endTs, CompiledIndexFilter indexFilter)`.
 
 | Method | Returns |

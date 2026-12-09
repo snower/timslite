@@ -281,6 +281,8 @@ Returns `DataSetInspectResult` with dataset metadata and runtime statistics.
 
 `ds.compile_index_filter(index_filter: dict) -> CompiledIndexFilter` accepts a dict with string keys and nested dicts, lists, and numeric operands. Reuse the returned object across queries. See [syntax and examples](../index-filter-query.md).
 
+`ds.compile_index_struct(format: str) -> CompiledIndexStruct` compiles a reusable layout. `encode(values)` accepts a list or tuple of `int` and `float` and returns `bytes`; `decode(index_data)` returns a list of native numbers. See [Compiled Index Layouts](../index-struct.md).
+
 Each method below takes `(start_ts: int, end_ts: int, index_filter: CompiledIndexFilter)`.
 
 | Method | Returns |

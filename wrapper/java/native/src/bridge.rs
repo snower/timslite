@@ -446,6 +446,106 @@ impl CompiledIndexFilterBridge {
     }
 }
 
+/// Bridge-side primitive carrier for one fixed-length index value.
+///
+/// Unsigned values are carried in the next wider signed type, except `u64`
+/// which travels as its signed bit pattern; floating point values travel as
+/// exact bit patterns. This keeps the full `u64` domain and float bit patterns
+/// intact across the FFI boundary. The Rust core still owns every conversion
+/// rule, so these variants are checked when lowered.
+#[derive(Debug, Clone)]
+pub enum IndexStructValue {
+    Int8 { value: i8 },
+    Uint8 { value: i16 },
+    Int16 { value: i16 },
+    Uint16 { value: i32 },
+    Int32 { value: i32 },
+    Uint32 { value: i64 },
+    Int64 { value: i64 },
+    Uint64 { value: i64 },
+    Float32 { value: i32 },
+    Float64 { value: i64 },
+}
+
+fn to_core_value(value: IndexStructValue) -> Result<timslite::IndexStructValue, TmslError> {
+    use timslite::IndexStructValue as Core;
+    Ok(match value {
+        IndexStructValue::Int8 { value } => Core::I8(value),
+        IndexStructValue::Uint8 { value } => {
+            Core::U8(u8::try_from(value).map_err(|_| TmslError::InvalidData {
+                message: format!("unsigned 8-bit value {value} is out of range"),
+            })?)
+        }
+        IndexStructValue::Int16 { value } => Core::I16(value),
+        IndexStructValue::Uint16 { value } => {
+            Core::U16(u16::try_from(value).map_err(|_| TmslError::InvalidData {
+                message: format!("unsigned 16-bit value {value} is out of range"),
+            })?)
+        }
+        IndexStructValue::Int32 { value } => Core::I32(value),
+        IndexStructValue::Uint32 { value } => {
+            Core::U32(u32::try_from(value).map_err(|_| TmslError::InvalidData {
+                message: format!("unsigned 32-bit value {value} is out of range"),
+            })?)
+        }
+        IndexStructValue::Int64 { value } => Core::I64(value),
+        IndexStructValue::Uint64 { value } => Core::U64(value as u64),
+        IndexStructValue::Float32 { value } => Core::F32(f32::from_bits(value as u32)),
+        IndexStructValue::Float64 { value } => Core::F64(f64::from_bits(value as u64)),
+    })
+}
+
+fn from_core_value(value: timslite::IndexStructValue) -> IndexStructValue {
+    use timslite::IndexStructValue as Core;
+    match value {
+        Core::I8(value) => IndexStructValue::Int8 { value },
+        Core::U8(value) => IndexStructValue::Uint8 {
+            value: i16::from(value),
+        },
+        Core::I16(value) => IndexStructValue::Int16 { value },
+        Core::U16(value) => IndexStructValue::Uint16 {
+            value: i32::from(value),
+        },
+        Core::I32(value) => IndexStructValue::Int32 { value },
+        Core::U32(value) => IndexStructValue::Uint32 {
+            value: i64::from(value),
+        },
+        Core::I64(value) => IndexStructValue::Int64 { value },
+        Core::U64(value) => IndexStructValue::Uint64 {
+            value: value as i64,
+        },
+        Core::F32(value) => IndexStructValue::Float32 {
+            value: value.to_bits() as i32,
+        },
+        Core::F64(value) => IndexStructValue::Float64 {
+            value: value.to_bits() as i64,
+        },
+    }
+}
+
+pub struct CompiledIndexStructBridge {
+    inner: timslite::CompiledIndexStruct,
+}
+
+impl CompiledIndexStructBridge {
+    pub fn new(inner: timslite::CompiledIndexStruct) -> Self {
+        Self { inner }
+    }
+
+    pub fn encode(&self, values: Vec<IndexStructValue>) -> Result<Vec<u8>, TmslError> {
+        let values = values
+            .into_iter()
+            .map(to_core_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(self.inner.encode(&values)?)
+    }
+
+    pub fn decode(&self, index_data: Vec<u8>) -> Result<Vec<IndexStructValue>, TmslError> {
+        let values = self.inner.decode(&index_data)?;
+        Ok(values.into_iter().map(from_core_value).collect())
+    }
+}
+
 pub struct DatasetDictionaryBridge {
     inner: timslite::DatasetDictionary,
 }
@@ -673,6 +773,14 @@ impl DatasetBridge {
         let document = timslite_index_filter_json::parse_index_filter(&json)?;
         let compiled = self.inner.compile_index_filter(&document)?;
         Ok(Arc::new(CompiledIndexFilterBridge::new(compiled)))
+    }
+
+    pub fn compile_index_struct(
+        &self,
+        format: String,
+    ) -> Result<Arc<CompiledIndexStructBridge>, TmslError> {
+        let compiled = self.inner.compile_index_struct(&format)?;
+        Ok(Arc::new(CompiledIndexStructBridge::new(compiled)))
     }
 
     pub fn query_with_index_filter(

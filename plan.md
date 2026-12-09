@@ -66,7 +66,7 @@
 | 54 | 索引过滤查询 wrapper | ✅ 完成 | [phase-54-wrapper-index-filter.md](docs/plan/phase-54-wrapper-index-filter.md) |
 | 55 | 过滤字段默认大端与时间戳取模 | ✅ 完成 | [phase-55-index-filter-timestamp-modulo.md](docs/plan/phase-55-index-filter-timestamp-modulo.md) |
 | 56 | Dataset Dictionary | ✅ Rust 核心完成 | [phase-56-dataset-dictionary.md](docs/plan/phase-56-dataset-dictionary.md) |
-| 57 | 定长索引数据编解码 | ✅ Rust 核心完成 | [phase-57-index-struct.md](docs/plan/phase-57-index-struct.md) |
+| 57 | 定长索引数据编解码 | ✅ 核心与各语言 wrapper 完成 | [phase-57-index-struct.md](docs/plan/phase-57-index-struct.md) |
 | 56 后续 | Dataset Dictionary 语言封装 | ✅ 完成 | [dataset-dictionary-wrappers.md](docs/plan/dataset-dictionary-wrappers.md) |
 | PY | Python Package (PyO3) | ✅ 完成 | [wrapper/python/plan.md](wrapper/python/plan.md) |
 | NODE | Node.js Package (Node-API) | ✅ 完成 | [wrapper/nodejs/plan.md](wrapper/nodejs/plan.md) |

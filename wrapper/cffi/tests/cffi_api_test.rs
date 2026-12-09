@@ -2437,3 +2437,958 @@ fn cffi_dictionary_read_only_snapshot_and_missing_dictionary() {
     close_dataset(ro_dataset, &mut err);
     assert_eq!(tmsl_store_close(ro_store, err.as_mut_ptr(), err.len()), 0);
 }
+
+// ─── Compiled index structs ────────────────────────────────────────────────
+
+fn sv(tag: u32, value: TmslIndexStructValueUnion) -> TmslIndexStructValue {
+    TmslIndexStructValue { tag, value }
+}
+
+fn sv_i32(value: i32) -> TmslIndexStructValue {
+    sv(
+        TMSL_INDEX_STRUCT_TAG_I32,
+        TmslIndexStructValueUnion { i32: value },
+    )
+}
+
+fn sv_i64(value: i64) -> TmslIndexStructValue {
+    sv(
+        TMSL_INDEX_STRUCT_TAG_I64,
+        TmslIndexStructValueUnion { i64: value },
+    )
+}
+
+fn sv_u64(value: u64) -> TmslIndexStructValue {
+    sv(
+        TMSL_INDEX_STRUCT_TAG_U64,
+        TmslIndexStructValueUnion { u64: value },
+    )
+}
+
+fn sv_f32(value: f32) -> TmslIndexStructValue {
+    sv(
+        TMSL_INDEX_STRUCT_TAG_F32,
+        TmslIndexStructValueUnion { f32: value },
+    )
+}
+
+fn sv_f64(value: f64) -> TmslIndexStructValue {
+    sv(
+        TMSL_INDEX_STRUCT_TAG_F64,
+        TmslIndexStructValueUnion { f64: value },
+    )
+}
+
+unsafe fn compile_struct(
+    dataset: *mut c_void,
+    format: &[u8],
+    err: &mut [c_char],
+) -> *mut c_void {
+    tmsl_dataset_compile_index_struct(
+        dataset,
+        format.as_ptr().cast::<c_char>(),
+        format.len(),
+        err.as_mut_ptr(),
+        err.len(),
+    )
+}
+
+unsafe fn encode_struct(
+    compiled: *mut c_void,
+    values: &[TmslIndexStructValue],
+    err: &mut [c_char],
+) -> Vec<u8> {
+    let mut out: *mut c_uchar = ptr::null_mut();
+    let mut out_len = 0usize;
+    assert_eq!(
+        tmsl_compiled_index_struct_encode(
+            compiled,
+            values.as_ptr(),
+            values.len(),
+            &mut out,
+            &mut out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "encode failed: {}",
+        error_text(err)
+    );
+    let bytes = if out_len == 0 {
+        Vec::new()
+    } else {
+        std::slice::from_raw_parts(out, out_len).to_vec()
+    };
+    tmsl_data_free(out.cast::<c_void>());
+    bytes
+}
+
+unsafe fn decode_struct(
+    compiled: *mut c_void,
+    index_data: &[u8],
+    err: &mut [c_char],
+) -> Vec<TmslIndexStructValue> {
+    let mut out: *mut TmslIndexStructValue = ptr::null_mut();
+    let mut count = 0usize;
+    assert_eq!(
+        tmsl_compiled_index_struct_decode(
+            compiled,
+            index_data.as_ptr(),
+            index_data.len(),
+            &mut out,
+            &mut count,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "decode failed: {}",
+        error_text(err)
+    );
+    let values = if count == 0 {
+        Vec::new()
+    } else {
+        std::slice::from_raw_parts(out, count).to_vec()
+    };
+    tmsl_index_struct_values_free(out, count);
+    values
+}
+
+#[test]
+fn cffi_compiled_index_struct_big_endian_roundtrip_detached() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let config = index_filter_config(10);
+    let dataset = create_dataset(
+        store,
+        &kind,
+        "index-struct-be",
+        &config,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+
+    let compiled = unsafe { compile_struct(dataset, b">HBI", &mut err) };
+    assert!(!compiled.is_null(), "compile failed: {}", error_text(&err));
+
+    let values = [sv_i32(42), sv_i32(7), sv_u64(1000)];
+    let bytes = unsafe { encode_struct(compiled, &values, &mut err) };
+    assert_eq!(
+        bytes,
+        vec![0x00, 0x2a, 0x07, 0x00, 0x00, 0x03, 0xe8, 0x00, 0x00, 0x00]
+    );
+
+    // The compiled handle is independent of the dataset handle.
+    close_dataset(dataset, &mut err);
+
+    let decoded = unsafe { decode_struct(compiled, &bytes, &mut err) };
+    assert_eq!(decoded.len(), 3);
+    assert_eq!(decoded[0].tag, TMSL_INDEX_STRUCT_TAG_U16);
+    assert_eq!(unsafe { decoded[0].value.u16 }, 42);
+    assert_eq!(decoded[1].tag, TMSL_INDEX_STRUCT_TAG_U8);
+    assert_eq!(unsafe { decoded[1].value.u8 }, 7);
+    assert_eq!(decoded[2].tag, TMSL_INDEX_STRUCT_TAG_U32);
+    assert_eq!(unsafe { decoded[2].value.u32 }, 1000);
+
+    // Still usable after the dataset closed, and re-encoding is stable.
+    let again = unsafe { encode_struct(compiled, &values, &mut err) };
+    assert_eq!(again, bytes);
+
+    tmsl_compiled_index_struct_free(compiled);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}
+
+#[test]
+fn cffi_compiled_index_struct_little_endian_and_nonzero_tail() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let config = index_filter_config(10);
+    let dataset = create_dataset(
+        store,
+        &kind,
+        "index-struct-le",
+        &config,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+
+    let compiled = unsafe { compile_struct(dataset, b"<HBI", &mut err) };
+    assert!(!compiled.is_null(), "compile failed: {}", error_text(&err));
+
+    let values = [sv_i32(42), sv_i32(7), sv_u64(1000)];
+    let bytes = unsafe { encode_struct(compiled, &values, &mut err) };
+    assert_eq!(
+        bytes,
+        vec![0x2a, 0x00, 0x07, 0xe8, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00]
+    );
+
+    // Undeclared tail bytes are ignored by decode even when nonzero.
+    let mut tailed = bytes.clone();
+    tailed[7] = 0xaa;
+    tailed[8] = 0xbb;
+    tailed[9] = 0xcc;
+    let decoded = unsafe { decode_struct(compiled, &tailed, &mut err) };
+    assert_eq!(decoded.len(), 3);
+    assert_eq!(unsafe { decoded[0].value.u16 }, 42);
+    assert_eq!(unsafe { decoded[1].value.u8 }, 7);
+    assert_eq!(unsafe { decoded[2].value.u32 }, 1000);
+
+    // Re-encoding zero-fills the undeclared tail.
+    let reencoded = unsafe { encode_struct(compiled, &values, &mut err) };
+    assert_eq!(reencoded, bytes);
+
+    tmsl_compiled_index_struct_free(compiled);
+    close_dataset(dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}
+
+#[test]
+fn cffi_compiled_index_struct_integer_and_float_boundaries() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let config = index_filter_config(16);
+    let dataset = create_dataset(
+        store,
+        &kind,
+        "index-struct-range",
+        &config,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+
+    let compiled = unsafe { compile_struct(dataset, b"qQ", &mut err) };
+    assert!(!compiled.is_null(), "compile failed: {}", error_text(&err));
+    let values = [sv_i64(i64::MIN), sv_u64(u64::MAX)];
+    let bytes = unsafe { encode_struct(compiled, &values, &mut err) };
+    let decoded = unsafe { decode_struct(compiled, &bytes, &mut err) };
+    assert_eq!(decoded[0].tag, TMSL_INDEX_STRUCT_TAG_I64);
+    assert_eq!(unsafe { decoded[0].value.i64 }, i64::MIN);
+    assert_eq!(decoded[1].tag, TMSL_INDEX_STRUCT_TAG_U64);
+    assert_eq!(unsafe { decoded[1].value.u64 }, u64::MAX);
+    tmsl_compiled_index_struct_free(compiled);
+
+    // f: F64 1.5 is exact, F64 0.1 is not; negative zero keeps its bits.
+    let narrow = unsafe { compile_struct(dataset, b"f", &mut err) };
+    assert!(!narrow.is_null(), "compile failed: {}", error_text(&err));
+    let one_and_half = unsafe { encode_struct(narrow, &[sv_f64(1.5)], &mut err) };
+    let mut expected_half = 1.5f32.to_bits().to_be_bytes().to_vec();
+    expected_half.resize(16, 0);
+    assert_eq!(one_and_half, expected_half);
+
+    let neg_zero = unsafe { encode_struct(narrow, &[sv_f32(-0.0)], &mut err) };
+    let mut expected_neg_zero = (-0.0f32).to_bits().to_be_bytes().to_vec();
+    expected_neg_zero.resize(16, 0);
+    assert_eq!(neg_zero, expected_neg_zero);
+    let decoded_neg_zero = unsafe { decode_struct(narrow, &neg_zero, &mut err) };
+    assert_eq!(
+        unsafe { decoded_neg_zero[0].value.f32 }.to_bits(),
+        (-0.0f32).to_bits()
+    );
+
+    let mut out: *mut c_uchar = 0xdead_beef as *mut c_uchar;
+    let mut out_len = 99usize;
+    assert_eq!(
+        tmsl_compiled_index_struct_encode(
+            narrow,
+            [sv_f64(0.1)].as_ptr(),
+            1,
+            &mut out,
+            &mut out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1,
+        "inexact f64->f must fail"
+    );
+    assert_eq!(out, 0xdead_beef as *mut c_uchar, "no partial output");
+    assert_eq!(out_len, 99, "no partial length");
+    tmsl_compiled_index_struct_free(narrow);
+
+    // Out-of-range integer conversion fails without publishing output.
+    let byte_layout = unsafe { compile_struct(dataset, b"B", &mut err) };
+    assert!(!byte_layout.is_null(), "compile failed: {}", error_text(&err));
+    out = 0xdead_beef as *mut c_uchar;
+    out_len = 11;
+    assert_eq!(
+        tmsl_compiled_index_struct_encode(
+            byte_layout,
+            [sv_i64(300)].as_ptr(),
+            1,
+            &mut out,
+            &mut out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1,
+        "integer 300 must not fit in u8"
+    );
+    assert_eq!(out, 0xdead_beef as *mut c_uchar, "no partial output");
+    assert_eq!(out_len, 11, "no partial length");
+    tmsl_compiled_index_struct_free(byte_layout);
+
+    close_dataset(dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}
+
+#[test]
+fn cffi_compiled_index_struct_encode_write_filter_read_decode() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let config = index_filter_config(10);
+    let dataset = create_dataset(
+        store,
+        &kind,
+        "index-struct-integration",
+        &config,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+
+    let compiled = unsafe { compile_struct(dataset, b">HBI", &mut err) };
+    assert!(!compiled.is_null(), "compile failed: {}", error_text(&err));
+    let encoded =
+        unsafe { encode_struct(compiled, &[sv_i32(42), sv_i32(7), sv_u64(1000)], &mut err) };
+    assert_eq!(
+        encoded,
+        vec![0x00, 0x2a, 0x07, 0x00, 0x00, 0x03, 0xe8, 0x00, 0x00, 0x00]
+    );
+    write_indexed(dataset, 100, b"a", &encoded, &mut err);
+    write_indexed(
+        dataset,
+        101,
+        b"b",
+        &[0x00, 0x01, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00],
+        &mut err,
+    );
+
+    let json = br#"{"H0":42,"B2":7,"I3":1000}"#;
+    let filter = unsafe { compile_json(dataset, json, &mut err) };
+    assert!(
+        !filter.is_null(),
+        "filter compile failed: {}",
+        error_text(&err)
+    );
+
+    let mut bitmap: *mut c_uchar = ptr::null_mut();
+    let mut bitmap_len = 0usize;
+    assert_eq!(
+        tmsl_dataset_query_exist_with_index_filter(
+            dataset,
+            100,
+            102,
+            filter,
+            &mut bitmap,
+            &mut bitmap_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "filter query failed: {}",
+        error_text(&err)
+    );
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(bitmap, bitmap_len) },
+        &[0b1]
+    );
+    tmsl_data_free(bitmap.cast::<c_void>());
+    tmsl_compiled_index_filter_free(filter);
+
+    let mut ts = 0i64;
+    let mut data: *mut c_uchar = ptr::null_mut();
+    let mut data_len = 0usize;
+    let mut index_data: *mut c_uchar = ptr::null_mut();
+    let mut index_len = 0usize;
+    assert_eq!(
+        tmsl_dataset_read_with_index_data(
+            dataset,
+            100,
+            &mut ts,
+            &mut data,
+            &mut data_len,
+            &mut index_data,
+            &mut index_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "read failed: {}",
+        error_text(&err)
+    );
+    let read_bytes = unsafe { std::slice::from_raw_parts(index_data, index_len) }.to_vec();
+    tmsl_data_free(data.cast::<c_void>());
+    tmsl_data_free(index_data.cast::<c_void>());
+
+    let decoded = unsafe { decode_struct(compiled, &read_bytes, &mut err) };
+    assert_eq!(decoded.len(), 3);
+    assert_eq!(decoded[0].tag, TMSL_INDEX_STRUCT_TAG_U16);
+    assert_eq!(unsafe { decoded[0].value.u16 }, 42);
+    assert_eq!(decoded[1].tag, TMSL_INDEX_STRUCT_TAG_U8);
+    assert_eq!(unsafe { decoded[1].value.u8 }, 7);
+    assert_eq!(decoded[2].tag, TMSL_INDEX_STRUCT_TAG_U32);
+    assert_eq!(unsafe { decoded[2].value.u32 }, 1000);
+
+    tmsl_compiled_index_struct_free(compiled);
+    close_dataset(dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}
+
+#[test]
+fn cffi_compiled_index_struct_rejects_bad_input_without_partial_output() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let config = index_filter_config(2);
+    let dataset = create_dataset(
+        store,
+        &kind,
+        "index-struct-bad",
+        &config,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+
+    let compiled = unsafe { compile_struct(dataset, b"H", &mut err) };
+    assert!(!compiled.is_null(), "compile failed: {}", error_text(&err));
+
+    // Unknown tag is rejected before the union is read.
+    let bad_tag = TmslIndexStructValue {
+        tag: 99,
+        value: TmslIndexStructValueUnion { u64: 0 },
+    };
+    let mut out: *mut c_uchar = 0xdead_beef as *mut c_uchar;
+    let mut out_len = 77usize;
+    assert_eq!(
+        tmsl_compiled_index_struct_encode(
+            compiled,
+            &bad_tag,
+            1,
+            &mut out,
+            &mut out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(out, 0xdead_beef as *mut c_uchar, "no partial output");
+    assert_eq!(out_len, 77, "no partial length");
+
+    // NULL values with a nonzero count is rejected.
+    assert_eq!(
+        tmsl_compiled_index_struct_encode(
+            compiled,
+            ptr::null(),
+            1,
+            &mut out,
+            &mut out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(out, 0xdead_beef as *mut c_uchar);
+
+    // Wrong value count is rejected.
+    let two = [sv_i32(1), sv_i32(2)];
+    assert_eq!(
+        tmsl_compiled_index_struct_encode(
+            compiled,
+            two.as_ptr(),
+            2,
+            &mut out,
+            &mut out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(out, 0xdead_beef as *mut c_uchar);
+
+    // Wrong encoded length is rejected and no values are published.
+    let mut values_out: *mut TmslIndexStructValue = 0xdead_beef as *mut TmslIndexStructValue;
+    let mut count_out = 55usize;
+    assert_eq!(
+        tmsl_compiled_index_struct_decode(
+            compiled,
+            [0u8; 1].as_ptr(),
+            1,
+            &mut values_out,
+            &mut count_out,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(
+        values_out, 0xdead_beef as *mut TmslIndexStructValue,
+        "no partial values"
+    );
+    assert_eq!(count_out, 55, "no partial count");
+
+    // NULL output slots are rejected even for valid input.
+    assert_eq!(
+        tmsl_compiled_index_struct_encode(
+            compiled,
+            [sv_i32(7)].as_ptr(),
+            1,
+            ptr::null_mut(),
+            &mut out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(
+        tmsl_compiled_index_struct_decode(
+            compiled,
+            [0u8, 7].as_ptr(),
+            2,
+            ptr::null_mut(),
+            &mut count_out,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+
+    // Wrong output length pointer.
+    assert_eq!(
+        tmsl_compiled_index_struct_encode(
+            compiled,
+            [sv_i32(7)].as_ptr(),
+            1,
+            &mut out,
+            ptr::null_mut(),
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+
+    tmsl_compiled_index_struct_free(compiled);
+    close_dataset(dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}
+
+#[test]
+fn cffi_compiled_index_struct_null_and_zero_width_combinations() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let config = index_filter_config(10);
+    let dataset = create_dataset(
+        store,
+        &kind,
+        "index-struct-empty",
+        &config,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+
+    // Empty format is a valid zero-field layout; NULL format + 0 is accepted.
+    let empty = tmsl_dataset_compile_index_struct(
+        dataset,
+        ptr::null(),
+        0,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert!(!empty.is_null(), "empty compile failed: {}", error_text(&err));
+
+    // Zero values encodes to index_data_size zero bytes.
+    let mut out: *mut c_uchar = ptr::null_mut();
+    let mut out_len = 0usize;
+    assert_eq!(
+        tmsl_compiled_index_struct_encode(
+            empty,
+            ptr::null(),
+            0,
+            &mut out,
+            &mut out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "empty encode failed: {}",
+        error_text(&err)
+    );
+    assert_eq!(out_len, 10);
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(out, out_len) },
+        &[0u8; 10]
+    );
+    tmsl_data_free(out.cast::<c_void>());
+
+    // Decode returns no values for a zero-field layout.
+    let mut values_out: *mut TmslIndexStructValue = 0xdead_beef as *mut TmslIndexStructValue;
+    let mut count_out = 9usize;
+    assert_eq!(
+        tmsl_compiled_index_struct_decode(
+            empty,
+            [0u8; 10].as_ptr(),
+            10,
+            &mut values_out,
+            &mut count_out,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0
+    );
+    assert!(values_out.is_null(), "zero-field decode publishes NULL");
+    assert_eq!(count_out, 0);
+    tmsl_compiled_index_struct_free(empty);
+
+    // NULL format with a nonzero length is rejected.
+    assert!(tmsl_dataset_compile_index_struct(
+        dataset,
+        ptr::null(),
+        1,
+        err.as_mut_ptr(),
+        err.len()
+    )
+    .is_null());
+
+    // Zero-width dataset: empty layout encodes/decodes empty buffers.
+    let zero_config = index_filter_config(0);
+    let zero_dataset = create_dataset(
+        store,
+        &kind,
+        "index-struct-zero-width",
+        &zero_config,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(
+        !zero_dataset.is_null(),
+        "create zero width failed: {}",
+        error_text(&err)
+    );
+    let zero_compiled = unsafe { compile_struct(zero_dataset, b"", &mut err) };
+    assert!(
+        !zero_compiled.is_null(),
+        "zero width compile failed: {}",
+        error_text(&err)
+    );
+    out = 0xdead_beef as *mut c_uchar;
+    out_len = 3;
+    assert_eq!(
+        tmsl_compiled_index_struct_encode(
+            zero_compiled,
+            ptr::null(),
+            0,
+            &mut out,
+            &mut out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0
+    );
+    assert!(out.is_null(), "zero-width encode publishes NULL");
+    assert_eq!(out_len, 0);
+
+    values_out = 0xdead_beef as *mut TmslIndexStructValue;
+    count_out = 3;
+    assert_eq!(
+        tmsl_compiled_index_struct_decode(
+            zero_compiled,
+            ptr::null(),
+            0,
+            &mut values_out,
+            &mut count_out,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0
+    );
+    assert!(values_out.is_null());
+    assert_eq!(count_out, 0);
+
+    tmsl_compiled_index_struct_free(zero_compiled);
+
+    // Free helpers accept NULL safely.
+    tmsl_compiled_index_struct_free(ptr::null_mut());
+    tmsl_index_struct_values_free(ptr::null_mut(), 0);
+
+    close_dataset(zero_dataset, &mut err);
+    close_dataset(dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}
+
+#[test]
+fn cffi_compiled_index_struct_rejects_invalid_format() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let config = index_filter_config(4);
+    let dataset = create_dataset(
+        store,
+        &kind,
+        "index-struct-format",
+        &config,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+
+    for format in [
+        b"T".as_slice(),
+        b"HBI".as_slice(),
+        b">".as_slice(),
+        b"Z".as_slice(),
+    ] {
+        let compiled = unsafe { compile_struct(dataset, format, &mut err) };
+        assert!(
+            compiled.is_null(),
+            "format {:?} should be rejected",
+            String::from_utf8_lossy(format)
+        );
+    }
+
+    close_dataset(dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}
+
+#[repr(align(8))]
+struct AlignedStructBytes([u8; 128]);
+
+#[test]
+fn cffi_compiled_index_struct_rejects_misaligned_and_oversized_inputs() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let config = index_filter_config(2);
+    let dataset = create_dataset(
+        store,
+        &kind,
+        "index-struct-guards",
+        &config,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+    let compiled = unsafe { compile_struct(dataset, b"H", &mut err) };
+    assert!(!compiled.is_null(), "compile failed: {}", error_text(&err));
+
+    // Misaligned values pointer is rejected before any slice is formed.
+    let storage = AlignedStructBytes([0u8; 128]);
+    let misaligned_values = unsafe { storage.0.as_ptr().add(1) } as *const TmslIndexStructValue;
+    let mut out: *mut c_uchar = 0xdead_beef as *mut c_uchar;
+    let mut out_len = 31usize;
+    assert_eq!(
+        tmsl_compiled_index_struct_encode(
+            compiled,
+            misaligned_values,
+            1,
+            &mut out,
+            &mut out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1,
+        "misaligned values must be rejected"
+    );
+    assert_eq!(out, 0xdead_beef as *mut c_uchar, "no partial output");
+    assert_eq!(out_len, 31, "no partial length");
+
+    // Oversized value count is rejected without touching the pointer range.
+    let aligned = [sv_u64(0)];
+    assert_eq!(
+        tmsl_compiled_index_struct_encode(
+            compiled,
+            aligned.as_ptr(),
+            usize::MAX,
+            &mut out,
+            &mut out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1,
+        "oversized value count must be rejected"
+    );
+    assert_eq!(out, 0xdead_beef as *mut c_uchar, "no partial output");
+    assert_eq!(out_len, 31, "no partial length");
+
+    // Oversized existing byte length is rejected before slice creation.
+    let mut values_out: *mut TmslIndexStructValue = 0xdead_beef as *mut TmslIndexStructValue;
+    let mut count_out = 44usize;
+    let bytes = [0u8; 2];
+    assert_eq!(
+        tmsl_compiled_index_struct_decode(
+            compiled,
+            bytes.as_ptr(),
+            usize::MAX,
+            &mut values_out,
+            &mut count_out,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1,
+        "oversized byte length must be rejected"
+    );
+    assert_eq!(
+        values_out, 0xdead_beef as *mut TmslIndexStructValue,
+        "no partial values"
+    );
+    assert_eq!(count_out, 44, "no partial count");
+
+    // Misaligned output slots are rejected before any write through them.
+    let one = [sv_i32(7)];
+    let mut slot_storage = AlignedStructBytes([0u8; 128]);
+    let misaligned_out = unsafe { slot_storage.0.as_mut_ptr().add(1) } as *mut *mut c_uchar;
+    assert_eq!(
+        tmsl_compiled_index_struct_encode(
+            compiled,
+            one.as_ptr(),
+            1,
+            misaligned_out,
+            &mut out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1,
+        "misaligned out_data slot must be rejected"
+    );
+    let misaligned_out_len = unsafe { slot_storage.0.as_mut_ptr().add(1) } as *mut usize;
+    assert_eq!(
+        tmsl_compiled_index_struct_encode(
+            compiled,
+            one.as_ptr(),
+            1,
+            &mut out,
+            misaligned_out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1,
+        "misaligned out_data_len slot must be rejected"
+    );
+
+    let mut aligned_values_out: *mut TmslIndexStructValue = ptr::null_mut();
+    let mut count2 = 5usize;
+    let misaligned_values_out =
+        unsafe { slot_storage.0.as_mut_ptr().add(1) } as *mut *mut TmslIndexStructValue;
+    assert_eq!(
+        tmsl_compiled_index_struct_decode(
+            compiled,
+            bytes.as_ptr(),
+            2,
+            misaligned_values_out,
+            &mut count2,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1,
+        "misaligned out_values slot must be rejected"
+    );
+    let misaligned_count = unsafe { slot_storage.0.as_mut_ptr().add(1) } as *mut usize;
+    assert_eq!(
+        tmsl_compiled_index_struct_decode(
+            compiled,
+            bytes.as_ptr(),
+            2,
+            &mut aligned_values_out,
+            misaligned_count,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1,
+        "misaligned out_count slot must be rejected"
+    );
+    assert_eq!(count2, 5, "no partial count");
+
+    tmsl_compiled_index_struct_free(compiled);
+    close_dataset(dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}
+
+#[test]
+fn cffi_compiled_index_struct_rejects_overlapping_output_slots() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let config = index_filter_config(2);
+    let dataset = create_dataset(
+        store,
+        &kind,
+        "index-struct-overlap",
+        &config,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+    let compiled = unsafe { compile_struct(dataset, b"H", &mut err) };
+    assert!(!compiled.is_null(), "compile failed: {}", error_text(&err));
+
+    let one = [sv_i32(7)];
+
+    // Same address for out_data and out_data_len is rejected before allocation.
+    let mut out_storage = AlignedStructBytes([0x5a; 128]);
+    let before_out = out_storage.0;
+    let same_out = out_storage.0.as_mut_ptr();
+    let out_data = same_out as *mut *mut c_uchar;
+    let out_data_len = same_out as *mut usize;
+    assert_eq!(
+        tmsl_compiled_index_struct_encode(
+            compiled,
+            one.as_ptr(),
+            1,
+            out_data,
+            out_data_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1,
+        "overlapping encode output slots must be rejected"
+    );
+    assert_eq!(
+        out_storage.0, before_out,
+        "overlapping encode leaves storage untouched"
+    );
+
+    // Same address for out_values and out_count is rejected before publishing.
+    let mut values_storage = AlignedStructBytes([0x5a; 128]);
+    let before_values = values_storage.0;
+    let same_values = values_storage.0.as_mut_ptr();
+    let out_values = same_values as *mut *mut TmslIndexStructValue;
+    let out_count = same_values as *mut usize;
+    let bytes = [0u8; 2];
+    assert_eq!(
+        tmsl_compiled_index_struct_decode(
+            compiled,
+            bytes.as_ptr(),
+            2,
+            out_values,
+            out_count,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1,
+        "overlapping decode output slots must be rejected"
+    );
+    assert_eq!(
+        values_storage.0, before_values,
+        "overlapping decode leaves storage untouched"
+    );
+
+    // Adjacent slots are allowed: encode the one value and observe both slots.
+    let mut adjacent_storage = AlignedStructBytes([0u8; 128]);
+    let base = adjacent_storage.0.as_mut_ptr();
+    let adjacent_out_data = base as *mut *mut c_uchar;
+    let adjacent_out_len = unsafe { base.add(8) } as *mut usize;
+    assert_eq!(
+        tmsl_compiled_index_struct_encode(
+            compiled,
+            one.as_ptr(),
+            1,
+            adjacent_out_data,
+            adjacent_out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "adjacent output slots must succeed: {}",
+        error_text(&err)
+    );
+    let encoded_ptr = unsafe { *adjacent_out_data };
+    let encoded_len = unsafe { *adjacent_out_len };
+    assert_eq!(encoded_len, 2);
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(encoded_ptr, encoded_len) },
+        &[0x00, 0x07]
+    );
+    tmsl_data_free(encoded_ptr.cast::<c_void>());
+
+    tmsl_compiled_index_struct_free(compiled);
+    close_dataset(dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}

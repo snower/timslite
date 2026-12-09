@@ -1,12 +1,12 @@
 # 定长索引数据编解码架构
 
-状态：Rust 核心已实现，未扩展至各语言 wrapper。
+状态：Rust 核心及 C、Python、Node.js、Java、.NET wrapper 已实现；使用示例见 [Compiled Index Layouts](../../skills/timslite-guide/index-struct.md)。
 
 ## 1. 目标与边界
 
 `CompiledIndexStruct` 把一串定长数值字段与 dataset 的 `index_data_size` 绑定。调用方编译布局一次，写入前将数值编码为完整的 `index_data`，读取后按同一布局解码。它与 [索引过滤查询](index-filter-query.md) 共用字段类型和字节序约定，但用途不同：布局描述如何读写字节，`CompiledIndexFilter` 描述哪些记录匹配。
 
-首期设计面向 Rust。它不改变磁盘格式、写入与读取签名、查询语义或 wrapper 接口。不持久化格式字符串，也不自动推断或迁移已有记录的布局。应用负责为同一批数据使用一致的布局；两个布局即使总长度相同，也不一定兼容。
+核心实现面向 Rust；wrapper 通过独立的编译和编解码接口复用它，不改变磁盘格式、写入与读取签名或查询语义。不持久化格式字符串，也不自动推断或迁移已有记录的布局。应用负责为同一批数据使用一致的布局；两个布局即使总长度相同，也不一定兼容。
 
 ## 2. 公开 API
 

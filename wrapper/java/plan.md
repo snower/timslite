@@ -21,8 +21,9 @@
 | JAVA-9 | Maven/CI/native 发布准备 | ✅ 完成 | Maven Central config, CI workflows, all-platform JAR |
 | JAVA-10 | 跨层文档同步 | ✅ 完成 | root README/design/plan, wrapper design/plan updates |
 | JAVA-11 | Index filter 查询 | ✅ 完成 | `compileIndexFilter` + 5 filtered queries, 123 tests |
+| JAVA-12 | Index struct codec | ✅ 完成 | `compileIndexStruct` + detached `CompiledIndexStruct`, `IndexStructTest` |
 
-当前所有阶段已完成。114 Java tests pass，所有验证检查通过。
+当前所有阶段已完成。`IndexStructTest` 覆盖 boxed/BigInteger 映射、字节序、生命周期与错误路径；完整测试集由发布流程统一运行。
 
 ---
 

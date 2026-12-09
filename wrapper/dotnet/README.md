@@ -146,6 +146,41 @@ the native limit are rejected before compilation. A `CompiledIndexFilter` is
 bound to its dataset's `IndexDataSize`; reusing it against a dataset with a
 different width fails with `InvalidData`.
 
+## Index Struct Codec
+
+Compile a fixed-length index layout once, then encode native values into the
+exact index bytes a write expects and decode bytes read back into typed values:
+
+```csharp
+using Timslite;
+
+using var store = Store.Open("/path/to/data");
+store.CreateDataset("indexed", "struct", new CreateDatasetOptions
+{
+    Config = new DatasetConfig { IndexDataSize = 10 },
+});
+
+using var ds = store.OpenDataset("indexed", "struct");
+using var codec = ds.CompileIndexStruct(">HBI"); // big-endian u16, u8, u32
+
+byte[] indexData = codec.Encode(new object[] { 42, 7, 1000 });
+// 00 2a 07 00 00 03 e8 00 00 00 (tail zero-filled to IndexDataSize)
+
+ds.WriteWithIndexData(100, new byte[] { 0x01 }, indexData);
+
+var record = ds.ReadWithIndexData(100)!;
+object[] values = codec.Decode(record.IndexData);
+// values[0] is ushort 42, values[1] is byte 7, values[2] is uint 1000
+```
+
+Encode accepts only the eight integral CLR primitives plus `float` and
+`double`; booleans, decimals, enums, strings, nulls and other objects are
+rejected. Decode boxes the exact stored primitive (`sbyte`, `byte`, `short`,
+`ushort`, `int`, `uint`, `long`, `ulong`, `float`, `double`). The full
+`long`/`ulong` range is preserved, and lossy integer or float narrowing is
+rejected. A `CompiledIndexStruct` is detached from the dataset, so it keeps
+working after the dataset is closed; dispose it to release the native layout.
+
 ## Queue Example
 
 ```csharp

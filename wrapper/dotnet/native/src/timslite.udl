@@ -171,6 +171,20 @@ dictionary QueueConsumerInspectResult {
     QueueConsumerState state;
 };
 
+[Enum]
+interface IndexStructValue {
+    I8(i8 value);
+    U8(u8 value);
+    I16(i16 value);
+    U16(u16 value);
+    I32(i32 value);
+    U32(u32 value);
+    I64(i64 value);
+    U64(u64 value);
+    F32(u32 bits);
+    F64(u64 bits);
+};
+
 interface StoreBridge {
     [Throws=TmslError, Name=open]
     constructor(string path, StoreConfig config);
@@ -259,6 +273,8 @@ interface DatasetBridge {
     [Throws=TmslError]
     CompiledIndexFilterBridge compile_index_filter(string json);
     [Throws=TmslError]
+    CompiledIndexStructBridge compile_index_struct(string format);
+    [Throws=TmslError]
     sequence<Record> query_with_index_filter(i64 start_ts, i64 end_ts, CompiledIndexFilterBridge index_filter);
     [Throws=TmslError]
     sequence<u8> query_exist_with_index_filter(i64 start_ts, i64 end_ts, CompiledIndexFilterBridge index_filter);
@@ -280,6 +296,13 @@ interface DatasetDictionaryBridge {
 };
 
 interface CompiledIndexFilterBridge {
+};
+
+interface CompiledIndexStructBridge {
+    [Throws=TmslError]
+    sequence<u8> encode(sequence<IndexStructValue> values);
+    [Throws=TmslError]
+    sequence<IndexStructValue> decode(sequence<u8> index_data);
 };
 
 interface QueryIteratorBridge {

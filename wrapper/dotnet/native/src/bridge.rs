@@ -707,6 +707,82 @@ impl CompiledIndexFilterBridge {
     }
 }
 
+/// One typed value crossing the UniFFI boundary for a compiled index struct.
+///
+/// Floating values carry raw IEEE bits as `u32`/`u64`, so exact payloads cross
+/// the bridge without JSON. The high-level wrapper rejects unsupported boxed
+/// CLR values before they reach this type.
+#[derive(Debug, Clone)]
+pub enum IndexStructValue {
+    I8 { value: i8 },
+    U8 { value: u8 },
+    I16 { value: i16 },
+    U16 { value: u16 },
+    I32 { value: i32 },
+    U32 { value: u32 },
+    I64 { value: i64 },
+    U64 { value: u64 },
+    F32 { bits: u32 },
+    F64 { bits: u64 },
+}
+
+impl IndexStructValue {
+    fn from_core(value: timslite::IndexStructValue) -> Self {
+        match value {
+            timslite::IndexStructValue::I8(value) => Self::I8 { value },
+            timslite::IndexStructValue::U8(value) => Self::U8 { value },
+            timslite::IndexStructValue::I16(value) => Self::I16 { value },
+            timslite::IndexStructValue::U16(value) => Self::U16 { value },
+            timslite::IndexStructValue::I32(value) => Self::I32 { value },
+            timslite::IndexStructValue::U32(value) => Self::U32 { value },
+            timslite::IndexStructValue::I64(value) => Self::I64 { value },
+            timslite::IndexStructValue::U64(value) => Self::U64 { value },
+            timslite::IndexStructValue::F32(value) => Self::F32 {
+                bits: value.to_bits(),
+            },
+            timslite::IndexStructValue::F64(value) => Self::F64 {
+                bits: value.to_bits(),
+            },
+        }
+    }
+
+    fn into_core(self) -> timslite::IndexStructValue {
+        match self {
+            Self::I8 { value } => timslite::IndexStructValue::I8(value),
+            Self::U8 { value } => timslite::IndexStructValue::U8(value),
+            Self::I16 { value } => timslite::IndexStructValue::I16(value),
+            Self::U16 { value } => timslite::IndexStructValue::U16(value),
+            Self::I32 { value } => timslite::IndexStructValue::I32(value),
+            Self::U32 { value } => timslite::IndexStructValue::U32(value),
+            Self::I64 { value } => timslite::IndexStructValue::I64(value),
+            Self::U64 { value } => timslite::IndexStructValue::U64(value),
+            Self::F32 { bits } => timslite::IndexStructValue::F32(f32::from_bits(bits)),
+            Self::F64 { bits } => timslite::IndexStructValue::F64(f64::from_bits(bits)),
+        }
+    }
+}
+
+pub struct CompiledIndexStructBridge {
+    compiled: timslite::CompiledIndexStruct,
+}
+
+impl CompiledIndexStructBridge {
+    pub fn new(compiled: timslite::CompiledIndexStruct) -> Self {
+        Self { compiled }
+    }
+
+    pub fn encode(&self, values: Vec<IndexStructValue>) -> Result<Vec<u8>, TmslError> {
+        let values: Vec<timslite::IndexStructValue> =
+            values.into_iter().map(IndexStructValue::into_core).collect();
+        Ok(self.compiled.encode(&values)?)
+    }
+
+    pub fn decode(&self, index_data: Vec<u8>) -> Result<Vec<IndexStructValue>, TmslError> {
+        let values = self.compiled.decode(&index_data)?;
+        Ok(values.into_iter().map(IndexStructValue::from_core).collect())
+    }
+}
+
 pub struct DatasetBridge {
     inner: Arc<timslite::DataSet>,
     identifier: u64,
@@ -910,6 +986,14 @@ impl DatasetBridge {
         let index_filter = timslite_index_filter_json::parse_index_filter(&json)?;
         let compiled = self.inner.compile_index_filter(&index_filter)?;
         Ok(Arc::new(CompiledIndexFilterBridge::new(compiled)))
+    }
+
+    pub fn compile_index_struct(
+        &self,
+        format: String,
+    ) -> Result<Arc<CompiledIndexStructBridge>, TmslError> {
+        let compiled = self.inner.compile_index_struct(&format)?;
+        Ok(Arc::new(CompiledIndexStructBridge::new(compiled)))
     }
 
     pub fn query_with_index_filter(

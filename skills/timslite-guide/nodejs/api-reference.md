@@ -265,6 +265,8 @@ Returns whether the dataset handle has been closed.
 
 `dataset.compileIndexFilter(indexFilter: IndexFilter): CompiledIndexFilter` accepts a plain object with nested objects, arrays, and `number` or `bigint` operands. See [syntax and examples](../index-filter-query.md).
 
+`dataset.compileIndexStruct(format: string): CompiledIndexStruct` compiles a reusable layout. `encode(values)` accepts a numeric array and returns a `Buffer`; `decode(indexData)` returns a native array with `bigint` for `q/Q` and `number` for other fields. See [Compiled Index Layouts](../index-struct.md).
+
 Each method below takes `(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter)`.
 
 | Method | Returns |

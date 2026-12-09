@@ -915,6 +915,14 @@ static class _UniFFILib {
 
 
 
+
+
+
+
+
+
+
+
     static _UniFFILib() {
         _UniFFILib.uniffiCheckContractApiVersion();
         _UniFFILib.uniffiCheckApiChecksums();
@@ -941,6 +949,50 @@ static class _UniFFILib {
     public static extern
 #endif
      void uniffi_timslite_dotnet_fn_free_compiledindexfilterbridge(ulong @handle,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     ulong uniffi_timslite_dotnet_fn_clone_compiledindexstructbridge(ulong @handle,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     void uniffi_timslite_dotnet_fn_free_compiledindexstructbridge(ulong @handle,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     RustBuffer uniffi_timslite_dotnet_fn_method_compiledindexstructbridge_decode(ulong @ptr,RustBuffer @indexData,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     RustBuffer uniffi_timslite_dotnet_fn_method_compiledindexstructbridge_encode(ulong @ptr,RustBuffer @values,ref UniffiRustCallStatus _uniffi_out_err
     );
 
     #if NET8_0_OR_GREATER
@@ -1018,6 +1070,17 @@ static class _UniFFILib {
     public static extern
 #endif
      ulong uniffi_timslite_dotnet_fn_method_datasetbridge_compile_index_filter(ulong @ptr,RustBuffer @json,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     ulong uniffi_timslite_dotnet_fn_method_datasetbridge_compile_index_struct(ulong @ptr,RustBuffer @format,ref UniffiRustCallStatus _uniffi_out_err
     );
 
     #if NET8_0_OR_GREATER
@@ -2579,6 +2642,28 @@ static class _UniFFILib {
     [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     ushort uniffi_timslite_dotnet_checksum_method_compiledindexstructbridge_decode(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     ushort uniffi_timslite_dotnet_checksum_method_compiledindexstructbridge_encode(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_append(
     );
 
@@ -2624,6 +2709,17 @@ static class _UniFFILib {
     public static extern
 #endif
      ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_compile_index_filter(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_compile_index_struct(
     );
 
     #if NET8_0_OR_GREATER
@@ -3434,6 +3530,18 @@ static class _UniFFILib {
             }
         }
         {
+            var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_compiledindexstructbridge_decode();
+            if (checksum != 21672) {
+                throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_compiledindexstructbridge_decode` checksum `21672`, library returned `{checksum}`");
+            }
+        }
+        {
+            var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_compiledindexstructbridge_encode();
+            if (checksum != 53065) {
+                throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_compiledindexstructbridge_encode` checksum `53065`, library returned `{checksum}`");
+            }
+        }
+        {
             var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_append();
             if (checksum != 48649) {
                 throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_append` checksum `48649`, library returned `{checksum}`");
@@ -3461,6 +3569,12 @@ static class _UniFFILib {
             var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_compile_index_filter();
             if (checksum != 16314) {
                 throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_compile_index_filter` checksum `16314`, library returned `{checksum}`");
+            }
+        }
+        {
+            var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_compile_index_struct();
+            if (checksum != 37001) {
+                throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_compile_index_struct` checksum `37001`, library returned `{checksum}`");
             }
         }
         {
@@ -3925,6 +4039,32 @@ class FfiConverterUInt8: FfiConverter<byte, byte> {
 
 
 
+class FfiConverterInt8: FfiConverter<sbyte, sbyte> {
+    public static FfiConverterInt8 INSTANCE = new FfiConverterInt8();
+
+    public override sbyte Lift(sbyte value) {
+        return value;
+    }
+
+    public override sbyte Read(BigEndianStream stream) {
+        return stream.ReadSByte();
+    }
+
+    public override sbyte Lower(sbyte value) {
+        return value;
+    }
+
+    public override int AllocationSize(sbyte value) {
+        return 1;
+    }
+
+    public override void Write(sbyte value, BigEndianStream stream) {
+        stream.WriteSByte(value);
+    }
+}
+
+
+
 class FfiConverterUInt16: FfiConverter<ushort, ushort> {
     public static FfiConverterUInt16 INSTANCE = new FfiConverterUInt16();
 
@@ -3951,6 +4091,32 @@ class FfiConverterUInt16: FfiConverter<ushort, ushort> {
 
 
 
+class FfiConverterInt16: FfiConverter<short, short> {
+    public static FfiConverterInt16 INSTANCE = new FfiConverterInt16();
+
+    public override short Lift(short value) {
+        return value;
+    }
+
+    public override short Read(BigEndianStream stream) {
+        return stream.ReadShort();
+    }
+
+    public override short Lower(short value) {
+        return value;
+    }
+
+    public override int AllocationSize(short value) {
+        return 2;
+    }
+
+    public override void Write(short value, BigEndianStream stream) {
+        stream.WriteShort(value);
+    }
+}
+
+
+
 class FfiConverterUInt32: FfiConverter<uint, uint> {
     public static FfiConverterUInt32 INSTANCE = new FfiConverterUInt32();
 
@@ -3972,6 +4138,32 @@ class FfiConverterUInt32: FfiConverter<uint, uint> {
 
     public override void Write(uint value, BigEndianStream stream) {
         stream.WriteUInt(value);
+    }
+}
+
+
+
+class FfiConverterInt32: FfiConverter<int, int> {
+    public static FfiConverterInt32 INSTANCE = new FfiConverterInt32();
+
+    public override int Lift(int value) {
+        return value;
+    }
+
+    public override int Read(BigEndianStream stream) {
+        return stream.ReadInt();
+    }
+
+    public override int Lower(int value) {
+        return value;
+    }
+
+    public override int AllocationSize(int value) {
+        return 4;
+    }
+
+    public override void Write(int value, BigEndianStream stream) {
+        stream.WriteInt(value);
     }
 }
 
@@ -4223,6 +4415,149 @@ class FfiConverterTypeCompiledIndexFilterBridge: FfiConverter<CompiledIndexFilte
 
 
 
+internal interface ICompiledIndexStructBridge {
+    /// <exception cref="TmslException"></exception>
+    IndexStructValue[] Decode(byte[] @indexData);
+    /// <exception cref="TmslException"></exception>
+    byte[] Encode(IndexStructValue[] @values);
+}
+internal class CompiledIndexStructBridge : ICompiledIndexStructBridge, IDisposable {
+    protected ulong pointer;
+    private int _wasDestroyed = 0;
+    private long _callCounter = 1;
+
+    public CompiledIndexStructBridge(ulong pointer) {
+        this.pointer = pointer;
+    }
+
+    ~CompiledIndexStructBridge() {
+        Destroy();
+    }
+
+    protected void FreeRustArcPtr() {
+        _UniffiHelpers.RustCall((ref UniffiRustCallStatus status) => {
+            _UniFFILib.uniffi_timslite_dotnet_fn_free_compiledindexstructbridge(this.pointer, ref status);
+        });
+    }
+
+    protected ulong CloneRustArcPtr() {
+        return _UniffiHelpers.RustCall((ref UniffiRustCallStatus status) => {
+            return _UniFFILib.uniffi_timslite_dotnet_fn_clone_compiledindexstructbridge(this.pointer, ref status);
+        });
+    }
+
+    public void Destroy()
+    {
+        // Only allow a single call to this method.
+        if (Interlocked.CompareExchange(ref _wasDestroyed, 1, 0) == 0)
+        {
+            // This decrement always matches the initial count of 1 given at creation time.
+            if (Interlocked.Decrement(ref _callCounter) == 0)
+            {
+                FreeRustArcPtr();
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        Destroy();
+        GC.SuppressFinalize(this); // Suppress finalization to avoid unnecessary GC overhead.
+    }
+
+    private void IncrementCallCounter()
+    {
+        // Check and increment the call counter, to keep the object alive.
+        // This needs a compare-and-set retry loop in case of concurrent updates.
+        long count;
+        do
+        {
+            count = Interlocked.Read(ref _callCounter);
+            if (count == 0L) throw new System.ObjectDisposedException(String.Format("'{0}' object has already been destroyed", this.GetType().Name));
+            if (count == long.MaxValue) throw new System.OverflowException(String.Format("'{0}' call counter would overflow", this.GetType().Name));
+
+        } while (Interlocked.CompareExchange(ref _callCounter, count + 1, count) != count);
+    }
+
+    private void DecrementCallCounter()
+    {
+        // This decrement always matches the increment we performed above.
+        if (Interlocked.Decrement(ref _callCounter) == 0) {
+            FreeRustArcPtr();
+        }
+    }
+
+    internal void CallWithPointer(Action<ulong> action)
+    {
+        IncrementCallCounter();
+        try {
+            action(CloneRustArcPtr());
+        }
+        finally {
+            DecrementCallCounter();
+        }
+    }
+
+    internal T CallWithPointer<T>(Func<ulong, T> func)
+    {
+        IncrementCallCounter();
+        try {
+            return func(CloneRustArcPtr());
+        }
+        finally {
+            DecrementCallCounter();
+        }
+    }
+
+
+    /// <exception cref="TmslException"></exception>
+    public IndexStructValue[] Decode(byte[] @indexData) {
+        return CallWithPointer(thisPtr => FfiConverterSequenceTypeIndexStructValue.INSTANCE.Lift(
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_timslite_dotnet_fn_method_compiledindexstructbridge_decode(thisPtr, FfiConverterSequenceUInt8.INSTANCE.Lower(@indexData), ref _status)
+)));
+    }
+
+
+    /// <exception cref="TmslException"></exception>
+    public byte[] Encode(IndexStructValue[] @values) {
+        return CallWithPointer(thisPtr => FfiConverterSequenceUInt8.INSTANCE.Lift(
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_timslite_dotnet_fn_method_compiledindexstructbridge_encode(thisPtr, FfiConverterSequenceTypeIndexStructValue.INSTANCE.Lower(@values), ref _status)
+)));
+    }
+
+
+
+
+}
+class FfiConverterTypeCompiledIndexStructBridge: FfiConverter<CompiledIndexStructBridge, ulong> {
+    public static FfiConverterTypeCompiledIndexStructBridge INSTANCE = new FfiConverterTypeCompiledIndexStructBridge();
+
+
+    public override ulong Lower(CompiledIndexStructBridge value) {
+        return value.CallWithPointer(thisPtr => thisPtr);
+    }
+
+    public override CompiledIndexStructBridge Lift(ulong value) {
+        return new CompiledIndexStructBridge(value);
+    }
+
+    public override CompiledIndexStructBridge Read(BigEndianStream stream) {
+        return Lift(stream.ReadULong());
+    }
+
+    public override int AllocationSize(CompiledIndexStructBridge value) {
+        return 8;
+    }
+
+    public override void Write(CompiledIndexStructBridge value, BigEndianStream stream) {
+        stream.WriteULong(Lower(value));
+    }
+}
+
+
+
 internal interface IDatasetBridge {
     /// <exception cref="TmslException"></exception>
     void Append(long @timestamp, byte[] @data);
@@ -4234,6 +4569,8 @@ internal interface IDatasetBridge {
     void AppendWithIndexData(long @timestamp, byte[] @data, byte[] @indexData);
     /// <exception cref="TmslException"></exception>
     CompiledIndexFilterBridge CompileIndexFilter(string @json);
+    /// <exception cref="TmslException"></exception>
+    CompiledIndexStructBridge CompileIndexStruct(string @format);
     /// <exception cref="TmslException"></exception>
     void Delete(long @timestamp);
     /// <exception cref="TmslException"></exception>
@@ -4417,6 +4754,15 @@ internal class DatasetBridge : IDatasetBridge, IDisposable {
         return CallWithPointer(thisPtr => FfiConverterTypeCompiledIndexFilterBridge.INSTANCE.Lift(
     _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
     _UniFFILib.uniffi_timslite_dotnet_fn_method_datasetbridge_compile_index_filter(thisPtr, FfiConverterString.INSTANCE.Lower(@json), ref _status)
+)));
+    }
+
+
+    /// <exception cref="TmslException"></exception>
+    public CompiledIndexStructBridge CompileIndexStruct(string @format) {
+        return CallWithPointer(thisPtr => FfiConverterTypeCompiledIndexStructBridge.INSTANCE.Lift(
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_timslite_dotnet_fn_method_datasetbridge_compile_index_struct(thisPtr, FfiConverterString.INSTANCE.Lower(@format), ref _status)
 )));
     }
 
@@ -6923,6 +7269,194 @@ class FfiConverterTypeTickResult: FfiConverterRustBuffer<TickResult> {
 
 
 
+internal record IndexStructValue {
+
+    public record I8 (
+        sbyte Value
+    ) : IndexStructValue {}
+
+    public record U8 (
+        byte Value
+    ) : IndexStructValue {}
+
+    public record I16 (
+        short Value
+    ) : IndexStructValue {}
+
+    public record U16 (
+        ushort Value
+    ) : IndexStructValue {}
+
+    public record I32 (
+        int Value
+    ) : IndexStructValue {}
+
+    public record U32 (
+        uint Value
+    ) : IndexStructValue {}
+
+    public record I64 (
+        long Value
+    ) : IndexStructValue {}
+
+    public record U64 (
+        ulong Value
+    ) : IndexStructValue {}
+
+    public record F32 (
+        uint Bits
+    ) : IndexStructValue {}
+
+    public record F64 (
+        ulong Bits
+    ) : IndexStructValue {}
+
+
+
+}
+
+class FfiConverterTypeIndexStructValue : FfiConverterRustBuffer<IndexStructValue>{
+    public static FfiConverterRustBuffer<IndexStructValue> INSTANCE = new FfiConverterTypeIndexStructValue();
+
+    public override IndexStructValue Read(BigEndianStream stream) {
+        var value = stream.ReadInt();
+        switch (value) {
+            case 1:
+                return new IndexStructValue.I8(
+                    FfiConverterInt8.INSTANCE.Read(stream)
+                );
+            case 2:
+                return new IndexStructValue.U8(
+                    FfiConverterUInt8.INSTANCE.Read(stream)
+                );
+            case 3:
+                return new IndexStructValue.I16(
+                    FfiConverterInt16.INSTANCE.Read(stream)
+                );
+            case 4:
+                return new IndexStructValue.U16(
+                    FfiConverterUInt16.INSTANCE.Read(stream)
+                );
+            case 5:
+                return new IndexStructValue.I32(
+                    FfiConverterInt32.INSTANCE.Read(stream)
+                );
+            case 6:
+                return new IndexStructValue.U32(
+                    FfiConverterUInt32.INSTANCE.Read(stream)
+                );
+            case 7:
+                return new IndexStructValue.I64(
+                    FfiConverterInt64.INSTANCE.Read(stream)
+                );
+            case 8:
+                return new IndexStructValue.U64(
+                    FfiConverterUInt64.INSTANCE.Read(stream)
+                );
+            case 9:
+                return new IndexStructValue.F32(
+                    FfiConverterUInt32.INSTANCE.Read(stream)
+                );
+            case 10:
+                return new IndexStructValue.F64(
+                    FfiConverterUInt64.INSTANCE.Read(stream)
+                );
+            default:
+                throw new InternalException(String.Format("invalid enum value '{0}' in FfiConverterTypeIndexStructValue.Read()", value));
+        }
+    }
+
+    public override int AllocationSize(IndexStructValue value) {
+        switch (value) {
+            case IndexStructValue.I8 variant_value:
+                return 4
+                    + FfiConverterInt8.INSTANCE.AllocationSize(variant_value.Value);
+            case IndexStructValue.U8 variant_value:
+                return 4
+                    + FfiConverterUInt8.INSTANCE.AllocationSize(variant_value.Value);
+            case IndexStructValue.I16 variant_value:
+                return 4
+                    + FfiConverterInt16.INSTANCE.AllocationSize(variant_value.Value);
+            case IndexStructValue.U16 variant_value:
+                return 4
+                    + FfiConverterUInt16.INSTANCE.AllocationSize(variant_value.Value);
+            case IndexStructValue.I32 variant_value:
+                return 4
+                    + FfiConverterInt32.INSTANCE.AllocationSize(variant_value.Value);
+            case IndexStructValue.U32 variant_value:
+                return 4
+                    + FfiConverterUInt32.INSTANCE.AllocationSize(variant_value.Value);
+            case IndexStructValue.I64 variant_value:
+                return 4
+                    + FfiConverterInt64.INSTANCE.AllocationSize(variant_value.Value);
+            case IndexStructValue.U64 variant_value:
+                return 4
+                    + FfiConverterUInt64.INSTANCE.AllocationSize(variant_value.Value);
+            case IndexStructValue.F32 variant_value:
+                return 4
+                    + FfiConverterUInt32.INSTANCE.AllocationSize(variant_value.Bits);
+            case IndexStructValue.F64 variant_value:
+                return 4
+                    + FfiConverterUInt64.INSTANCE.AllocationSize(variant_value.Bits);
+            default:
+                throw new InternalException(String.Format("invalid enum value '{0}' in FfiConverterTypeIndexStructValue.AllocationSize()", value));
+        }
+    }
+
+    public override void Write(IndexStructValue value, BigEndianStream stream) {
+        switch (value) {
+            case IndexStructValue.I8 variant_value:
+                stream.WriteInt(1);
+                FfiConverterInt8.INSTANCE.Write(variant_value.Value, stream);
+                break;
+            case IndexStructValue.U8 variant_value:
+                stream.WriteInt(2);
+                FfiConverterUInt8.INSTANCE.Write(variant_value.Value, stream);
+                break;
+            case IndexStructValue.I16 variant_value:
+                stream.WriteInt(3);
+                FfiConverterInt16.INSTANCE.Write(variant_value.Value, stream);
+                break;
+            case IndexStructValue.U16 variant_value:
+                stream.WriteInt(4);
+                FfiConverterUInt16.INSTANCE.Write(variant_value.Value, stream);
+                break;
+            case IndexStructValue.I32 variant_value:
+                stream.WriteInt(5);
+                FfiConverterInt32.INSTANCE.Write(variant_value.Value, stream);
+                break;
+            case IndexStructValue.U32 variant_value:
+                stream.WriteInt(6);
+                FfiConverterUInt32.INSTANCE.Write(variant_value.Value, stream);
+                break;
+            case IndexStructValue.I64 variant_value:
+                stream.WriteInt(7);
+                FfiConverterInt64.INSTANCE.Write(variant_value.Value, stream);
+                break;
+            case IndexStructValue.U64 variant_value:
+                stream.WriteInt(8);
+                FfiConverterUInt64.INSTANCE.Write(variant_value.Value, stream);
+                break;
+            case IndexStructValue.F32 variant_value:
+                stream.WriteInt(9);
+                FfiConverterUInt32.INSTANCE.Write(variant_value.Bits, stream);
+                break;
+            case IndexStructValue.F64 variant_value:
+                stream.WriteInt(10);
+                FfiConverterUInt64.INSTANCE.Write(variant_value.Bits, stream);
+                break;
+            default:
+                throw new InternalException(String.Format("invalid enum value '{0}' in FfiConverterTypeIndexStructValue.Write()", value));
+        }
+    }
+}
+
+
+
+
+
+
+
 internal class TmslException: UniffiException {
     TmslException(string message): base(message) {}
 
@@ -7766,6 +8300,52 @@ class FfiConverterSequenceTypeRecord: FfiConverterRustBuffer<Record[]> {
 
         stream.WriteInt(value.Length);
         var writerFn = FfiConverterTypeRecord.INSTANCE.Write;
+        value.ForEach(item => writerFn(item, stream));
+    }
+}
+
+
+
+
+class FfiConverterSequenceTypeIndexStructValue: FfiConverterRustBuffer<IndexStructValue[]> {
+    public static FfiConverterSequenceTypeIndexStructValue INSTANCE = new FfiConverterSequenceTypeIndexStructValue();
+
+    public override IndexStructValue[]  Read(BigEndianStream stream) {
+        var length = stream.ReadInt();
+        if (length == 0) {
+            return [];
+        }
+
+        var result = new IndexStructValue[length];
+        var readFn = FfiConverterTypeIndexStructValue.INSTANCE.Read;
+        for (int i = 0; i < length; i++) {
+            result[i] = readFn(stream);
+        }
+        return result;
+    }
+
+    public override int AllocationSize(IndexStructValue[]  value) {
+        var sizeForLength = 4;
+
+        // details/1-empty-list-as-default-method-parameter.md
+        if (value == null) {
+            return sizeForLength;
+        }
+
+        var allocationSizeFn = FfiConverterTypeIndexStructValue.INSTANCE.AllocationSize;
+        var sizeForItems = value.Sum(item => allocationSizeFn(item));
+        return sizeForLength + sizeForItems;
+    }
+
+    public override void Write(IndexStructValue[] value, BigEndianStream stream) {
+        // details/1-empty-list-as-default-method-parameter.md
+        if (value == null) {
+            stream.WriteInt(0);
+            return;
+        }
+
+        stream.WriteInt(value.Length);
+        var writerFn = FfiConverterTypeIndexStructValue.INSTANCE.Write;
         value.ForEach(item => writerFn(item, stream));
     }
 }

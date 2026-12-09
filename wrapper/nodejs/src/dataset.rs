@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::errors;
 use crate::filter;
+use crate::index_struct;
 use crate::store::InspectResult;
 use crate::types;
 
@@ -234,6 +235,16 @@ impl Dataset {
         let document = filter::unknown_to_index_filter(&index_filter)?;
         let compiled = errors::wrap(self.inner.compile_index_filter(&document))?;
         Ok(filter::CompiledIndexFilter { inner: compiled })
+    }
+
+    /// Compile a fixed-length index layout bound to this dataset width.
+    #[napi]
+    pub fn compile_index_struct(
+        &self,
+        format: String,
+    ) -> napi::Result<index_struct::CompiledIndexStruct> {
+        let compiled = errors::wrap(self.inner.compile_index_struct(&format))?;
+        Ok(index_struct::CompiledIndexStruct::new(compiled, &format))
     }
 
     #[napi]

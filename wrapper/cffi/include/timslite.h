@@ -117,6 +117,54 @@ typedef struct TmslDictionaryKey {
 } TmslDictionaryKey;
 
 /**
+ * Explicit tag for TmslIndexStructValue.
+ *
+ * Always validate the tag before reading the matching union member. Never
+ * interpret it as a Rust enum discriminant.
+ */
+#define TMSL_INDEX_STRUCT_TAG_I8  0u
+#define TMSL_INDEX_STRUCT_TAG_U8  1u
+#define TMSL_INDEX_STRUCT_TAG_I16 2u
+#define TMSL_INDEX_STRUCT_TAG_U16 3u
+#define TMSL_INDEX_STRUCT_TAG_I32 4u
+#define TMSL_INDEX_STRUCT_TAG_U32 5u
+#define TMSL_INDEX_STRUCT_TAG_I64 6u
+#define TMSL_INDEX_STRUCT_TAG_U64 7u
+#define TMSL_INDEX_STRUCT_TAG_F32 8u
+#define TMSL_INDEX_STRUCT_TAG_F64 9u
+
+/**
+ * C-compatible union of all ten exact-width primitive index values.
+ *
+ * Only the member matching the owning TmslIndexStructValue tag is meaningful.
+ * Padding bytes are unspecified.
+ */
+typedef union TmslIndexStructValueUnion {
+    int8_t i8;
+    uint8_t u8;
+    int16_t i16;
+    uint16_t u16;
+    int32_t i32;
+    uint32_t u32;
+    int64_t i64;
+    uint64_t u64;
+    float f32;
+    double f64;
+} TmslIndexStructValueUnion;
+
+/**
+ * One tagged value for the compiled index struct codec.
+ *
+ * Uses normal C struct layout. The tag must be one of the
+ * TMSL_INDEX_STRUCT_TAG_* constants; unknown tags are rejected before the
+ * value union is read.
+ */
+typedef struct TmslIndexStructValue {
+    uint32_t tag;
+    TmslIndexStructValueUnion value;
+} TmslIndexStructValue;
+
+/**
  * Fill a store config struct with default values.
  * @param out_config   Output config pointer.
  * @param err_buf      Buffer for error message.
@@ -672,6 +720,103 @@ void* tmsl_dataset_compile_index_filter(void* dataset, const char* json, size_t 
 void tmsl_compiled_index_filter_free(void* index_filter);
 
 /**
+ * Compile a fixed-length index layout against a dataset's index_data_size.
+ *
+ * The format is the shared Rust index-struct grammar: an optional leading
+ * '>' (big-endian, default) or '<' (little-endian) followed by type codes.
+ * The returned opaque handle is independent of the dataset: encode/decode keep
+ * working after the dataset closes. The caller owns it and must release it with
+ * tmsl_compiled_index_struct_free.
+ *
+ * A non-empty format pointer must cover format_len readable bytes. Only NULL,
+ * length and layout validity are checked; pointer provenance cannot be
+ * validated at the ABI boundary.
+ *
+ * @param dataset       Opaque dataset pointer.
+ * @param format        Pointer to ASCII format bytes; may be NULL only when format_len is 0.
+ * @param format_len    Byte count of the format.
+ * @param err_buf       Buffer for error message.
+ * @param err_buf_len   Length of error buffer.
+ * @return Opaque compiled struct pointer, or NULL on invalid format/width/input.
+ */
+void* tmsl_dataset_compile_index_struct(void* dataset, const char* format, size_t format_len,
+                                        char* err_buf, size_t err_buf_len);
+
+/**
+ * Encode tagged values into exactly the compiled layout's index_data_size.
+ *
+ * Values are validated in order and the encoded buffer is published only after
+ * every value has been converted and encoded, so an error never returns a
+ * partial result. The success buffer is malloc'd and must be freed with
+ * tmsl_data_free.
+ *
+ * A non-empty values pointer must be correctly aligned and cover values_count
+ * readable TmslIndexStructValue entries; count arithmetic and alignment are
+ * checked, but pointer provenance cannot be. The output slots must be aligned,
+ * writable, and non-overlapping (out_data and out_data_len must not share or
+ * partially overlap storage); adjacent slots are allowed. On error the output
+ * slots are untouched.
+ *
+ * @param compiled       Opaque struct from tmsl_dataset_compile_index_struct.
+ * @param values         Tagged values; may be NULL only when values_count is 0.
+ * @param values_count   Number of tagged values.
+ * @param out_data       Output: malloc'd encoded bytes (free with tmsl_data_free).
+ *                      May be NULL on an empty layout, with *out_data_len = 0.
+ * @param out_data_len   Output: encoded byte count.
+ * @param err_buf        Buffer for error message.
+ * @param err_buf_len    Length of error buffer.
+ * @return 0 on success, -1 on error (outputs untouched).
+ */
+int tmsl_compiled_index_struct_encode(void* compiled, const TmslIndexStructValue* values,
+                                      size_t values_count, unsigned char** out_data,
+                                      size_t* out_data_len, char* err_buf, size_t err_buf_len);
+
+/**
+ * Decode index bytes that are exactly the compiled layout's index_data_size.
+ *
+ * The returned array is published only after the whole buffer decodes, so an
+ * error never returns a partial result. A zero-field layout publishes NULL with
+ * *out_count = 0. Release with tmsl_index_struct_values_free.
+ *
+ * A non-empty index_data pointer must cover index_data_len readable bytes;
+ * length is checked, but pointer provenance cannot be. The output slots must be
+ * aligned, writable, and non-overlapping (out_values and out_count must not
+ * share or partially overlap storage); adjacent slots are allowed. On error the
+ * output slots are untouched.
+ *
+ * @param compiled        Opaque struct from tmsl_dataset_compile_index_struct.
+ * @param index_data      Pointer to index bytes; may be NULL only when index_data_len is 0.
+ * @param index_data_len  Byte count of index_data.
+ * @param out_values      Output: malloc'd tagged value array (may be NULL with count 0).
+ * @param out_count       Output: decoded value count.
+ * @param err_buf         Buffer for error message.
+ * @param err_buf_len     Length of error buffer.
+ * @return 0 on success, -1 on error (outputs untouched).
+ */
+int tmsl_compiled_index_struct_decode(void* compiled, const unsigned char* index_data,
+                                      size_t index_data_len, TmslIndexStructValue** out_values,
+                                      size_t* out_count, char* err_buf, size_t err_buf_len);
+
+/**
+ * Release a compiled index struct returned by tmsl_dataset_compile_index_struct.
+ *
+ * Safe to call with NULL. The handle does not own or borrow the dataset, so
+ * freeing it is independent of dataset lifetime.
+ * @param compiled Opaque compiled struct pointer.
+ */
+void tmsl_compiled_index_struct_free(void* compiled);
+
+/**
+ * Free a tagged value array returned by tmsl_compiled_index_struct_decode.
+ *
+ * Safe to call with NULL. The array is one malloc block; values contain no
+ * inner allocations.
+ * @param values Pointer returned by tmsl_compiled_index_struct_decode.
+ * @param count  Number of values in the array (may be 0).
+ */
+void tmsl_index_struct_values_free(TmslIndexStructValue* values, size_t count);
+
+/**
  * Query records in a time range.
  *
  * The iterator owns a snapshot of matching index entries captured at query
@@ -722,8 +867,10 @@ int tmsl_iter_next(void* iter, int64_t* out_ts, unsigned char** out_data,
 /**
  * Free data returned by tmsl_dataset_read, tmsl_dataset_read_latest,
  * tmsl_dataset_read_with_index_data, tmsl_dataset_read_latest_with_index_data,
- * tmsl_iter_next, or tmsl_queue_poll.
- * @param data         Pointer returned by a timslite FFI read/query/queue API.
+ * tmsl_iter_next, tmsl_queue_poll, or tmsl_compiled_index_struct_encode.
+ * Tagged value arrays from tmsl_compiled_index_struct_decode use
+ * tmsl_index_struct_values_free instead.
+ * @param data         Pointer returned by a timslite FFI read/query/queue/encode API.
  */
 void tmsl_data_free(void* data);
 

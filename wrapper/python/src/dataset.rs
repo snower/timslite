@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::dictionary::PyDatasetDictionary;
 use crate::exceptions::wrap;
 use crate::index_filter::{convert_index_filter, PyCompiledIndexFilter};
+use crate::index_struct::PyCompiledIndexStruct;
 use crate::query::{PyQueryIterator, PyQueryLengthIterator};
 use crate::store::PyDataSetInspectResult;
 
@@ -281,6 +282,19 @@ impl PyDataset {
         let filter = convert_index_filter(index_filter)?;
         let compiled = wrap(self.inner.compile_index_filter(&filter))?;
         Ok(PyCompiledIndexFilter::new(compiled))
+    }
+
+    /// Compile a fixed-length index layout bound to this dataset width.
+    ///
+    /// Args:
+    ///     format: Optional ``>``/``<`` byte-order prefix followed by type
+    ///         codes such as ``HBI``. ``T`` fields and unknown codes are rejected.
+    ///
+    /// Returns:
+    ///     CompiledIndexStruct: Opaque codec reusable across encode/decode calls.
+    fn compile_index_struct(&self, format: &str) -> PyResult<PyCompiledIndexStruct> {
+        let compiled = wrap(self.inner.compile_index_struct(format))?;
+        Ok(PyCompiledIndexStruct::new(compiled))
     }
 
     /// Filtered body query, returns a lazy iterator.

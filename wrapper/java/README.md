@@ -202,6 +202,32 @@ bound to the index width; reusing it on a dataset with a different
 `indexDataSize` is rejected. Iterators keep their filter after the
 `CompiledIndexFilter` handle is closed.
 
+### Encoding and Decoding Index Data Structs
+
+A compiled index struct binds an optional byte-order prefix plus fixed-width
+type codes to `indexDataSize`, so numeric values can be encoded into the exact
+bytes accepted by the `*WithIndexData` methods:
+
+```java
+try (Dataset ds = store.openDataset("metrics", "indexed");
+     CompiledIndexStruct codec = ds.compileIndexStruct(">HBI")) {
+    byte[] indexData = codec.encode(Arrays.<Number>asList(42, 7, 1000));
+    ds.writeWithIndexData(timestamp, payload, indexData);
+
+    RecordWithIndexData rec = ds.readWithIndexData(timestamp);
+    List<Number> values = codec.decode(rec.getIndexData());
+}
+```
+
+`encode` accepts `Byte`, `Short`, `Integer`, `Long`, `BigInteger` within the
+signed/unsigned 64-bit union, `Float` and `Double`. `decode` preserves the
+stored width: signed fields return the matching primitive box, unsigned fields
+widen to `Short`/`Integer`/`Long`/`BigInteger`, and floats return
+`Float`/`Double`. The codec is detached from the dataset: it keeps working
+after the dataset and store are closed until `CompiledIndexStruct.close()`.
+Invalid values, wrong argument counts and wrong buffer lengths throw without
+producing partial output.
+
 ## Queue
 
 Queues provide durable, persistent message delivery backed by a dataset.

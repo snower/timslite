@@ -412,6 +412,37 @@ public sealed class Dataset : IDisposable
         }
     }
 
+    /// <summary>
+    /// Compile a fixed-length index codec against this dataset's <c>IndexDataSize</c>.
+    /// </summary>
+    /// <param name="format">
+    /// Layout string such as <c>HBI</c> or <c>&lt;HBI</c>: optional byte-order
+    /// prefix (<c>&gt;</c> big-endian default, <c>&lt;</c> little-endian) followed by
+    /// type codes <c>b/B h/H i/I l/L q/Q f/d</c>. The layout may be shorter than the
+    /// dataset width but never longer; <c>T</c> fields are rejected.
+    /// </param>
+    /// <returns>An opaque codec reusable after this dataset closes.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="format"/> is null.</exception>
+    /// <exception cref="ObjectDisposedException">This dataset is closed.</exception>
+    /// <exception cref="TmslException">The native compiler rejected the layout.</exception>
+    public CompiledIndexStruct CompileIndexStruct(string format)
+    {
+        CheckNotClosed();
+        if (format is null)
+        {
+            throw new ArgumentNullException(nameof(format));
+        }
+        try
+        {
+            var bridge = _bridge!.CompileIndexStruct(format);
+            return new CompiledIndexStruct(bridge);
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
     /// <summary>Query records matching a compiled index filter.</summary>
     public IReadOnlyList<Record> QueryWithIndexFilter(
         long startTs,

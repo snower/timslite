@@ -165,7 +165,28 @@ dictionary LengthEntry {
     u32 length;
 };
 
+[Enum]
+interface IndexStructValue {
+    Int8(i8 value);
+    Uint8(i16 value);
+    Int16(i16 value);
+    Uint16(i32 value);
+    Int32(i32 value);
+    Uint32(i64 value);
+    Int64(i64 value);
+    Uint64(i64 value);
+    Float32(i32 value);
+    Float64(i64 value);
+};
+
 interface CompiledIndexFilterBridge {
+};
+
+interface CompiledIndexStructBridge {
+    [Throws=TmslError]
+    sequence<u8> encode(sequence<IndexStructValue> values);
+    [Throws=TmslError]
+    sequence<IndexStructValue> decode(sequence<u8> index_data);
 };
 
 interface StoreBridge {
@@ -257,6 +278,8 @@ interface DatasetBridge {
     QueryLengthIteratorBridge query_length_iter(i64 start_ts, i64 end_ts);
     [Throws=TmslError]
     CompiledIndexFilterBridge compile_index_filter(string json);
+    [Throws=TmslError]
+    CompiledIndexStructBridge compile_index_struct(string format);
     [Throws=TmslError]
     sequence<Record> query_with_index_filter(i64 start_ts, i64 end_ts, CompiledIndexFilterBridge index_filter);
     [Throws=TmslError]

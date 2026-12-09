@@ -128,6 +128,13 @@ export interface IndexFilter {
 
 export class CompiledIndexFilter {}
 
+export type IndexStructValue = number | bigint
+
+export class CompiledIndexStruct {
+  encode(values: ReadonlyArray<IndexStructValue>): Buffer
+  decode(indexData: Buffer): IndexStructValue[]
+}
+
 export class Store {
   static open(dataDir: string, config?: StoreConfig): Store
   close(): void
@@ -172,6 +179,7 @@ export class Dataset {
   queryLength(startTs: number | bigint, endTs: number | bigint): QueryLengthIterator
   queryLengthAll(startTs: number | bigint, endTs: number | bigint): Array<[bigint, number]>
   compileIndexFilter(indexFilter: IndexFilter): CompiledIndexFilter
+  compileIndexStruct(format: string): CompiledIndexStruct
   queryWithIndexFilter(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter): QueryIterator
   queryAllWithIndexFilter(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter): Array<[bigint, Buffer]>
   queryExistWithIndexFilter(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter): Buffer

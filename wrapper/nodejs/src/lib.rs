@@ -3,6 +3,7 @@ pub mod dataset;
 pub mod dictionary;
 pub mod errors;
 pub mod filter;
+pub mod index_struct;
 pub mod query;
 pub mod queue;
 pub mod store;

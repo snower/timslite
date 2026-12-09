@@ -51,6 +51,7 @@ if (!nativeBinding) {
 
 module.exports = nativeBinding;
 module.exports.CompiledIndexFilter = nativeBinding.CompiledIndexFilter;
+module.exports.CompiledIndexStruct = nativeBinding.CompiledIndexStruct;
 module.exports.Dataset = nativeBinding.Dataset;
 module.exports.DatasetDictionary = nativeBinding.DatasetDictionary;
 module.exports.JournalQueue = nativeBinding.JournalQueue;

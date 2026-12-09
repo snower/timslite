@@ -12,8 +12,8 @@ use std::time::Duration;
 use libc::{free, malloc};
 use timslite::{
     DataSet, DataSetConfigBuilder, DataSetInspectResult, DatasetQueue,
-    DatasetQueueConsumerInspectResult, DatasetQueueConsumer, JournalQueue, JournalQueueConsumer,
-    QueueConsumerConfig, QueuePollCallback, Store, StoreConfig, TmslError,
+    DatasetQueueConsumerInspectResult, DatasetQueueConsumer, IndexStructValue, JournalQueue,
+    JournalQueueConsumer, QueueConsumerConfig, QueuePollCallback, Store, StoreConfig, TmslError,
 };
 
 const TMSL_STORE_CONFIG_FFI_VERSION: u32 = 5;
@@ -130,6 +130,46 @@ pub struct TmslDictionaryKey {
     pub key_len: usize,
 }
 
+/// Explicit tag for [`TmslIndexStructValue`]. Always validate the tag before
+/// reading the corresponding union member; never interpret it as a Rust enum.
+pub const TMSL_INDEX_STRUCT_TAG_I8: u32 = 0;
+pub const TMSL_INDEX_STRUCT_TAG_U8: u32 = 1;
+pub const TMSL_INDEX_STRUCT_TAG_I16: u32 = 2;
+pub const TMSL_INDEX_STRUCT_TAG_U16: u32 = 3;
+pub const TMSL_INDEX_STRUCT_TAG_I32: u32 = 4;
+pub const TMSL_INDEX_STRUCT_TAG_U32: u32 = 5;
+pub const TMSL_INDEX_STRUCT_TAG_I64: u32 = 6;
+pub const TMSL_INDEX_STRUCT_TAG_U64: u32 = 7;
+pub const TMSL_INDEX_STRUCT_TAG_F32: u32 = 8;
+pub const TMSL_INDEX_STRUCT_TAG_F64: u32 = 9;
+
+/// C-compatible union of all ten exact-width primitive index values.
+///
+/// Only the member matching the owning [`TmslIndexStructValue`] tag is
+/// meaningful. Padding bytes are unspecified.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union TmslIndexStructValueUnion {
+    pub i8: i8,
+    pub u8: u8,
+    pub i16: i16,
+    pub u16: u16,
+    pub i32: i32,
+    pub u32: u32,
+    pub i64: i64,
+    pub u64: u64,
+    pub f32: f32,
+    pub f64: f64,
+}
+
+/// One tagged value for the compiled index struct codec.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TmslIndexStructValue {
+    pub tag: u32,
+    pub value: TmslIndexStructValueUnion,
+}
+
 #[repr(C)]
 pub struct TmslDataSetInfo {
     pub name: *mut c_char,
@@ -205,6 +245,10 @@ struct FfiLengthIter {
 
 struct FfiCompiledIndexFilter {
     filter: timslite::CompiledIndexFilter,
+}
+
+struct FfiCompiledIndexStruct {
+    compiled: timslite::CompiledIndexStruct,
 }
 
 struct FfiDictionary {
@@ -353,7 +397,15 @@ fn cstr_to_str<'a>(ptr: *const c_char, field: &str) -> timslite::Result<&'a str>
         .map_err(|err| invalid_data(format!("invalid UTF-8 in {field}: {err}")))
 }
 
+/// Wrap a caller-supplied byte range as a slice.
+///
+/// Only NULL and length are validated here. The caller still guarantees that
+/// `data` points to `len` readable bytes for the returned lifetime; pointer
+/// provenance cannot be checked at the ABI boundary.
 fn checked_input_slice<'a>(data: *const c_uchar, len: usize) -> timslite::Result<&'a [u8]> {
+    if len > isize::MAX as usize {
+        return Err(invalid_data("input length exceeds isize::MAX"));
+    }
     if len == 0 {
         return Ok(&[]);
     }
@@ -361,6 +413,80 @@ fn checked_input_slice<'a>(data: *const c_uchar, len: usize) -> timslite::Result
         return Err(invalid_data("data is null"));
     }
     Ok(unsafe { std::slice::from_raw_parts(data, len) })
+}
+
+/// Maximum element count safe for `slice::from_raw_parts::<T>`.
+fn slice_max_len<T>() -> usize {
+    isize::MAX as usize / std::mem::size_of::<T>()
+}
+
+/// Validate caller-supplied tagged value storage without dereferencing it.
+///
+/// Checks the zero/null agreement, count arithmetic and alignment only. The
+/// caller still guarantees that a non-empty pointer covers readable memory;
+/// pointer provenance cannot be validated at the ABI boundary. `from_raw_parts`
+/// is only called after this guard succeeds.
+fn validate_index_struct_values(
+    values: *const TmslIndexStructValue,
+    values_count: usize,
+) -> timslite::Result<()> {
+    if values_count == 0 {
+        return Ok(());
+    }
+    if values.is_null() {
+        return Err(invalid_data("index struct values is null"));
+    }
+    if values_count > slice_max_len::<TmslIndexStructValue>() {
+        return Err(invalid_data(
+            "index struct values count exceeds isize::MAX / size_of",
+        ));
+    }
+    if (values as usize) % std::mem::align_of::<TmslIndexStructValue>() != 0 {
+        return Err(invalid_data("index struct values pointer is misaligned"));
+    }
+    Ok(())
+}
+
+/// Validate a non-null, correctly aligned output slot before writing through it.
+///
+/// Only NULL and alignment are validated; the slot must point to writable
+/// memory. Pointer provenance cannot be validated at the ABI boundary.
+fn validate_output_slot<P>(slot: *mut P, name: &str) -> timslite::Result<()> {
+    if slot.is_null() {
+        return Err(invalid_data(format!("{name} is null")));
+    }
+    if (slot as usize) % std::mem::align_of::<P>() != 0 {
+        return Err(invalid_data(format!("{name} is misaligned")));
+    }
+    Ok(())
+}
+
+/// Validate that two output slots do not overlap.
+///
+/// Each slot is `size_of::<P>()` / `size_of::<Q>()` bytes wide; adjacent slots
+/// are allowed. Null and alignment are checked by [`validate_output_slot`]
+/// before pairing. Address arithmetic is checked so extreme pointers cannot
+/// wrap and hide an overlap.
+fn validate_output_slot_pair<P, Q>(
+    first: *mut P,
+    first_name: &str,
+    second: *mut Q,
+    second_name: &str,
+) -> timslite::Result<()> {
+    let first_start = first as usize;
+    let second_start = second as usize;
+    let first_end = first_start
+        .checked_add(std::mem::size_of::<P>())
+        .ok_or_else(|| invalid_data(format!("{first_name} slot range overflow")))?;
+    let second_end = second_start
+        .checked_add(std::mem::size_of::<Q>())
+        .ok_or_else(|| invalid_data(format!("{second_name} slot range overflow")))?;
+    if first_start < second_end && second_start < first_end {
+        return Err(invalid_data(format!(
+            "{first_name} and {second_name} output slots overlap"
+        )));
+    }
+    Ok(())
 }
 
 /// Decode length-delimited UTF-8 input. Embedded NUL bytes are preserved; the
@@ -844,6 +970,127 @@ fn with_compiled_index_filter<T>(
     }
     let ffi_filter = unsafe { &*(index_filter as *const FfiCompiledIndexFilter) };
     f(&ffi_filter.filter)
+}
+
+fn with_compiled_index_struct<T>(
+    compiled: *mut c_void,
+    f: impl FnOnce(&timslite::CompiledIndexStruct) -> timslite::Result<T>,
+) -> timslite::Result<T> {
+    if compiled.is_null() {
+        return Err(invalid_data("compiled index struct is null"));
+    }
+    let ffi_compiled = unsafe { &*(compiled as *const FfiCompiledIndexStruct) };
+    f(&ffi_compiled.compiled)
+}
+
+/// Convert one tagged C value into a core value. The tag is validated before
+/// the union member is read.
+fn index_struct_value_from_ffi(value: TmslIndexStructValue) -> timslite::Result<IndexStructValue> {
+    let raw = value.value;
+    let converted = match value.tag {
+        TMSL_INDEX_STRUCT_TAG_I8 => IndexStructValue::I8(unsafe { raw.i8 }),
+        TMSL_INDEX_STRUCT_TAG_U8 => IndexStructValue::U8(unsafe { raw.u8 }),
+        TMSL_INDEX_STRUCT_TAG_I16 => IndexStructValue::I16(unsafe { raw.i16 }),
+        TMSL_INDEX_STRUCT_TAG_U16 => IndexStructValue::U16(unsafe { raw.u16 }),
+        TMSL_INDEX_STRUCT_TAG_I32 => IndexStructValue::I32(unsafe { raw.i32 }),
+        TMSL_INDEX_STRUCT_TAG_U32 => IndexStructValue::U32(unsafe { raw.u32 }),
+        TMSL_INDEX_STRUCT_TAG_I64 => IndexStructValue::I64(unsafe { raw.i64 }),
+        TMSL_INDEX_STRUCT_TAG_U64 => IndexStructValue::U64(unsafe { raw.u64 }),
+        TMSL_INDEX_STRUCT_TAG_F32 => IndexStructValue::F32(unsafe { raw.f32 }),
+        TMSL_INDEX_STRUCT_TAG_F64 => IndexStructValue::F64(unsafe { raw.f64 }),
+        other => {
+            return Err(invalid_data(format!(
+                "unknown index struct value tag {other}"
+            )))
+        }
+    };
+    Ok(converted)
+}
+
+fn index_struct_value_to_ffi(value: IndexStructValue) -> TmslIndexStructValue {
+    match value {
+        IndexStructValue::I8(value) => TmslIndexStructValue {
+            tag: TMSL_INDEX_STRUCT_TAG_I8,
+            value: TmslIndexStructValueUnion { i8: value },
+        },
+        IndexStructValue::U8(value) => TmslIndexStructValue {
+            tag: TMSL_INDEX_STRUCT_TAG_U8,
+            value: TmslIndexStructValueUnion { u8: value },
+        },
+        IndexStructValue::I16(value) => TmslIndexStructValue {
+            tag: TMSL_INDEX_STRUCT_TAG_I16,
+            value: TmslIndexStructValueUnion { i16: value },
+        },
+        IndexStructValue::U16(value) => TmslIndexStructValue {
+            tag: TMSL_INDEX_STRUCT_TAG_U16,
+            value: TmslIndexStructValueUnion { u16: value },
+        },
+        IndexStructValue::I32(value) => TmslIndexStructValue {
+            tag: TMSL_INDEX_STRUCT_TAG_I32,
+            value: TmslIndexStructValueUnion { i32: value },
+        },
+        IndexStructValue::U32(value) => TmslIndexStructValue {
+            tag: TMSL_INDEX_STRUCT_TAG_U32,
+            value: TmslIndexStructValueUnion { u32: value },
+        },
+        IndexStructValue::I64(value) => TmslIndexStructValue {
+            tag: TMSL_INDEX_STRUCT_TAG_I64,
+            value: TmslIndexStructValueUnion { i64: value },
+        },
+        IndexStructValue::U64(value) => TmslIndexStructValue {
+            tag: TMSL_INDEX_STRUCT_TAG_U64,
+            value: TmslIndexStructValueUnion { u64: value },
+        },
+        IndexStructValue::F32(value) => TmslIndexStructValue {
+            tag: TMSL_INDEX_STRUCT_TAG_F32,
+            value: TmslIndexStructValueUnion { f32: value },
+        },
+        IndexStructValue::F64(value) => TmslIndexStructValue {
+            tag: TMSL_INDEX_STRUCT_TAG_F64,
+            value: TmslIndexStructValueUnion { f64: value },
+        },
+    }
+}
+
+/// Publish a decoded value array. Allocation is a single malloc and every
+/// value conversion is infallible, so either the whole result is published or
+/// nothing is written.
+fn write_index_struct_values(
+    values: &[IndexStructValue],
+    out_values: *mut *mut TmslIndexStructValue,
+    out_count: *mut usize,
+) -> timslite::Result<()> {
+    if out_values.is_null() {
+        return Err(invalid_data("out_values is null"));
+    }
+    if out_count.is_null() {
+        return Err(invalid_data("out_count is null"));
+    }
+    if values.is_empty() {
+        unsafe {
+            *out_values = std::ptr::null_mut();
+            *out_count = 0;
+        }
+        return Ok(());
+    }
+    let bytes = values
+        .len()
+        .checked_mul(std::mem::size_of::<TmslIndexStructValue>())
+        .ok_or_else(|| invalid_data("index struct value array size overflow"))?;
+    let array = unsafe { malloc(bytes) }.cast::<TmslIndexStructValue>();
+    if array.is_null() {
+        return Err(invalid_data("failed to allocate index struct value array"));
+    }
+    for (index, value) in values.iter().enumerate() {
+        unsafe {
+            *array.add(index) = index_struct_value_to_ffi(*value);
+        }
+    }
+    unsafe {
+        *out_values = array;
+        *out_count = values.len();
+    }
+    Ok(())
 }
 
 fn with_dictionary<T>(
@@ -1658,6 +1905,127 @@ pub extern "C" fn tmsl_compiled_index_filter_free(index_filter: *mut c_void) {
     if !index_filter.is_null() {
         unsafe {
             drop(Box::from_raw(index_filter as *mut FfiCompiledIndexFilter));
+        }
+    }
+}
+
+/// Compile a fixed-length index layout against a dataset's `index_data_size`.
+///
+/// `format` is length-delimited ASCII; it may be NULL only when `format_len` is
+/// zero (an empty, zero-field layout). A non-empty `format` must point to
+/// readable memory for `format_len` bytes; provenance cannot be validated here.
+/// The returned handle is independent of `dataset` and must be released with
+/// `tmsl_compiled_index_struct_free`.
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_compile_index_struct(
+    dataset: *mut c_void,
+    format: *const c_char,
+    format_len: usize,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> *mut c_void {
+    run_ptr(err_buf, err_buf_len, || {
+        let format =
+            checked_utf8_input(format.cast::<c_uchar>(), format_len, "index struct format")?;
+        with_dataset(dataset, |dataset| {
+            let compiled = dataset.compile_index_struct(format)?;
+            Ok(Box::into_raw(Box::new(FfiCompiledIndexStruct { compiled })) as *mut c_void)
+        })
+    })
+}
+
+/// Encode tagged values into exactly the compiled layout's width.
+///
+/// `values` may be NULL only when `values_count` is zero. A non-empty array must
+/// be correctly aligned and point to `values_count` readable
+/// `TmslIndexStructValue` values; count arithmetic and alignment are validated,
+/// but provenance cannot be. `out_data`/`out_data_len` must be aligned writable
+/// slots that do not overlap (adjacent is allowed). On success `out_data` is a
+/// malloc'd buffer of `out_data_len` bytes that must be released with
+/// `tmsl_data_free`. On error no output is published.
+#[no_mangle]
+pub extern "C" fn tmsl_compiled_index_struct_encode(
+    compiled: *mut c_void,
+    values: *const TmslIndexStructValue,
+    values_count: usize,
+    out_data: *mut *mut c_uchar,
+    out_data_len: *mut usize,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> c_int {
+    run_int(err_buf, err_buf_len, || {
+        validate_output_slot(out_data, "out_data")?;
+        validate_output_slot(out_data_len, "out_data_len")?;
+        validate_output_slot_pair(out_data, "out_data", out_data_len, "out_data_len")?;
+        validate_index_struct_values(values, values_count)?;
+        let ffi_values: &[TmslIndexStructValue] = if values_count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(values, values_count) }
+        };
+        // Validate every tag/value before encoding so no partial result exists.
+        let core_values = ffi_values
+            .iter()
+            .map(|value| index_struct_value_from_ffi(*value))
+            .collect::<timslite::Result<Vec<_>>>()?;
+        with_compiled_index_struct(compiled, |compiled| {
+            let encoded = compiled.encode(&core_values)?;
+            write_alloc_bytes(&encoded, out_data, out_data_len)?;
+            Ok(0)
+        })
+    })
+}
+
+/// Decode index bytes that are exactly the compiled layout's width.
+///
+/// `index_data` may be NULL only when `index_data_len` is zero. A non-empty
+/// buffer must point to `index_data_len` readable bytes; length and alignment
+/// are validated, but provenance cannot be. `out_values`/`out_count` must be
+/// aligned writable slots that do not overlap (adjacent is allowed). On success
+/// `out_values` is a malloc'd array of `out_count` tagged values that must be
+/// released with `tmsl_index_struct_values_free`; a zero-field layout publishes
+/// NULL with count zero. On error no output is published.
+#[no_mangle]
+pub extern "C" fn tmsl_compiled_index_struct_decode(
+    compiled: *mut c_void,
+    index_data: *const c_uchar,
+    index_data_len: usize,
+    out_values: *mut *mut TmslIndexStructValue,
+    out_count: *mut usize,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> c_int {
+    run_int(err_buf, err_buf_len, || {
+        validate_output_slot(out_values, "out_values")?;
+        validate_output_slot(out_count, "out_count")?;
+        validate_output_slot_pair(out_values, "out_values", out_count, "out_count")?;
+        let bytes = checked_input_slice(index_data, index_data_len)?;
+        with_compiled_index_struct(compiled, |compiled| {
+            let decoded = compiled.decode(bytes)?;
+            write_index_struct_values(&decoded, out_values, out_count)?;
+            Ok(0)
+        })
+    })
+}
+
+/// Release a compiled index struct handle. Safe to call with NULL.
+#[no_mangle]
+pub extern "C" fn tmsl_compiled_index_struct_free(compiled: *mut c_void) {
+    if !compiled.is_null() {
+        unsafe {
+            drop(Box::from_raw(compiled as *mut FfiCompiledIndexStruct));
+        }
+    }
+}
+
+/// Free a tagged value array returned by `tmsl_compiled_index_struct_decode`.
+///
+/// Safe to call with NULL (does nothing).
+#[no_mangle]
+pub extern "C" fn tmsl_index_struct_values_free(values: *mut TmslIndexStructValue, _count: usize) {
+    if !values.is_null() {
+        unsafe {
+            free(values.cast::<c_void>());
         }
     }
 }
@@ -2919,5 +3287,69 @@ pub extern "C" fn tmsl_free_inspect_result(result: *mut TmslInspectResult) {
             drop(CString::from_raw(info.base_dir));
             info.base_dir = ptr::null_mut();
         }
+    }
+}
+
+#[cfg(test)]
+mod index_struct_validation_tests {
+    use super::*;
+
+    #[repr(align(8))]
+    struct AlignedBytes([u8; 64]);
+
+    #[test]
+    fn validate_values_accepts_empty_and_aligned() {
+        assert!(validate_index_struct_values(std::ptr::null(), 0).is_ok());
+        let value = index_struct_value_to_ffi(IndexStructValue::U64(1));
+        assert!(validate_index_struct_values(&value, 1).is_ok());
+    }
+
+    #[test]
+    fn validate_values_rejects_null() {
+        assert!(validate_index_struct_values(std::ptr::null(), 1).is_err());
+    }
+
+    #[test]
+    fn validate_values_rejects_oversized_count_before_deref() {
+        let value = index_struct_value_to_ffi(IndexStructValue::U64(0));
+        assert!(validate_index_struct_values(&value, usize::MAX).is_err());
+    }
+
+    #[test]
+    fn validate_values_rejects_misaligned_pointer() {
+        let storage = AlignedBytes([0u8; 64]);
+        let misaligned = unsafe { storage.0.as_ptr().add(1) } as *const TmslIndexStructValue;
+        assert!(validate_index_struct_values(misaligned, 1).is_err());
+    }
+
+    #[test]
+    fn validate_output_slot_accepts_aligned_and_rejects_null_or_misaligned() {
+        let mut slot: usize = 0;
+        assert!(validate_output_slot(&mut slot, "slot").is_ok());
+        assert!(validate_output_slot(std::ptr::null_mut::<usize>(), "slot").is_err());
+        let mut storage = AlignedBytes([0u8; 64]);
+        let misaligned = unsafe { storage.0.as_mut_ptr().add(1) } as *mut usize;
+        assert!(validate_output_slot(misaligned, "slot").is_err());
+    }
+
+    #[test]
+    fn checked_input_slice_rejects_oversized_length_before_slice_creation() {
+        let data = [0u8; 1];
+        assert!(checked_input_slice(data.as_ptr(), usize::MAX).is_err());
+    }
+
+    #[test]
+    fn validate_output_slot_pair_allows_adjacent_and_rejects_overlap() {
+        let mut storage = AlignedBytes([0u8; 64]);
+        let base = storage.0.as_mut_ptr();
+        let first = base as *mut *mut c_uchar;
+        let adjacent = unsafe { base.add(8) } as *mut usize;
+        assert!(validate_output_slot_pair(first, "first", adjacent, "adjacent").is_ok());
+
+        let same = base as *mut usize;
+        assert!(validate_output_slot_pair(first, "first", same, "same").is_err());
+
+        let partial = unsafe { base.add(4) } as *mut usize;
+        assert!(validate_output_slot_pair(first, "first", partial, "partial").is_err());
     }
 }

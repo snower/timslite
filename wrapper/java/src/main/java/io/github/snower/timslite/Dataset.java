@@ -515,6 +515,35 @@ public final class Dataset implements AutoCloseable {
     }
 
     /**
+     * Compiles a fixed-length index layout against this dataset's immutable
+     * {@code indexDataSize}.
+     *
+     * <p>The format is an optional {@code >}/{@code <} byte-order prefix
+     * followed by type codes ({@code b B h H i I l L q Q f d}); big-endian is
+     * the default. The returned codec is detached from this dataset and keeps
+     * working after the dataset closes.</p>
+     *
+     * @param format index layout description such as {@code ">HBI"}
+     * @return an opaque compiled codec that must be closed
+     * @throws io.github.snower.timslite.errors.InvalidDataException if the
+     *         format is invalid or wider than {@code indexDataSize}
+     * @throws TmslException if compilation fails
+     */
+    public CompiledIndexStruct compileIndexStruct(String format) {
+        checkNotClosed();
+        if (format == null) {
+            throw new IllegalArgumentException("format must not be null");
+        }
+        try {
+            io.github.snower.timslite.uniffi.CompiledIndexStructBridge structBridge =
+                    bridge.compileIndexStruct(format);
+            return new CompiledIndexStruct(structBridge);
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
      * Queries records in the given range that match a compiled index filter.
      *
      * @param startTs     start of range (inclusive)
