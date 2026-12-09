@@ -5,6 +5,13 @@
 
 pub mod segment;
 
+mod codec;
+mod field;
+mod filter;
+
+pub use self::codec::{CompiledIndexStruct, IndexStructValue};
+pub use self::filter::{CompiledIndexFilter, IndexFilter, IndexFilterValue};
+
 use std::collections::{
     btree_map::{Entry, OccupiedEntry},
     BTreeMap,
@@ -20,7 +27,6 @@ use crate::bg::SegmentDirtySink;
 use crate::config::index_entry_stride;
 use crate::error::{Result, TmslError};
 use crate::header::INDEX_HEADER_SIZE;
-use crate::CompiledIndexFilter;
 
 pub(crate) enum IndexSegmentEntryState {
     Open(IndexSegment),

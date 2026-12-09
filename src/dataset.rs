@@ -34,7 +34,7 @@ use crate::queue::{
 use crate::segment::data::MAX_RECORD_DATA_SIZE;
 use crate::segment::ReadIndexEntry;
 use crate::segment::{DataSegmentArchiveSink, DataSegmentSet, SegmentStats};
-use crate::{CompiledIndexFilter, IndexFilter};
+use crate::{CompiledIndexFilter, CompiledIndexStruct, IndexFilter};
 
 type QueueCondvarPair = Arc<QueueNotifier>;
 
@@ -469,6 +469,14 @@ impl DataSet {
     pub fn compile_index_filter(&self, index_filter: &IndexFilter) -> Result<CompiledIndexFilter> {
         self.with_inner_ref(|inner| {
             CompiledIndexFilter::compile(index_filter, inner.config.index_data_size)
+        })
+    }
+
+    /// Compile a fixed-length index layout against this dataset's immutable
+    /// index width. The result is detached and usable after the dataset closes.
+    pub fn compile_index_struct(&self, format: &str) -> Result<CompiledIndexStruct> {
+        self.with_inner_ref(|inner| {
+            CompiledIndexStruct::compile(format, inner.config.index_data_size)
         })
     }
 

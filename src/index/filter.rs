@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use super::field::{read_bits, ByteOrder as Endian, FieldKind};
 use crate::error::{Result, TmslError};
 
 /// Maximum nesting depth of a filter document.
@@ -261,18 +262,6 @@ fn serialize(expr: Expr, nodes: &mut Vec<Node>, child_refs: &mut Vec<u32>) -> u3
 
 // ── Field predicates ────────────────────────────────────────────────────────
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Endian {
-    Little,
-    Big,
-}
-
-#[derive(Clone, Copy)]
-enum FieldKind {
-    Int { signed: bool, width: u8 },
-    Float { width: u8 },
-}
-
 #[derive(Clone, Copy)]
 enum FieldSource {
     Bytes { offset: u32, endian: Endian },
@@ -457,27 +446,6 @@ impl FloatSet {
                 .is_ok()
         }
     }
-}
-
-/// Read `width` bytes at `offset` as a little- or big-endian unsigned integer.
-fn read_bits(bytes: &[u8], offset: u32, width: usize, endian: Endian) -> Option<u64> {
-    let start = offset as usize;
-    let end = start.checked_add(width)?;
-    let slice = bytes.get(start..end)?;
-    let mut raw = 0u64;
-    match endian {
-        Endian::Little => {
-            for (index, byte) in slice.iter().enumerate() {
-                raw |= (*byte as u64) << (8 * index);
-            }
-        }
-        Endian::Big => {
-            for byte in slice {
-                raw = (raw << 8) | (*byte as u64);
-            }
-        }
-    }
-    Some(raw)
 }
 
 // ── Compiler ────────────────────────────────────────────────────────────────
@@ -870,56 +838,18 @@ fn parse_field_key(key: &str, index_data_size: u32, path: &str) -> Result<FieldS
     }
 
     let endian = prefixed_endian.unwrap_or(Endian::Big);
-    let kind = match type_code {
-        b'b' => FieldKind::Int {
-            signed: true,
-            width: 1,
-        },
-        b'B' => FieldKind::Int {
-            signed: false,
-            width: 1,
-        },
-        b'h' => FieldKind::Int {
-            signed: true,
-            width: 2,
-        },
-        b'H' => FieldKind::Int {
-            signed: false,
-            width: 2,
-        },
-        b'i' | b'l' => FieldKind::Int {
-            signed: true,
-            width: 4,
-        },
-        b'I' | b'L' => FieldKind::Int {
-            signed: false,
-            width: 4,
-        },
-        b'q' => FieldKind::Int {
-            signed: true,
-            width: 8,
-        },
-        b'Q' => FieldKind::Int {
-            signed: false,
-            width: 8,
-        },
-        b'f' => FieldKind::Float { width: 4 },
-        b'd' => FieldKind::Float { width: 8 },
-        _ => {
-            return Err(invalid(
-                path,
-                format!("unknown field type code '{}'", type_code as char),
-            ))
-        }
-    };
+    let kind = FieldKind::from_code(type_code).ok_or_else(|| {
+        invalid(
+            path,
+            format!("unknown field type code '{}'", type_code as char),
+        )
+    })?;
     let digits = &rest[1..];
     let offset_text = parse_decimal_digits(digits, path, "field offset")?;
     let offset: u32 = offset_text
         .parse()
         .map_err(|_| invalid(path, "field offset is out of range"))?;
-    let width = match kind {
-        FieldKind::Int { width, .. } | FieldKind::Float { width } => width,
-    };
+    let width = kind.width();
     let end = offset as u64 + width as u64;
     if end > index_data_size as u64 {
         return Err(invalid(

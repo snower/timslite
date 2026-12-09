@@ -336,6 +336,8 @@ DataSet::write(timestamp, data):
 
 #### 固定长度索引数据
 
+应用如需按数值布局构建或读取索引字节，见[定长索引数据编解码架构](index-struct.md)。
+
 Rust `DataSet` 提供 `write_with_index_data(ts, data, index_data)`、`write_now_with_index_data(data, index_data)`、`append_with_index_data(ts, data, index_data)`、`append_now_with_index_data(data, index_data)`，返回 `Result<()>`。`index_data: &[u8]` 必须恰好为创建 dataset 时配置的 `index_data_size` 字节；长度错误在修改数据前返回 `InvalidData`。配置为零时只接受空切片。
 
 显式写入和非空追加会替换整个扩展区，不拼接索引数据。空追加仍是 no-op，但显式 API 仍校验索引数据长度。旧 API 新建时填零，更新已有记录时保留扩展区。delete 清零；删除后重写视为新建。队列通知、缓存失效和 Journal 语义不变；Journal 不记录扩展字节。
