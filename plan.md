@@ -59,6 +59,7 @@
 | 48 | Wall-clock Retention Timestamp Units | ⏳ 待实现 | `timestamp_units_per_seconds` 配置、持久化、retention 与 wrapper 同步 |
 | 49 | Compact Index | ✅ 完成 | [phase-49-compact-index.md](docs/plan/phase-49-compact-index.md) |
 | 50 | 稀疏索引乱序补点 | ✅ 核心已实现 | [phase-50-sparse-index-backfill.md](docs/plan/phase-50-sparse-index-backfill.md) |
+| 50 后续 | 稀疏满段补点扩容替代分裂 | ✅ 已实现 | [phase-50-sparse-backfill-growth.md](docs/plan/phase-50-sparse-backfill-growth.md) |
 | 51 | DataSet 固定长度索引数据 | ✅ 完成 | [phase-51-dataset-index-data.md](docs/plan/phase-51-dataset-index-data.md) |
 | 52 | 固定长度索引数据 wrapper | ✅ 完成 | [phase-52-wrapper-index-data.md](docs/plan/phase-52-wrapper-index-data.md) |
 | 53 | 索引过滤查询 | ✅ 完成 | [phase-53-index-filter-query.md](docs/plan/phase-53-index-filter-query.md) |

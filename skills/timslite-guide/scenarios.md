@@ -475,7 +475,7 @@ assert_eq!(ds.read_latest()?, Some((150, b"latest".to_vec())));
 assert!(ds.append(120, b"more").is_err()); // Still older than latest.
 ```
 
-`index_reserved_size` keeps index slots available for sparse backfill when rolling segments. The sparse default is 1024 bytes; explicit `0` disables the reserve, not backfill. Older inserts within retention can still succeed, but may shift more slots or split a segment. For sustained random historical writes, benchmark your timestamp distribution before relying on tail-write performance.
+`index_reserved_size` keeps index slots available for sparse backfill when rolling segments. The sparse default is 1024 bytes; explicit `0` disables the reserve, not backfill. Older inserts within retention can still succeed, but may shift more slots or grow a full sparse segment. For sustained random historical writes, benchmark your timestamp distribution before relying on tail-write performance.
 
 ---
 

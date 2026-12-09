@@ -174,7 +174,7 @@ Offset  Size  Field                    Description
 |-----------------|------|------|---------|------|
 | 0x01 | created_at | 8 | i64 LE | 创建时间(unix ms) |
 | 0x02 | file_offset | 8 | i64 LE | data segment: `segment.file_offset` (数据区逻辑全局起点, 不含 header); index segment: 起始 timestamp |
-| 0x03 | file_size | 8 | u64 LE | 文件总大小(字节) — 始终记录 max segment_size |
+| 0x03 | file_size | 8 | u64 LE | 配置段大小（字节），不是实际文件长度；稀疏索引补点可以超出 |
 | 0x04 | compress_level | 1 | u8 | 压缩级别 |
 | 0x05 | compress_type | 1 | u8 | Compression algorithm: 0=zstd, 1=deflate |
 
@@ -392,7 +392,7 @@ struct IndexEntry {
 
 - All on-disk multi-byte integers use little-endian encoding.
 - Dataset meta `data_segment_size` / `index_segment_size` are `u64 LE`.
-- Data/index segment header immutable meta `file_size` is `u64 LE`; it records the configured max segment size, not the current lazy-allocated physical file length.
+- Data/index segment header immutable meta `file_size` is `u64 LE` and records the declared segment size, not actual physical length. For sparse index files it is the nominal segment size for forward rolling and may be exceeded by backfill; data and continuous index files remain capped.
 - The active format no longer has segment header `file_size:u32`. The project is still in initial development, so no old-layout compatibility shim is required.
 - Dataset meta and data/index segment header immutable meta both store `compress_type:u8`.
 - `compress_type = 0` means zstd and is the default for new stores, datasets, and segments. `compress_type = 1` means deflate.
@@ -407,7 +407,7 @@ Active segment header immutable TLV set:
 |-----------------|------|--------|------|-------------|
 | 0x01 | created_at | 8 | i64 LE | Creation time in unix milliseconds |
 | 0x02 | file_offset | 8 | i64 LE | Data segment logical base offset or index segment base timestamp |
-| 0x03 | file_size | 8 | u64 LE | Configured max segment size |
+| 0x03 | file_size | 8 | u64 LE | Nominal segment size; sparse index backfill may exceed it |
 | 0x04 | compress_level | 1 | u8 | Compression level |
 | 0x05 | compress_type | 1 | u8 | Compression algorithm: 0=zstd, 1=deflate |
 

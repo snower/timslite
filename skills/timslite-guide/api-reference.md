@@ -43,7 +43,7 @@ Creates a new dataset with explicit parameters.
 - `name`: Dataset name, must match `^[0-9A-Za-z_-]+$`, max 255 bytes
 - `dataset_type`: Dataset type, same naming rules
 - `data_segment_size`: Max data segment file size in bytes (must be > 0)
-- `index_segment_size`: Max index segment file size in bytes (must be > 0)
+- `index_segment_size`: Nominal index segment size in bytes (must be > 0); sparse backfill may exceed it
 - `compress_level`: Compression level 0-9 (clamped to 9 if > 9)
 - `index_continuous`: 0 = sparse mode, 1 = continuous mode
 - `retention_window`: Retention window in timestamp units (0 = no limit)
@@ -858,7 +858,7 @@ maturin develop --release  # Release build
 - No filler entries for missing timestamps
 - `write(ts)` with `ts < latest` and existing index entry → out-of-order rewrite
 - `write(ts)` with `ts < latest` and no index entry → insert a missing point. The latest timestamp does not move backward; `append()` still rejects older timestamps.
-- **Typical workload:** occasional arrivals a short time late, near the write tail. Older inserts within retention can shift slots or split a full segment; benchmark sustained random historical writes separately.
+- **Typical workload:** occasional arrivals a short time late, near the write tail. Older inserts within retention can shift slots or grow a full sparse segment; benchmark sustained random historical writes separately.
 - Set `index_reserved_size` on the dataset config builder to override the 1024-byte sparse default. Explicit `0` disables the reserve, not backfill. Continuous mode defaults to `0` and requires it.
 - `write(ts)` with `ts == latest` → correction write (in-place modify if pending)
 

@@ -13,7 +13,7 @@
 
 - data segment 初始 256KiB。
 - index segment 初始 4KiB。
-- 写入时逐步扩容, 最大到 `data_segment_size` / `index_segment_size`。
+- 写入时逐步扩容，通常增长到 `data_segment_size` / `index_segment_size`。只有稀疏索引满段补点可以超过名义段大小，见[时间索引 §7.9](time-index.md#79-稀疏索引乱序补点)。
 - 新分段文件名和逻辑路由仍基于 max segment size, 不基于当前物理文件大小。
 
 ## 24.2 配置参数

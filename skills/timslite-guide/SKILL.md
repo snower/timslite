@@ -126,7 +126,7 @@ Build the `timslitecffi` shared library with `cargo build --manifest-path wrappe
 | Field | Default | Purpose |
 |-------|---------|---------|
 | `data_segment_size` | from StoreConfig | Data segment max file size |
-| `index_segment_size` | from StoreConfig | Index segment max file size |
+| `index_segment_size` | from StoreConfig | Nominal roll size; sparse backfill can exceed it |
 | `initial_data_segment_size` | from StoreConfig | Lazy allocation initial size |
 | `initial_index_segment_size` | from StoreConfig | Lazy allocation initial size |
 | `compress_level` | from StoreConfig | Compression level (0-9) |
@@ -152,7 +152,7 @@ Setup and signatures: [Rust](rust/api-reference.md#fixed-length-index-data), [Py
 
 **Typical workload: occasional records arriving a short time late, near the write tail.** For example, after writing timestamps `100` and `150`, sparse `write(120, data)` inserts the missing point. It does not move the latest timestamp backward. `append(120, data)` still rejects the older timestamp.
 
-Sparse backfill can target older in-retention timestamps, but frequent random writes deep in history are not the workload it is optimized for. A historical insertion may shift index slots or split a full segment. See [Scenario 11](scenarios.md#scenario-11-out-of-order-write-in-sparse-mode) for an example and [Index Modes](api-reference.md#10-index-modes) for continuous-mode behavior.
+Sparse backfill can target older in-retention timestamps, but frequent random writes deep in history are not the workload it is optimized for. A historical insertion may shift index slots or grow a full sparse segment. See [Scenario 11](scenarios.md#scenario-11-out-of-order-write-in-sparse-mode) for an example and [Index Modes](api-reference.md#10-index-modes) for continuous-mode behavior.
 
 ## Common Mistakes
 

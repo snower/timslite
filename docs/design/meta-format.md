@@ -161,7 +161,7 @@ Active dataset meta TLV set:
 | Type (hex) | Name | Length | Type | Description |
 |------------|------|--------|------|-------------|
 | 0x01 | data_segment_size | 8 | u64 LE | Data segment max size |
-| 0x02 | index_segment_size | 8 | u64 LE | Index segment max size |
+| 0x02 | index_segment_size | 8 | u64 LE | Nominal index segment size (also the continuous-mode hard cap) |
 | 0x03 | compress_level | 1 | u8 | Compression level |
 | 0x04 | create_time | 8 | i64 LE | Dataset creation time in unix milliseconds |
 | 0x05 | index_continuous | 1 | u8 | 0=non-continuous, 1=continuous |

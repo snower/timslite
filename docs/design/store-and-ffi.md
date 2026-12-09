@@ -195,6 +195,7 @@ Python、Node.js、Java、.NET 和 C ABI wrapper 都应依赖 `timslite` 的公�
 
 - 稀疏 `write` 支持插入缺失的历史时间点；`append` 顺序限制不变。范围查询使用核心索引扫描，wrapper 不重复实现游标逻辑，也不改变各自已有的惰性迭代或快照语义。
 - 创建 dataset 时可显式设置 `index_reserved_size`（字节）；省略时沿用核心默认值（稀疏 1024、连续 0），显式 0 禁用预留但不禁用稀疏补点。C ABI 通过 `tmsl_dataset_create_with_config_and_index_reserved_size` 传入此值，不扩大现有配置结构体。
+- 满段稀疏补点由核心按完整槽位扩容（每次至少 16 槽），不分裂。稀疏 `index_segment_size` 仍控制正序滚段，但实际索引文件可以更大；已越过原上限的文件不能由旧版核心打开。wrapper API 不变。
 - 固定长度索引数据通过独立的 `*_with_index_data` API 暴露，旧方法和记录类型不变。Python 和 Node.js 的点读返回三元组；Java 和 .NET 返回 `RecordWithIndexData`；C ABI 点读返回两个独立的缓冲区，由调用方按现有分配器约定释放。所有 wrapper 复用 [Rust DataSet 契约](dataset-operations.md#固定长度索引数据)，不在读取中增加过滤。
 - Store wrapper 可保留语言层自己的 object id, 但不得依赖主 crate 的 FFI handle registry。
 - Dataset wrapper 应直接持有 `DataSet` 或 `Arc<DataSet>`。

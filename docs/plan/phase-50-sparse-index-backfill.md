@@ -1,5 +1,7 @@
 # Phase 50: 稀疏索引乱序补点实施计划
 
+> 本文记录初版设计。满段均分已由[原地扩容后续计划](phase-50-sparse-backfill-growth.md)替代；当前契约以[时间索引 §7.9](../design/time-index.md#79-稀疏索引乱序补点)为准。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 让稀疏 dataset 插入未建索引的历史点，降低尾部迟到引起的建段频率。

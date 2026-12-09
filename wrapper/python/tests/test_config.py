@@ -160,8 +160,8 @@ class TestConfig:
                 (150, 3),
             ]
 
-    def test_index_reserved_size_explicit_zero_reverse_cursor_split(self, tmpdir):
-        """Explicit zero keeps the 208-byte split fixture live for both iterators."""
+    def test_index_reserved_size_explicit_zero_reverse_cursor_growth(self, tmpdir):
+        """A full segment grows without changing its key or breaking live iterators."""
         import os
 
         config = timslite.StoreConfig(
@@ -170,19 +170,21 @@ class TestConfig:
         )
         with timslite.Store.open(tmpdir, config) as store:
             store.create_dataset(
-                "sparse-split",
+                "sparse-growth",
                 "data",
                 index_segment_size=208,
                 initial_index_segment_size=208,
                 index_reserved_size=0,
             )
-            ds = store.open_dataset("sparse-split", "data")
+            ds = store.open_dataset("sparse-growth", "data")
             for ts in [100, 110, 130, 140, 150]:
                 ds.write(ts, b"seed")
 
             index_dir = os.path.join(ds.data_dir, "index")
             before = sorted(name for name in os.listdir(index_dir) if name.isdigit())
             assert len(before) == 1
+            index_path = os.path.join(index_dir, before[0])
+            assert os.path.getsize(index_path) == 208
 
             records = ds.query(100, 150)
             records.reverse()
@@ -191,11 +193,12 @@ class TestConfig:
             assert next(records)[0] == 150
             assert next(lengths)[0] == 150
 
-            # The backfill overflows the 208-byte segment and forces a split.
+            # With no reserve, the full segment grows by the minimum 16 slots.
             ds.write(120, b"backfill")
 
             after = sorted(name for name in os.listdir(index_dir) if name.isdigit())
-            assert len(after) == 2
+            assert after == before
+            assert os.path.getsize(index_path) == 208 + 16 * 16
 
             expected = [140, 130, 120, 110, 100]
             assert [next(records)[0] for _ in range(5)] == expected

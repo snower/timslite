@@ -273,6 +273,9 @@ pub struct IndexSegment {
     /// Physical byte offset where index entries start in this file.
     pub header_size: u64,
     dirty_sink: Option<SegmentDirtySink>,
+    /// Test hook to simulate a mapping failure after `set_len` succeeds.
+    #[cfg(test)]
+    fail_next_resize_remap: bool,
 }
 
 pub(crate) fn capacity_for_file_size(
@@ -340,12 +343,15 @@ fn validate_index_file(
         }
     }
     let actual_file_size = mmap.len() as u64;
-    if actual_file_size > metadata.file_size {
+    if index_continuous && actual_file_size > metadata.file_size {
         return Err(TmslError::InvalidData(format!(
             "index file length {} exceeds immutable file_size {}",
             actual_file_size, metadata.file_size
         )));
     }
+    // Sparse backfill may grow the physical file past the immutable nominal
+    // `file_size`; it still has to stay entry-aligned and encompass
+    // `wrote_position`.
     let entries_capacity = capacity_for_file_size(actual_file_size, header_size, stride)?;
     if !(actual_file_size - header_size).is_multiple_of(stride as u64) {
         return Err(TmslError::InvalidData(format!(
@@ -494,7 +500,7 @@ impl IndexSegment {
         )
     }
 
-    /// Create a segment that must not already exist. Used for sparse splits and
+    /// Create a segment that must not already exist. Used for sparse preludes and
     /// prelude segments so a failed preparation can never overwrite a file.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_exclusive_with_compression(
@@ -604,6 +610,8 @@ impl IndexSegment {
             max_file_size,
             header_size,
             dirty_sink: None,
+            #[cfg(test)]
+            fail_next_resize_remap: false,
         })
     }
 
@@ -657,6 +665,8 @@ impl IndexSegment {
             max_file_size,
             header_size,
             dirty_sink: None,
+            #[cfg(test)]
+            fail_next_resize_remap: false,
         })
     }
 
@@ -733,8 +743,50 @@ impl IndexSegment {
     }
 
     /// Insert an already encoded slot at `entry_index`, shifting later full slots
-    /// (including custom bytes and padding) to the right.
+    /// (including custom bytes and padding) to the right. Growth is capped at the
+    /// nominal maximum capacity.
     pub(crate) fn insert_raw_slot_at(&mut self, entry_index: usize, bytes: &[u8]) -> Result<()> {
+        self.validate_raw_slot_insert(entry_index, bytes)?;
+        if self.wrote_count >= self.max_entries_capacity()? {
+            return Err(TmslError::SegmentFull);
+        }
+        // Expansion is the only fallible preparation step; it happens before
+        // any slot is moved.
+        self.ensure_min_capacity(self.wrote_count + 1)?;
+        self.insert_raw_slot_assuming_capacity(entry_index, bytes)
+    }
+
+    /// Insert a raw slot into a sparse segment, growing the physical file past
+    /// the nominal maximum by `growth_slots` complete slots when needed. The
+    /// growth increment is applied relative to the current physical capacity.
+    pub(crate) fn insert_raw_slot_at_growing(
+        &mut self,
+        entry_index: usize,
+        bytes: &[u8],
+        growth_slots: u64,
+    ) -> Result<()> {
+        self.validate_raw_slot_insert(entry_index, bytes)?;
+        if self.wrote_count >= self.entries_capacity {
+            let needed = self
+                .wrote_count
+                .checked_add(1)
+                .ok_or_else(|| TmslError::InvalidData("index segment capacity overflow".into()))?;
+            let target = self
+                .entries_capacity
+                .checked_add(usize::try_from(growth_slots.max(1)).map_err(|_| {
+                    TmslError::InvalidData(
+                        "sparse index growth step exceeds addressable capacity".into(),
+                    )
+                })?)
+                .ok_or_else(|| TmslError::InvalidData("index segment capacity overflow".into()))?
+                .max(needed);
+            // All fallible preparation happens before any slot is moved.
+            self.resize_to_capacity(target)?;
+        }
+        self.insert_raw_slot_assuming_capacity(entry_index, bytes)
+    }
+
+    fn validate_raw_slot_insert(&self, entry_index: usize, bytes: &[u8]) -> Result<()> {
         if bytes.len() != self.entry_stride {
             return Err(TmslError::InvalidData(format!(
                 "index slot length {} does not match stride {}",
@@ -748,13 +800,16 @@ impl IndexSegment {
                 self.wrote_count
             )));
         }
-        if self.wrote_count >= self.max_entries_capacity()? {
-            return Err(TmslError::SegmentFull);
-        }
-        // Expansion is the only fallible preparation step; it happens before
-        // any slot is moved.
-        self.ensure_min_capacity(self.wrote_count + 1)?;
+        Ok(())
+    }
 
+    /// Shift and store a slot; the caller must have validated bounds and made
+    /// sure `entries_capacity > wrote_count`.
+    fn insert_raw_slot_assuming_capacity(
+        &mut self,
+        entry_index: usize,
+        bytes: &[u8],
+    ) -> Result<()> {
         let stride = self.entry_stride;
         let move_start = self.header_size as usize + entry_index * stride;
         let move_end = self.header_size as usize + self.wrote_count * stride;
@@ -798,69 +853,6 @@ impl IndexSegment {
         self.last_accessed_at = Instant::now();
         self.mark_dirty();
         Ok(())
-    }
-
-    /// Borrow a full raw slot including custom bytes and padding.
-    pub(crate) fn raw_slot(&self, entry_index: usize) -> Result<&[u8]> {
-        if entry_index >= self.wrote_count {
-            return Err(TmslError::InvalidData(format!(
-                "index slot {entry_index} exceeds wrote_count {}",
-                self.wrote_count
-            )));
-        }
-        let mmap = self
-            .mmap
-            .as_ref()
-            .ok_or_else(|| TmslError::MmapError("index segment closed".into()))?;
-        let pos = self.entry_pos(entry_index);
-        Ok(&mmap[pos..pos + self.entry_stride])
-    }
-
-    /// Commit a smaller valid entry range without shrinking the file. Slots that
-    /// leave the valid range are fully cleared. This is intentionally infallible:
-    /// callers invoke it only after all fallible preparation succeeded.
-    pub(crate) fn truncate_entries_committed(&mut self, new_count: usize) {
-        debug_assert!(new_count <= self.wrote_count);
-        let old_count = self.wrote_count;
-        let stride = self.entry_stride;
-        {
-            let mmap = self.mmap.as_mut().expect("index segment must be open");
-            for index in new_count..old_count {
-                let pos = self.header_size as usize + index * stride;
-                mmap[pos..pos + stride].fill(0);
-            }
-            let abs_pos = self.header_size + new_count as u64 * stride as u64;
-            let _ = write_index_wrote_position_to_mmap(mmap, abs_pos);
-        }
-        self.wrote_count = new_count;
-        self.last_accessed_at = Instant::now();
-        self.mark_dirty();
-    }
-
-    /// Replace the valid prefix with prepared raw slots and clear the old tail.
-    /// This is intentionally infallible: the caller validates slot lengths and
-    /// bounds before invoking it, and no fallible step may follow.
-    pub(crate) fn rewrite_prefix_committed(&mut self, slots: &[&[u8]]) {
-        debug_assert!(slots.len() <= self.wrote_count);
-        debug_assert!(slots.iter().all(|slot| slot.len() == self.entry_stride));
-        let old_count = self.wrote_count;
-        let stride = self.entry_stride;
-        {
-            let mmap = self.mmap.as_mut().expect("index segment must be open");
-            for (index, bytes) in slots.iter().enumerate() {
-                let pos = self.header_size as usize + index * stride;
-                mmap[pos..pos + stride].copy_from_slice(bytes);
-            }
-            for index in slots.len()..old_count {
-                let pos = self.header_size as usize + index * stride;
-                mmap[pos..pos + stride].fill(0);
-            }
-            let abs_pos = self.header_size + slots.len() as u64 * stride as u64;
-            let _ = write_index_wrote_position_to_mmap(mmap, abs_pos);
-        }
-        self.wrote_count = slots.len();
-        self.last_accessed_at = Instant::now();
-        self.mark_dirty();
     }
 
     /// Read only the timestamp of a slot when the mmap is already open.
@@ -907,7 +899,7 @@ impl IndexSegment {
     }
 
     /// Grow the file to at least `target_capacity` entries. The previous mmap is
-    /// only replaced after the new mapping succeeds.
+    /// only replaced after the new mapping succeeds. Capped at `max_file_size`.
     pub(crate) fn expand_to_capacity(&mut self, target_capacity: usize) -> Result<()> {
         let current_capacity =
             capacity_for_file_size(self.current_file_size, self.header_size, self.entry_stride)?;
@@ -922,13 +914,68 @@ impl IndexSegment {
                 self.max_file_size
             )));
         }
-        let target = self.header_size + target_capacity as u64 * self.entry_stride as u64;
+        self.resize_to_capacity(target_capacity)
+    }
+
+    /// Resize the mmap-backed file to `target_capacity` entries. This is
+    /// intentionally uncapped: callers enforce the nominal maximum when needed.
+    ///
+    /// The physical length is only ever extended, never shrunk, so a file grown
+    /// by an earlier partial attempt is reused. On Windows a live mapping blocks
+    /// extending the file, so the previous view is dropped before `set_len` and
+    /// recovery is lazy (`ensure_open` remaps later). On Unix the previous view
+    /// is kept until the new mapping succeeds, so a failed remap leaves the
+    /// segment usable. Entry counts and capacity are only published once the new
+    /// mapping exists, so a failed remap leaves the logical state untouched.
+    fn resize_to_capacity(&mut self, target_capacity: usize) -> Result<()> {
+        let current_capacity =
+            capacity_for_file_size(self.current_file_size, self.header_size, self.entry_stride)?;
+        if target_capacity <= current_capacity {
+            return Ok(());
+        }
+        let target_capacity_u64 = u64::try_from(target_capacity)
+            .map_err(|_| TmslError::InvalidData("index segment capacity overflow".into()))?;
+        let entry_stride = u64::try_from(self.entry_stride)
+            .map_err(|_| TmslError::InvalidData("index entry stride overflow".into()))?;
+        let entry_bytes = target_capacity_u64
+            .checked_mul(entry_stride)
+            .ok_or_else(|| TmslError::InvalidData("index segment capacity overflow".into()))?;
+        let target = self
+            .header_size
+            .checked_add(entry_bytes)
+            .ok_or_else(|| TmslError::InvalidData("index segment file size overflow".into()))?;
+
         let file = OpenOptions::new().read(true).write(true).open(&self.path)?;
-        file.set_len(target)?;
+        let actual = file.metadata()?.len();
+        // Reuse (and never shrink) a file already enlarged by a failed attempt.
+        let target = target.max(actual);
+
+        // Windows rejects extending a file while a mapped view of it is live.
+        // Drop the view first; a later `ensure_open` remaps if this fails.
+        #[cfg(windows)]
+        {
+            if let Some(previous) = self.mmap.as_ref() {
+                previous.flush()?;
+            }
+            self.mmap = None;
+        }
+
+        if target != actual {
+            file.set_len(target)?;
+        }
+        #[cfg(test)]
+        if self.fail_next_resize_remap {
+            self.fail_next_resize_remap = false;
+            return Err(TmslError::MmapError("injected index remap failure".into()));
+        }
         let new_mmap = unsafe { MmapMut::map_mut(&file)? };
+        // Publish the new mapping and bookkeeping only after it exists. On Unix a
+        // failed remap left the previous view in place; on Windows it is lazily
+        // recovered. The enlarged aligned file is reused by the next attempt.
         self.mmap = Some(new_mmap);
         self.current_file_size = target;
-        self.entries_capacity = target_capacity;
+        self.entries_capacity =
+            capacity_for_file_size(target, self.header_size, self.entry_stride)?;
         self.mark_dirty();
         Ok(())
     }
@@ -1805,17 +1852,105 @@ pub(crate) fn inspect_index_file(
 
 /// Read the last entry's timestamp from an index segment file, if non-empty.
 ///
-/// Opens the file in read-only mmap mode (safe on Windows), reads the compact
-/// entry using the file's own stride and base, and immediately drops the
-/// mmap+file handle. Malformed files return an error.
+/// This is a compatibility wrapper that assumes sparse segmentation (which may
+/// grow past the immutable nominal size). Use [`last_entry_timestamp_for_mode`]
+/// when the dataset's index mode is known.
+///
+/// Opens the file read-only (safe on Windows), then immediately drops the mmap
+/// and file handle. Only the header and the tail slot are validated; a full walk
+/// is reserved for open/inspect.
 pub fn last_entry_timestamp(path: &Path) -> Result<Option<i64>> {
+    last_entry_timestamp_for_mode(path, false)
+}
+
+/// Mode-aware, bounded tail-only variant of [`last_entry_timestamp`].
+///
+/// Continuous segments may never exceed their immutable nominal `file_size`,
+/// while sparse backfill segments legitimately grow past it. The header is
+/// validated and only the final entry slot is decoded; no full segment walk.
+pub(crate) fn last_entry_timestamp_for_mode(
+    path: &Path,
+    index_continuous: bool,
+) -> Result<Option<i64>> {
     let file = OpenOptions::new().read(true).open(path)?;
     if file.metadata()?.len() < FIXED_PREFIX_SIZE as u64 {
         return Ok(None);
     }
     let mmap = unsafe { memmap2::MmapOptions::new().map(&file)? };
-    let (_, _, _, last_timestamp) = validate_index_file(&mmap, None, None, None, false)?;
-    Ok(last_timestamp)
+    validate_index_tail(&mmap, index_continuous)
+}
+
+/// Bounded, mode-aware validation of an index file tail.
+fn validate_index_tail(mmap: &[u8], index_continuous: bool) -> Result<Option<i64>> {
+    let metadata = IndexFileMetadata::read_from(mmap)?;
+    let header_size = metadata.header_size;
+    let stride = index_entry_stride(metadata.index_data_size)?;
+    let actual_file_size = mmap.len() as u64;
+    if index_continuous && actual_file_size > metadata.file_size {
+        return Err(TmslError::InvalidData(format!(
+            "index file length {} exceeds immutable file_size {}",
+            actual_file_size, metadata.file_size
+        )));
+    }
+    // Sparse backfill may grow the physical file past the immutable nominal
+    // `file_size`; either way it must stay entry-aligned and hold one entry.
+    let entries_capacity = capacity_for_file_size(actual_file_size, header_size, stride)?;
+    if !(actual_file_size - header_size).is_multiple_of(stride as u64) {
+        return Err(TmslError::InvalidData(format!(
+            "index file length {} is not aligned to {}-byte entries",
+            actual_file_size, stride
+        )));
+    }
+    if metadata.wrote_position < header_size {
+        return Err(TmslError::InvalidData(format!(
+            "index wrote_position {} is below header {}",
+            metadata.wrote_position, header_size
+        )));
+    }
+    let entry_area_used = metadata.wrote_position - header_size;
+    if !entry_area_used.is_multiple_of(stride as u64) {
+        return Err(TmslError::InvalidData(format!(
+            "index wrote_position {} is not aligned to {}-byte entries",
+            metadata.wrote_position, stride
+        )));
+    }
+    let wrote_count = (entry_area_used / stride as u64) as usize;
+    if wrote_count > entries_capacity {
+        return Err(TmslError::InvalidData(format!(
+            "index wrote_count {} exceeds file capacity {}",
+            wrote_count, entries_capacity
+        )));
+    }
+    if wrote_count == 0 {
+        return Ok(None);
+    }
+
+    let last_index = wrote_count - 1;
+    let pos = header_size as usize + last_index * stride;
+    let end = pos + stride;
+    if end > mmap.len() {
+        return Err(TmslError::InvalidData(format!(
+            "index last entry at {pos} is beyond file bounds"
+        )));
+    }
+    let entry = IndexEntry::from_bytes_for_disk(
+        &mmap[pos..end],
+        metadata.base_block_offset,
+        stride,
+        metadata.index_data_size,
+    )
+    .map_err(|e| TmslError::InvalidData(format!("index segment last entry malformed: {e}")))?;
+    if index_continuous {
+        // The final slot must sit on the segment start + slot index grid.
+        let expected = metadata.file_offset as i128 + last_index as i128;
+        if entry.timestamp as i128 != expected {
+            return Err(TmslError::InvalidData(format!(
+                "continuous index last entry timestamp {} does not match segment start {} slot grid position {}",
+                entry.timestamp, metadata.file_offset, expected
+            )));
+        }
+    }
+    Ok(Some(entry.timestamp))
 }
 
 #[cfg(test)]
@@ -2364,29 +2499,52 @@ mod tests {
     }
 
     #[test]
-    fn test_truncate_entries_committed_zeroes_tail_slots() {
+    fn test_resize_remap_failure_keeps_state_and_reuses_enlarged_file() {
         let dir = temp_dir();
-        let sub = dir.join("truncate_entries");
+        let sub = dir.join("resize_remap_failure");
         let _ = std::fs::remove_dir_all(&sub);
         std::fs::create_dir_all(&sub).unwrap();
 
-        let mut seg = IndexSegment::create(&sub, 100, 4096, 4096, 1_000, 3).unwrap();
-        for ts in [100, 110, 120, 130] {
-            seg.append_entry(&IndexEntry::new(ts, 1_000 + ts as u64, 0))
-                .unwrap();
-        }
-        seg.truncate_entries_committed(2);
+        let initial = segment_capacity_size(2);
+        let max = segment_capacity_size(8);
+        let mut seg = IndexSegment::create(&sub, 100, initial, max, 1_000, 0).unwrap();
+        seg.append_entry(&IndexEntry::new(100, 1_000, 0)).unwrap();
+        seg.append_entry(&IndexEntry::new(110, 1_100, 1)).unwrap();
 
+        let target = seg.entries_capacity + 2;
+        let file_size_before = seg.current_file_size;
+
+        seg.fail_next_resize_remap = true;
+        let err = seg.resize_to_capacity(target).unwrap_err();
+        assert!(format!("{err}").contains("injected"), "err: {err}");
+
+        // Bookkeeping is committed only after a successful remap.
         assert_eq!(seg.wrote_count, 2);
-        assert!(seg.read_entry_at_index(2).is_err());
-        let start = seg.header_size as usize + 2 * seg.entry_stride;
-        let end = seg.header_size as usize + 4 * seg.entry_stride;
-        assert!(seg.mmap.as_ref().unwrap()[start..end]
-            .iter()
-            .all(|b| *b == 0));
-        assert_eq!(seg.find_exact(100).unwrap().timestamp, 100);
-        assert_eq!(seg.find_exact(110).unwrap().timestamp, 110);
-        assert!(seg.find_exact(120).is_none());
+        assert_eq!(seg.entries_capacity, 2);
+        assert_eq!(seg.current_file_size, file_size_before);
+        #[cfg(not(windows))]
+        {
+            // Unix keeps the prior view usable after a failed remap.
+            assert!(seg.mmap.is_some());
+            assert_eq!(seg.find_exact(110).unwrap().block_offset, 1_100);
+        }
+
+        // The partially extended file is preserved and never shrunk.
+        let grown = OpenOptions::new()
+            .read(true)
+            .open(&seg.path)
+            .unwrap()
+            .metadata()
+            .unwrap()
+            .len();
+        assert!(grown > file_size_before);
+
+        // A retry reuses the enlarged aligned file and publishes the capacity.
+        seg.ensure_open().unwrap();
+        seg.resize_to_capacity(target).unwrap();
+        assert!(seg.current_file_size >= grown);
+        assert!(seg.entries_capacity >= target);
+        assert_eq!(seg.find_exact(110).unwrap().block_offset, 1_100);
     }
 
     #[test]

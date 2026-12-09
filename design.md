@@ -47,7 +47,7 @@
 - **Record 编码**: [数据模型·Block Payload 内部结构](docs/design/data-model.md#block-payload-内部结构-record-编码)
 - **纠正写入**: [数据集操作·§9.1 时间戳验证与写入分支](docs/design/dataset-operations.md#91-时间戳验证与写入分支) → [索引连续存储·§23.4](docs/design/index-continuous.md#234-写入行为)
 - **乱序写入**: [数据集操作·§9.1 乱序写入机制](docs/design/dataset-operations.md#91-时间戳验证与写入分支) → [索引连续存储·§23.4 情况B](docs/design/index-continuous.md#234-写入行为)
-- **稀疏索引乱序补点**: [段尾预留、满段均分与前置段](docs/design/time-index.md#79-稀疏索引乱序补点) → [查询游标重定位](docs/design/query-iterator.md#七稀疏索引结构变更)
+- **稀疏索引乱序补点**: [段尾预留、满段按需扩容与前置段](docs/design/time-index.md#79-稀疏索引乱序补点) → [查询游标重定位](docs/design/query-iterator.md#七稀疏索引结构变更)
 - **删除记录**: [数据集操作·§9.3 删除操作](docs/design/dataset-operations.md#93-删除操作-datasetdelete) → [索引连续存储·§23.5 哨兵值设计](docs/design/index-continuous.md#235-哨兵值设计)
 - **读取数据**: [时间索引](docs/design/time-index.md) → [数据集操作·读取流程](docs/design/dataset-operations.md#十读取流程详解) → [数据集读操作](docs/design/dataset-read-operations.md) → [查询迭代器](docs/design/query-iterator.md) → [后台任务与缓存](docs/design/background-and-cache.md)
 - **固定长度索引数据**: [DataSet API 契约](docs/design/dataset-operations.md#固定长度索引数据)与[各语言 wrapper 设计](docs/superpowers/specs/2026-12-08-wrapper-index-data-design.md)。

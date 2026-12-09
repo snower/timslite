@@ -964,9 +964,9 @@ impl TimeIndex {
         entry.to_bytes_for_disk(base_block_offset, stride, index_data_size, custom)
     }
 
-    /// Insert into an existing segment, splitting it in half when it already
-    /// uses all `C` slots. The right segment is fully prepared (exclusive
-    /// create + slots + sync) before the old segment is mutated.
+    /// Insert into an existing sparse segment. When all `C` nominal slots are used,
+    /// the physical file grows in place by a fixed number of complete slots. The
+    /// segment key, routing lower bound and base block offset stay unchanged.
     fn insert_sparse_into_segment(
         &mut self,
         segment_start: i64,
@@ -975,101 +975,37 @@ impl TimeIndex {
         archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
     ) -> Result<()> {
         let max_capacity = self.segment_capacity_entries();
+        let growth_slots = (self.index_reserved_size / self.entry_stride as u64).max(16);
         let stride = self.entry_stride;
         let index_data_size = self.index_data_size;
-        let base_dir = self.base_dir.clone();
-        let initial_segment_size = self.initial_segment_size;
-        let segment_size = self.segment_size;
-        let compress_level = self.compress_level;
-        let compress_type = self.compress_type;
-        let dirty_sink = self.dirty_sink.clone();
 
-        let (insert_index, wrote_count, base_block_offset, new_bytes) = {
-            let seg = self.open_index_segment(segment_start)?;
-            seg.ensure_open()?;
-            let base = seg.base_block_offset;
-            let bytes = Self::encode_entry_bytes(entry, base, stride, index_data_size, index_data)?;
-            let insert_index = seg.lower_bound_cs(entry.timestamp, false);
-            (insert_index, seg.wrote_count, base, bytes)
-        };
+        let seg = self.open_index_segment(segment_start)?;
+        seg.ensure_open()?;
+        let base = seg.base_block_offset;
+        let insert_index = seg.lower_bound_cs(entry.timestamp, false);
+        let wrote_count_before = seg.wrote_count;
+        let new_bytes = Self::encode_entry_bytes(entry, base, stride, index_data_size, index_data)?;
 
-        if wrote_count < max_capacity {
-            let seg = self.open_index_segment(segment_start)?;
+        if seg.wrote_count < max_capacity {
             seg.insert_raw_slot_at(insert_index, &new_bytes)?;
-            return Ok(());
+        } else {
+            seg.insert_raw_slot_at_growing(insert_index, &new_bytes, growth_slots)?;
         }
 
-        let mut combined: Vec<(IndexEntry, Vec<u8>)> = Vec::with_capacity(wrote_count + 1);
+        // The archived range excludes the active (last) segment. Only a boundary
+        // insert into a non-active segment can move that range's first or last
+        // timestamp; interior inserts and the active segment never change it, so
+        // skip the O(segment count) snapshot in those cases.
+        let extends_boundary = insert_index == 0 || insert_index == wrote_count_before;
+        if archived_range_sink.is_some()
+            && extends_boundary
+            && self
+                .index_segments
+                .last_key_value()
+                .is_some_and(|(key, _)| *key != segment_start)
         {
-            let seg = self.open_index_segment(segment_start)?;
-            for index in 0..seg.wrote_count {
-                let decoded = seg.read_entry_at_index(index)?;
-                combined.push((decoded, seg.raw_slot(index)?.to_vec()));
-            }
+            self.publish_archived_range_after_commit(archived_range_sink);
         }
-        combined.insert(insert_index, (*entry, new_bytes));
-
-        let left_count = combined.len() / 2;
-        if left_count == 0 || left_count >= combined.len() {
-            return Err(TmslError::InvalidData(
-                "sparse index split produced an empty segment".into(),
-            ));
-        }
-        let right_start = combined[left_count].0.timestamp;
-        if right_start <= segment_start {
-            return Err(TmslError::InvalidData(format!(
-                "sparse index split right start {} is not above old start {}",
-                right_start, segment_start
-            )));
-        }
-        if self.index_segments.contains_key(&right_start) {
-            return Err(TmslError::AlreadyExists(format!(
-                "index segment {right_start} already exists"
-            )));
-        }
-        let left_slots: Vec<&[u8]> = combined[..left_count]
-            .iter()
-            .map(|(_, bytes)| bytes.as_slice())
-            .collect();
-        if left_slots.iter().any(|slot| slot.len() != stride) {
-            return Err(TmslError::InvalidData(
-                "sparse index split slot length mismatch".into(),
-            ));
-        }
-
-        let mut right = IndexSegment::create_exclusive_with_compression(
-            &base_dir,
-            right_start,
-            initial_segment_size,
-            segment_size,
-            compress_level,
-            compress_type,
-            base_block_offset,
-            index_data_size,
-        )?;
-        let right_path = right.path.clone();
-        let prepared = (|| -> Result<()> {
-            for (_, bytes) in &combined[left_count..] {
-                right.append_raw_slot(bytes)?;
-            }
-            right.sync()?;
-            Ok(())
-        })();
-        if let Err(error) = prepared {
-            drop(right);
-            let _ = std::fs::remove_file(&right_path);
-            return Err(error);
-        }
-        right.set_dirty_sink(dirty_sink);
-
-        // Commit: shrink the old valid range, then publish the prepared right
-        // segment. No fallible operation sits between these two steps.
-        let old = self.open_index_segment(segment_start)?;
-        old.rewrite_prefix_committed(&left_slots);
-        self.index_segments
-            .insert(right_start, IndexSegmentEntryState::Open(right));
-
-        self.publish_archived_range_after_commit(archived_range_sink);
         Ok(())
     }
 
@@ -1139,7 +1075,7 @@ impl TimeIndex {
         Ok(())
     }
 
-    /// Historical sparse segment creation/split refresh the archived range from
+    /// Historical sparse segment creation/growth refresh the archived range from
     /// the final registry. The index is already committed, so a sink failure is
     /// logged rather than returned as an uncommitted error.
     fn publish_archived_range_after_commit(
@@ -1703,7 +1639,7 @@ impl TimeIndex {
     /// Next visible entry at or after `start_ts` that satisfies `filter`.
     ///
     /// Matching happens on the borrowed index slot before any data-segment
-    /// access. When a sparse split moves the cursor, scanning resumes strictly
+    /// access. When a sparse insert moves the cursor, scanning resumes strictly
     /// after the last returned timestamp instead of rewalking the range.
     pub(crate) fn next_filtered_query_entry_at_or_after(
         &mut self,
@@ -1815,7 +1751,7 @@ impl TimeIndex {
     /// Previous visible entry at or before `end_ts` that satisfies `filter`.
     ///
     /// Mirrors the forward filtered cursor: slot matching stays local to the
-    /// segment and a split-invalidated cursor resumes strictly before the last
+    /// segment and an insert-invalidated cursor resumes strictly before the last
     /// returned timestamp.
     pub(crate) fn next_filtered_query_entry_at_or_before(
         &mut self,
@@ -1998,11 +1934,12 @@ impl TimeIndex {
         _max_file_size: u64,
     ) -> Result<usize> {
         let before = self.index_segments.len();
+        let index_continuous = self.index_continuous;
         self.index_segments.retain(|_, entry| {
             let IndexSegmentEntryState::Closed(meta) = entry else {
                 return true;
             };
-            match segment::last_entry_timestamp(&meta.path) {
+            match segment::last_entry_timestamp_for_mode(&meta.path, index_continuous) {
                 Ok(Some(last_ts)) if last_ts < threshold => {
                     let _ = std::fs::remove_file(&meta.path);
                     log::info!("[retention] deleted index segment: {:?}", meta.path);
@@ -2491,7 +2428,7 @@ mod tests {
     }
 
     // Global i64 entry timestamps: a delta beyond u32 range no longer forces a
-    // segment split; only capacity does.
+    // timestamp-range segment split; growth is capacity-driven, not time-range-driven.
     #[test]
     fn test_noncontinuous_global_i64_timestamp_does_not_split_segment() {
         let sub = fresh_subdir("noncontinuous_global_ts_no_split");
@@ -3079,6 +3016,13 @@ mod tests {
         }
     }
 
+    fn segment_entries_capacity(idx: &TimeIndex, start_timestamp: i64) -> usize {
+        match idx.index_segments.get(&start_timestamp).unwrap() {
+            IndexSegmentEntryState::Open(seg) => seg.entries_capacity,
+            IndexSegmentEntryState::Closed(meta) => meta.entries_capacity,
+        }
+    }
+
     fn visible_timestamps(idx: &mut TimeIndex, start: i64, end: i64) -> Vec<i64> {
         idx.query(start, end)
             .unwrap()
@@ -3124,63 +3068,146 @@ mod tests {
     }
 
     #[test]
-    fn test_sparse_upsert_full_segment_splits_and_keeps_old_file_length() {
-        let sub = fresh_subdir("sparse_upsert_split");
+    fn test_sparse_backfill_grows_full_segment_in_place() {
+        let sub = fresh_subdir("sparse_backfill_growth");
         let capacity = 4;
         let size = segment_capacity_size(capacity);
         let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
-        for ts in [100, 110, 120, 130] {
+        // Zero reserve: growth increment is max(16, 0) = 16 slots.
+        for ts in [100, 200, 300, 400] {
             idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
         }
-        let old_path = segment_path(&idx, 100);
-        let old_len = fs::metadata(&old_path).unwrap().len();
+        let path = segment_path(&idx, 100);
+        assert_eq!(fs::metadata(&path).unwrap().len(), size);
 
-        assert_eq!(idx.upsert_sparse_entry(105, 1_050, 2, None).unwrap(), None);
+        assert_eq!(idx.upsert_sparse_entry(101, 1_010, 2, None).unwrap(), None);
 
-        assert_eq!(idx.total_len(), 2);
-        assert_eq!(segment_wrote_count(&idx, 100), 2);
-        assert_eq!(segment_wrote_count(&idx, 110), 3);
-        assert_eq!(fs::metadata(&old_path).unwrap().len(), old_len);
+        // Same segment key, no split, exact +16 slot growth.
+        assert_eq!(idx.total_len(), 1);
+        assert_eq!(segment_wrote_count(&idx, 100), 5);
+        assert_eq!(segment_entries_capacity(&idx, 100), 20);
         assert_eq!(
-            visible_timestamps(&mut idx, 100, 130),
-            vec![100, 105, 110, 120, 130]
+            fs::metadata(&path).unwrap().len(),
+            segment_capacity_size(20)
+        );
+        assert_eq!(
+            visible_timestamps(&mut idx, 100, 400),
+            vec![100, 101, 200, 300, 400]
         );
 
-        // Old tail slots must be cleared, even though the file is not shrunk.
-        let cleared = match idx.index_segments.get(&100).unwrap() {
-            IndexSegmentEntryState::Open(seg) => {
-                let mmap = seg.mmap.as_ref().unwrap();
-                let start = seg.header_size as usize + 2 * seg.entry_stride;
-                let end = seg.header_size as usize + capacity * seg.entry_stride;
-                mmap[start..end].iter().all(|byte| *byte == 0)
-            }
-            IndexSegmentEntryState::Closed(_) => panic!("expected open segment"),
+        // Fill to the grown capacity; the next insert grows exactly once more.
+        for ts in 102..=116 {
+            assert_eq!(
+                idx.upsert_sparse_entry(ts, ts as u64 * 10, 2, None)
+                    .unwrap(),
+                None
+            );
+        }
+        assert_eq!(segment_wrote_count(&idx, 100), 20);
+        assert_eq!(segment_entries_capacity(&idx, 100), 20);
+        assert_eq!(idx.upsert_sparse_entry(117, 1_170, 2, None).unwrap(), None);
+        assert_eq!(segment_entries_capacity(&idx, 100), 36);
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            segment_capacity_size(36)
+        );
+
+        for ts in 118..=132 {
+            assert_eq!(
+                idx.upsert_sparse_entry(ts, ts as u64 * 10, 2, None)
+                    .unwrap(),
+                None
+            );
+        }
+        assert_eq!(segment_wrote_count(&idx, 100), 36);
+        assert_eq!(idx.upsert_sparse_entry(133, 1_330, 2, None).unwrap(), None);
+        assert_eq!(segment_entries_capacity(&idx, 100), 52);
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            segment_capacity_size(52)
+        );
+
+        // Reopen accepts the aligned physical overflow and keeps the physical capacity.
+        idx.sync_all().unwrap();
+        idx.idle_close_all().unwrap();
+        let reopened = TimeIndex::load_existing(&sub, size, size, false, 0).unwrap();
+        assert_eq!(reopened.total_len(), 1);
+        let reopened_seg = match reopened.index_segments.get(&100).unwrap() {
+            IndexSegmentEntryState::Closed(meta) => meta,
+            IndexSegmentEntryState::Open(_) => panic!("expected closed segment after load"),
         };
-        assert!(cleared);
+        assert_eq!(reopened_seg.entries_capacity, 52);
+        assert_eq!(reopened_seg.wrote_count, 37);
     }
 
     #[test]
-    fn test_sparse_upsert_split_prep_failure_keeps_old_index_and_foreign_file() {
-        let sub = fresh_subdir("sparse_upsert_split_prep_failure");
+    fn test_sparse_backfill_positive_reserve_growth_increment() {
+        let sub = fresh_subdir("sparse_backfill_positive_reserve");
+        let capacity = 40;
+        let size = segment_capacity_size(capacity);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        // 320 bytes / 16-byte stride = 20 slots, so growth is max(16, 20) = 20.
+        idx.set_index_reserved_size(320);
+
+        // Forward append limit is C - R = 40 - 20 = 20.
+        for i in 0..20 {
+            let ts = 100 + i * 4;
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+        assert_eq!(segment_wrote_count(&idx, 100), 20);
+        assert_eq!(segment_entries_capacity(&idx, 100), capacity);
+
+        let path = segment_path(&idx, 100);
+        let mut inserted = 0usize;
+        let mut ts = 101i64;
+        while inserted < 41 {
+            if ts % 4 != 0 {
+                assert!(ts < 176);
+                idx.upsert_sparse_entry(ts, ts as u64 * 10, 0, None)
+                    .unwrap();
+                inserted += 1;
+                if inserted == 20 {
+                    // Reached nominal C without growth.
+                    assert_eq!(segment_entries_capacity(&idx, 100), 40);
+                } else if inserted == 21 {
+                    assert_eq!(segment_entries_capacity(&idx, 100), 60);
+                    assert_eq!(
+                        fs::metadata(&path).unwrap().len(),
+                        segment_capacity_size(60)
+                    );
+                } else if inserted == 41 {
+                    assert_eq!(segment_entries_capacity(&idx, 100), 80);
+                    assert_eq!(
+                        fs::metadata(&path).unwrap().len(),
+                        segment_capacity_size(80)
+                    );
+                }
+            }
+            ts += 1;
+        }
+        assert_eq!(idx.total_len(), 1);
+        assert_eq!(segment_wrote_count(&idx, 100), 61);
+    }
+
+    #[test]
+    fn test_sparse_backfill_growth_failure_preserves_mapping_and_entries() {
+        let sub = fresh_subdir("sparse_backfill_growth_failure");
         let capacity = 4;
         let size = segment_capacity_size(capacity);
         let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
-        for ts in [100, 110, 120, 130] {
+        for ts in [100, 200, 300, 400] {
             idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
         }
-        // Combined layout is [100,105,110,120,130]; the right segment starts at 110.
-        let foreign = sub.join(format!("{:020}", 110i64));
-        fs::write(&foreign, b"foreign").unwrap();
+        // Force the growth target to overflow checked capacity arithmetic. No
+        // slot may be moved or published when preparation fails.
+        idx.set_index_reserved_size(u64::MAX);
+        assert!(idx.upsert_sparse_entry(101, 1_010, 2, None).is_err());
 
-        assert!(idx.upsert_sparse_entry(105, 1_050, 2, None).is_err());
-
-        assert_eq!(idx.total_len(), 1);
         assert_eq!(segment_wrote_count(&idx, 100), capacity);
-        assert_eq!(
-            visible_timestamps(&mut idx, 100, 130),
-            vec![100, 110, 120, 130]
-        );
-        assert_eq!(fs::read(&foreign).unwrap(), b"foreign");
+        assert_eq!(segment_entries_capacity(&idx, 100), capacity);
+        assert_eq!(idx.find_entry(100).unwrap().unwrap().block_offset, 1_000);
+        assert_eq!(idx.find_entry(400).unwrap().unwrap().block_offset, 4_000);
+        assert!(idx.find_entry(101).unwrap().is_none());
     }
 
     #[test]
@@ -3599,8 +3626,8 @@ mod tests {
     }
 
     #[test]
-    fn test_index_filtered_forward_reseek_after_split_uses_exclusive_bound() {
-        let sub = fresh_subdir("filtered_forward_split_reseek");
+    fn test_index_filtered_forward_reseek_after_insert_uses_exclusive_bound() {
+        let sub = fresh_subdir("filtered_forward_insert_reseek");
         let size = index_data_segment_capacity_size(4, 1);
         let mut idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
         for (timestamp, value) in [(100, 0u8), (105, 1), (110, 1), (120, 0)] {
@@ -3614,8 +3641,9 @@ mod tests {
             .unwrap();
         assert_eq!(entry.timestamp, 105);
 
-        // Splitting moves the cursor slot. Resuming must use 106 as an
-        // exclusive bound, so the earlier match at 102 is never returned again.
+        // Inserting into the full segment shifts the cursor slot. Resuming must
+        // use 106 as an exclusive bound, so the earlier match at 102 is never
+        // returned again.
         idx.upsert_sparse_entry_with_index_data(102, 1_020, 0, Some(&[1u8]), None)
             .unwrap();
         let (_, next) = idx
@@ -3626,8 +3654,8 @@ mod tests {
     }
 
     #[test]
-    fn test_index_filtered_reverse_reseek_after_split_uses_exclusive_bound() {
-        let sub = fresh_subdir("filtered_reverse_split_reseek");
+    fn test_index_filtered_reverse_reseek_after_insert_uses_exclusive_bound() {
+        let sub = fresh_subdir("filtered_reverse_insert_reseek");
         let size = index_data_segment_capacity_size(4, 1);
         let mut idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
         for (timestamp, value) in [(100, 0u8), (105, 0), (110, 1), (120, 0)] {
@@ -3641,7 +3669,7 @@ mod tests {
             .unwrap();
         assert_eq!(entry.timestamp, 110);
 
-        // The split moves the cursor slot; resuming before 110 must not return
+        // The insert moves the cursor slot; resuming before 110 must not return
         // 110 again and must reach the newly inserted match at 102.
         idx.upsert_sparse_entry_with_index_data(102, 1_020, 0, Some(&[1u8]), None)
             .unwrap();
@@ -3742,16 +3770,16 @@ mod tests {
     }
 
     #[test]
-    fn test_sparse_split_preserves_distinct_index_data_bytes() {
-        let sub = fresh_subdir("sparse_split_index_data");
+    fn test_sparse_backfill_growth_preserves_custom_payload_and_reopen() {
+        let sub = fresh_subdir("sparse_backfill_index_data");
         let capacity = 4;
         let size = index_data_segment_capacity_size(capacity, 3);
         let mut idx = TimeIndex::new(&sub, size, size, false, 3).unwrap();
         let original = [
             (100, [1u8, 2, 3]),
-            (110, [4, 5, 6]),
-            (120, [7, 8, 9]),
-            (130, [10, 11, 12]),
+            (200, [4, 5, 6]),
+            (300, [7, 8, 9]),
+            (400, [10, 11, 12]),
         ];
         for (ts, bytes) in original {
             idx.add_entry_with_index_data_and_archived_range_sink(
@@ -3763,31 +3791,57 @@ mod tests {
             )
             .unwrap();
         }
-        // Combined layout [100,105,110,120,130] splits the right side at 110.
+        // 24-byte stride, zero reserve: growth is max(16, 0) = 16 slots.
         assert_eq!(
-            idx.upsert_sparse_entry_with_index_data(105, 1_050, 2, Some(&[21, 22, 23]), None)
+            idx.upsert_sparse_entry_with_index_data(150, 1_050, 2, Some(&[21, 22, 23]), None)
                 .unwrap(),
             None
         );
-        assert_eq!(idx.total_len(), 2);
+        assert_eq!(idx.total_len(), 1);
+        assert_eq!(segment_entries_capacity(&idx, 100), 20);
+        let path = segment_path(&idx, 100);
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            index_data_segment_capacity_size(20, 3)
+        );
 
-        for (ts, expected) in [
+        let expected = [
             (100, vec![1, 2, 3]),
-            (105, vec![21, 22, 23]),
-            (110, vec![4, 5, 6]),
-            (120, vec![7, 8, 9]),
-            (130, vec![10, 11, 12]),
-        ] {
-            let (_, bytes) = idx.find_entry_with_index_data(ts).unwrap().unwrap();
-            assert_eq!(bytes, expected, "index data at timestamp {ts}");
+            (150, vec![21, 22, 23]),
+            (200, vec![4, 5, 6]),
+            (300, vec![7, 8, 9]),
+            (400, vec![10, 11, 12]),
+        ];
+        for (ts, bytes) in &expected {
+            let (_, actual) = idx.find_entry_with_index_data(*ts).unwrap().unwrap();
+            assert_eq!(actual, *bytes, "index data at timestamp {ts}");
         }
 
-        // Moved raw slots encode offsets relative to the old segment base, so
-        // the split right segment must keep that base rather than the new start.
-        match idx.index_segments.get(&110).unwrap() {
+        // Base block offset is unchanged by in-place growth.
+        match idx.index_segments.get(&100).unwrap() {
             IndexSegmentEntryState::Open(seg) => assert_eq!(seg.base_block_offset, 1_000),
             IndexSegmentEntryState::Closed(meta) => assert_eq!(meta.base_block_offset, 1_000),
         }
+
+        // Writable reopen keeps custom payloads and physical capacity.
+        idx.sync_all().unwrap();
+        idx.idle_close_all().unwrap();
+        let mut reopened = TimeIndex::load_existing(&sub, size, size, false, 3).unwrap();
+        assert_eq!(reopened.total_len(), 1);
+        for (ts, bytes) in &expected {
+            let (_, actual) = reopened.find_entry_with_index_data(*ts).unwrap().unwrap();
+            assert_eq!(actual, *bytes, "reopened index data at timestamp {ts}");
+        }
+
+        // Read-only inspection accepts the aligned physical overflow.
+        let (wrote_count, _, first, last, _) =
+            inspect_index_file(&path, 100, 3, size, false).unwrap();
+        assert_eq!(wrote_count, 5);
+        assert_eq!(first, Some(100));
+        assert_eq!(last, Some(400));
+        let reopened_seg = IndexSegment::open(&path, 100, size, 3).unwrap();
+        assert_eq!(reopened_seg.entries_capacity, 20);
+        assert_eq!(reopened_seg.wrote_count, 5);
     }
 
     #[test]
@@ -3944,5 +3998,139 @@ mod tests {
         let (real, bytes) = idx.find_entry_with_index_data(102).unwrap().unwrap();
         assert_eq!(real.block_offset, 2_000);
         assert_eq!(bytes, vec![4, 5, 6]);
+    }
+
+    #[test]
+    fn test_sparse_backfill_growth_refreshes_archived_range() {
+        let sub = fresh_subdir("sparse_backfill_archived_range");
+        let capacity = 2;
+        let size = segment_capacity_size(capacity);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        idx.add_entry(100, 1_000, 0).unwrap();
+        idx.add_entry(110, 1_100, 1).unwrap();
+        // The first segment is full, so the next forward write rolls.
+        idx.add_entry(200, 2_000, 0).unwrap();
+        idx.add_entry(210, 2_100, 1).unwrap();
+        assert_eq!(idx.total_len(), 2);
+        assert_eq!(idx.archived_timestamp_range_snapshot(), Some((100, 110)));
+
+        let mut sink = CaptureArchivedRangeSink { calls: Vec::new() };
+        assert_eq!(
+            idx.upsert_sparse_entry(150, 1_500, 2, Some(&mut sink))
+                .unwrap(),
+            None
+        );
+
+        // Growth happens in the historical segment; its final layout, not the
+        // forward-roll snapshot, must refresh the archived range.
+        assert_eq!(idx.total_len(), 2);
+        assert_eq!(segment_entries_capacity(&idx, 100), capacity + 16);
+        assert_eq!(sink.calls.last(), Some(&Some((100, 150))));
+        assert_eq!(idx.archived_timestamp_range_snapshot(), Some((100, 150)));
+    }
+
+    #[test]
+    fn test_sparse_backfill_growth_then_forward_roll() {
+        let sub = fresh_subdir("sparse_backfill_then_roll");
+        let capacity = 4;
+        let size = segment_capacity_size(capacity);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [100, 200, 300, 400] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+        assert_eq!(idx.upsert_sparse_entry(101, 1_010, 1, None).unwrap(), None);
+        let grown = segment_entries_capacity(&idx, 100);
+        assert_eq!(grown, 20);
+
+        // A later forward append still rolls at the ordinary reserve threshold.
+        idx.add_entry(500, 5_000, 0).unwrap();
+        assert_eq!(idx.total_len(), 2);
+        assert_eq!(segment_wrote_count(&idx, 500), 1);
+        assert_eq!(segment_entries_capacity(&idx, 500), capacity);
+        // The grown historical segment keeps its physical capacity.
+        assert_eq!(segment_entries_capacity(&idx, 100), grown);
+    }
+
+    #[test]
+    fn test_sparse_backfill_growth_forward_and_reverse_cursor() {
+        let sub = fresh_subdir("sparse_backfill_cursor");
+        let capacity = 4;
+        let size = segment_capacity_size(capacity);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [100, 200, 300, 400] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+
+        let (forward_cursor, entry) = idx
+            .next_query_entry_at_or_after(200, 400, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.timestamp, 200);
+        let (reverse_cursor, entry) = idx
+            .next_query_entry_at_or_before(100, 300, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.timestamp, 300);
+
+        // Insertions into the full segment grow it and shift later slots.
+        assert_eq!(idx.upsert_sparse_entry(150, 1_500, 1, None).unwrap(), None);
+        assert_eq!(idx.upsert_sparse_entry(250, 2_500, 1, None).unwrap(), None);
+        assert_eq!(segment_entries_capacity(&idx, 100), capacity + 16);
+
+        // The live query iterator advances `start_ts` past the cursor timestamp
+        // (checked_add(1)); a slot shift forces a global re-seek from there.
+        let (_, next) = idx
+            .next_query_entry_at_or_after(201, 400, Some(forward_cursor))
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.timestamp, 250);
+        let (_, next) = idx
+            .next_query_entry_at_or_before(100, 299, Some(reverse_cursor))
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.timestamp, 250);
+    }
+
+    #[test]
+    fn test_continuous_rejects_physical_overflow() {
+        let sub = fresh_subdir("continuous_physical_overflow");
+        let capacity = 4;
+        let size = segment_capacity_size(capacity);
+        let mut idx = TimeIndex::new(&sub, size, size, true, 0).unwrap();
+        idx.add_entry(100, 1_000, 0).unwrap();
+        let path = segment_path(&idx, 100);
+        idx.sync_all().unwrap();
+        idx.idle_close_all().unwrap();
+
+        // Extend the physical file past the immutable nominal size.
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(size + 16).unwrap();
+        drop(file);
+
+        assert!(inspect_index_file(&path, 100, 0, size, true).is_err());
+        // Sparse validation tolerates the same aligned overflow.
+        assert!(inspect_index_file(&path, 100, 0, size, false).is_ok());
+    }
+
+    #[test]
+    fn test_sparse_retention_reclaims_grown_segment() {
+        let sub = fresh_subdir("sparse_growth_retention");
+        let capacity = 4;
+        let size = segment_capacity_size(capacity);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [100, 200, 300, 400] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+        idx.upsert_sparse_entry(101, 1_010, 1, None).unwrap();
+        assert_eq!(segment_entries_capacity(&idx, 100), capacity + 16);
+        idx.sync_all().unwrap();
+        idx.idle_close_all().unwrap();
+
+        // last=400: at threshold 400 the mixed/grown segment is retained.
+        assert_eq!(idx.reclaim_expired_segments(400, size).unwrap(), 0);
+        assert_eq!(idx.total_len(), 1);
+        // At 401 the whole grown segment is expired and reclaimed.
+        assert_eq!(idx.reclaim_expired_segments(401, size).unwrap(), 1);
+        assert_eq!(idx.total_len(), 0);
     }
 }

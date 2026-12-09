@@ -64,7 +64,7 @@ fn sparse_reverse_scan_reseeks_when_insertion_moves_cursor() {
 }
 
 #[test]
-fn sparse_reverse_scans_reseek_globally_after_cursor_moves_to_split_right() {
+fn sparse_reverse_scans_reseek_globally_after_cursor_moves_to_grown_tail() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = StoreConfig::builder()
         .enable_background_thread(false)
@@ -97,4 +97,65 @@ fn sparse_reverse_scans_reseek_globally_after_cursor_moves_to_split_right() {
     }
     assert!(records.next().is_none());
     assert!(lengths.next().is_none());
+}
+
+#[test]
+fn sparse_growth_reopen_read_only_accepts_physical_overflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = StoreConfig::builder()
+        .enable_background_thread(false)
+        .enable_journal(false)
+        .build();
+    let mut store = Store::open(dir.path(), cfg.clone()).unwrap();
+    let ds = store
+        .create_dataset_with_config(
+            "ds",
+            "data",
+            Some(
+                DataSetConfigBuilder::from_store(&cfg)
+                    .index_continuous(0)
+                    .index_segment_size(208)
+                    .initial_index_segment_size(208)
+                    .index_reserved_size(0),
+            ),
+        )
+        .unwrap();
+    for ts in [100, 110, 130, 140, 150] {
+        ds.write(ts, b"seed").unwrap();
+    }
+    // Nominal capacity is 5; zero reserve grows by 16 slots each time.
+    ds.write(120, b"backfill").unwrap();
+    for ts in (101..=117).filter(|ts| *ts != 110) {
+        ds.write(ts, b"fill").unwrap();
+    }
+    ds.flush().unwrap();
+    store.close().unwrap();
+
+    // Writable reopen accepts the aligned physical overflow.
+    {
+        let mut store = Store::open(dir.path(), cfg.clone()).unwrap();
+        let ds = store.open_dataset("ds", "data").unwrap();
+        assert_eq!(ds.read(120).unwrap().unwrap().1, b"backfill");
+        let timestamps: Vec<i64> = ds
+            .query(100, 150)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.0)
+            .collect();
+        assert_eq!(timestamps.len(), 22);
+        assert!(timestamps.windows(2).all(|pair| pair[0] < pair[1]));
+        store.close().unwrap();
+    }
+
+    // Read-only reopen must accept the same geometry.
+    let read_only = StoreConfig::builder()
+        .enable_background_thread(false)
+        .enable_journal(false)
+        .read_only(Some(true))
+        .build();
+    let mut store = Store::open(dir.path(), read_only).unwrap();
+    let ds = store.open_dataset("ds", "data").unwrap();
+    assert_eq!(ds.read(101).unwrap().unwrap().1, b"fill");
+    assert_eq!(ds.read(120).unwrap().unwrap().1, b"backfill");
+    assert_eq!(ds.query(100, 150).unwrap().len(), 22);
 }

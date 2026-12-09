@@ -40,7 +40,7 @@ Creates a new dataset with explicit parameters.
 - `name`: Dataset name, must match `^[0-9A-Za-z_-]+$`, max 255 bytes
 - `dataset_type`: Dataset type, same naming rules
 - `data_segment_size`: Max data segment file size in bytes (must be > 0)
-- `index_segment_size`: Max index segment file size in bytes (must be > 0)
+- `index_segment_size`: Nominal index segment size in bytes (must be > 0); sparse backfill may exceed it
 - `compress_level`: Compression level 0-9 (clamped to 9 if > 9)
 - `index_continuous`: 0 = sparse mode, 1 = continuous mode
 - `retention_window`: Retention window in timestamp units (0 = no limit)
