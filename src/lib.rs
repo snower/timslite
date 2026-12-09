@@ -44,6 +44,7 @@ mod cache;
 mod compress;
 mod dataset;
 mod dataset_state;
+mod dictionary;
 mod header;
 mod index;
 mod index_filter;
@@ -58,6 +59,7 @@ mod store;
 pub use bg::TickResult;
 pub use config::{DataSetConfig, DataSetConfigBuilder, StoreConfig, StoreConfigBuilder};
 pub use dataset::{DataSet, DataSetInfo, DataSetInspectResult, DataSetState};
+pub use dictionary::DatasetDictionary;
 pub use error::{Result, TmslError};
 pub use index_filter::{CompiledIndexFilter, IndexFilter, IndexFilterValue};
 pub use journal::{

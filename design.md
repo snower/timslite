@@ -33,6 +33,7 @@
 | 19 | [数据集读操作](docs/design/dataset-read-operations.md) | read/query/query_iter 及新增 read_exist/query_exist/read_length/query_length/query_length_iter 统一描述 | 读操作 API 设计/选型 |
 | 20 | [数据集 Inspect](docs/design/dataset-inspect.md) | DataSetInfo (不变配置) + DataSetState (可变状态)、dataset state 文件、Rust/FFI/Python API | 数据集状态监控/运维 |
 | 21 | [Dataset Identifier](docs/design/dataset-identifier.md) | Store 级 `max_identifier`、dataset 级 `identifier` 文件、按 id 打开/重命名 dataset API、crash 边界 | 外部系统需要稳定数字 dataset id |
+| 22 | [Dataset Dictionary](docs/design/dataset-dictionary.md) | dataset type 内的命名字典、稳定 key ID、追加文件、只读快照 | 为有限的业务 key 分配固定 ID |
 | W-NODE | [Node.js Wrapper](wrapper/nodejs/design.md) | Node 官方 Node-API 原生包装、TypeScript API、bigint/Buffer 映射、queue/journal 异步 poll | Node.js 集成 |
 | W-DOTNET | [\.NET Wrapper](wrapper/dotnet/design.md) | UniFFI C# binding、C# facade、.NET 8+、NuGet 包装、queue/journal 支持 | .NET 集成 |
 
@@ -69,6 +70,7 @@
 | `DataSet` | [数据集操作](docs/design/dataset-operations.md) |
 | `DataSetMeta` (meta.rs) | [元数据格式](docs/design/meta-format.md) |
 | Dataset Identifier | [Dataset Identifier](docs/design/dataset-identifier.md) |
+| `DatasetDictionary` | [Dataset Dictionary](docs/design/dataset-dictionary.md) |
 | `DataSegmentSet` + `DataSegment` | [数据段管理](docs/design/data-segment.md) |
 | `TimeIndex` + `IndexSegment` | [时间索引](docs/design/time-index.md) |
 | `FileMetadata` + `BlockHeader` | [数据模型](docs/design/data-model.md) |

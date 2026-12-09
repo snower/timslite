@@ -4,7 +4,7 @@
 //! Dataset creation parameters are written to the meta file and are immutable.
 //! Subsequent opens read those values from meta.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -16,6 +16,7 @@ use crate::config::{
     DEFAULT_INDEX_RESERVED_SIZE,
 };
 use crate::dataset_state::DatasetStateFile;
+use crate::dictionary::{validate_dictionary_name, DatasetDictionary};
 use crate::error::{Result, TmslError};
 use crate::header::{TIMESTAMP_MAX_SENTINEL, TIMESTAMP_MIN_SENTINEL};
 use crate::index::segment::{last_entry_timestamp, IndexEntry, IndexSegment, BLOCK_OFFSET_FILLER};
@@ -597,12 +598,22 @@ impl DataSet {
     }
 
     pub fn close(&self) -> Result<()> {
-        let (key, lifecycle) = self.with_inner(|inner| {
+        let (key, lifecycle, notify) = self.with_inner(|inner| {
+            // Notify the Store only on the open -> closed transition. A stale
+            // repeated close from an old instance must not evict an instance
+            // that now owns the same registry key.
+            let notify = !inner.closed;
             inner.close()?;
-            Ok((inner.id.clone(), inner.runtime_context.lifecycle.clone()))
+            Ok((
+                inner.id.clone(),
+                inner.runtime_context.lifecycle.clone(),
+                notify,
+            ))
         })?;
-        if let Some(lifecycle) = lifecycle {
-            lifecycle.dataset_closed(&key);
+        if notify {
+            if let Some(lifecycle) = lifecycle {
+                lifecycle.dataset_closed(&key);
+            }
         }
         Ok(())
     }
@@ -641,6 +652,16 @@ impl DataSet {
     pub fn base_dir(&self) -> PathBuf {
         self.with_inner_ref(|inner| Ok(inner.base_dir().clone()))
             .unwrap_or_default()
+    }
+
+    /// Open (or reuse) a named dictionary owned by this dataset.
+    ///
+    /// On a writable dataset a missing dictionary file and its `dictionary/`
+    /// directory are created. On a read-only dataset a missing dictionary is a
+    /// `NotFound` error and nothing is created.
+    pub fn open_dictionary(&self, dictionary_name: &str) -> Result<DatasetDictionary> {
+        validate_dictionary_name(dictionary_name)?;
+        self.with_inner(|inner| inner.open_dictionary(dictionary_name))
     }
 
     pub fn last_used_at(&self) -> Instant {
@@ -717,6 +738,7 @@ pub(crate) struct DataSetInner {
     queue_inner: Option<Arc<Mutex<QueueInner>>>,
     queue_notify: Option<Arc<QueueNotifier>>,
     runtime_context: DataSetRuntimeContext,
+    dictionaries: HashMap<String, DatasetDictionary>,
     closed: bool,
 }
 
@@ -867,6 +889,7 @@ impl DataSetInner {
             queue_inner: None,
             queue_notify: None,
             runtime_context: DataSetRuntimeContext::default(),
+            dictionaries: HashMap::new(),
             closed: false,
         })
     }
@@ -954,6 +977,7 @@ impl DataSetInner {
             queue_inner: None,
             queue_notify: None,
             runtime_context: DataSetRuntimeContext::default(),
+            dictionaries: HashMap::new(),
             closed: false,
         })
     }
@@ -991,6 +1015,32 @@ impl DataSetInner {
 
     pub fn identifier(&self) -> u64 {
         self.identifier
+    }
+
+    fn open_dictionary(&mut self, name: &str) -> Result<DatasetDictionary> {
+        self.ensure_open()?;
+        if let Some(existing) = self.dictionaries.get(name) {
+            return Ok(existing.clone());
+        }
+        let dictionary_dir = self.base_dir.join("dictionary");
+        let path = dictionary_dir.join(name);
+        // Alias scan precedes any path access so a case-insensitive filesystem
+        // cannot attach two dictionary names to the same file.
+        crate::dictionary::ensure_no_case_alias(&dictionary_dir, name)?;
+        let writable = !self.runtime_context.read_only;
+        let dictionary =
+            DatasetDictionary::load(name, path, &dictionary_dir, &self.base_dir, writable)?;
+        self.dictionaries
+            .insert(name.to_string(), dictionary.clone());
+        Ok(dictionary)
+    }
+
+    /// Invalidate every dictionary handle while the dataset mutex is held. Each
+    /// write lock waits for an in-flight append to finish before clearing state.
+    fn invalidate_dictionaries(&self) {
+        for dictionary in self.dictionaries.values() {
+            dictionary.invalidate();
+        }
     }
 
     fn data_segment_offset_for(&self, block_offset: u64) -> u64 {
@@ -2452,12 +2502,14 @@ impl DataSetInner {
         }
         if self.runtime_context.read_only {
             self.dataset_state.close()?;
+            self.invalidate_dictionaries();
             self.closed = true;
             return Ok(());
         }
         self.close_queue()?;
         self.idle_close_segments()?;
         self.dataset_state.close()?;
+        self.invalidate_dictionaries();
         self.closed = true;
         Ok(())
     }
@@ -6411,6 +6463,53 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, TmslError::InvalidData(_)), "err: {err}");
         assert!(format!("{err}").contains("does not match"), "err: {err}");
+    }
+
+    #[test]
+    fn dictionary_lookup_does_not_require_dataset_mutex() {
+        let dir = temp_dir("dictionary_lookup_no_dataset_lock");
+        let id = DataSetKey {
+            name: "test".into(),
+            dataset_type: "data".into(),
+        };
+        let ds = DataSet::create(
+            id,
+            dir,
+            64 * 1024 * 1024,
+            4 * 1024 * 1024,
+            0,
+            0,
+            256 * 1024,
+            4 * 1024,
+            0,
+            0,
+        )
+        .unwrap();
+        let dict = ds.open_dictionary("station").unwrap();
+        assert_eq!(dict.key_identifier("north").unwrap(), 1);
+
+        // Hold the owner dataset mutex in the main thread. A known-key lookup
+        // must still complete from the dictionary read lock alone.
+        let inner_arc = ds.inner_arc();
+        let guard = inner_arc.lock().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker_dict = dict.clone();
+        let worker = std::thread::spawn(move || {
+            let result = worker_dict.key_identifier("north");
+            tx.send(result).unwrap();
+        });
+
+        let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(guard);
+        worker.join().unwrap();
+
+        assert_eq!(
+            result
+                .expect("lookup must not wait for the dataset mutex")
+                .unwrap(),
+            1
+        );
     }
 }
 
