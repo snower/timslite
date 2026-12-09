@@ -103,6 +103,20 @@ typedef struct TmslDataEntry {
 } TmslDataEntry;
 
 /**
+ * One dictionary key returned by tmsl_dataset_dictionary_list_keys.
+ *
+ * `key` points to `key_len` bytes of UTF-8 that are NOT NUL-terminated and may
+ * contain embedded NUL bytes. Read exactly `key_len` bytes; do not use strlen.
+ * `identifier` is the stable dictionary ID. The array is ordered by ascending
+ * identifier.
+ */
+typedef struct TmslDictionaryKey {
+    uint32_t identifier;
+    unsigned char* key;
+    size_t key_len;
+} TmslDictionaryKey;
+
+/**
  * Fill a store config struct with default values.
  * @param out_config   Output config pointer.
  * @param err_buf      Buffer for error message.
@@ -984,6 +998,87 @@ int tmsl_length_iter_collect_all(void* iter, TmslLengthEntry** out_array, size_t
  */
 int tmsl_length_iter_collect_take(void* iter, size_t count, TmslLengthEntry** out_array, size_t* out_array_len,
                                   char* err_buf, size_t err_buf_len);
+
+/* Dataset Dictionary API */
+
+/**
+ * Open (or reuse) a named dataset dictionary.
+ *
+ * Dictionaries assign stable uint32_t IDs to a bounded set of rarely changing
+ * business keys. Each dictionary persists under the dataset type directory and
+ * allocates IDs from 1 independently. On a writable store a missing dictionary
+ * file is created; on a read-only store a missing dictionary returns an error
+ * and is never created.
+ *
+ * The returned handle is independent of the dataset: closing the dataset
+ * invalidates the handle's operations (they then fail with an error), but the
+ * handle must still be released separately with
+ * tmsl_dataset_dictionary_close. Releasing the handle does not close the
+ * dataset.
+ *
+ * @param dataset         Opaque dataset pointer from tmsl_dataset_create/open.
+ * @param dictionary_name Dictionary name (path-safe [0-9A-Za-z_-]+, <=255 bytes).
+ * @param err_buf         Buffer for error message.
+ * @param err_buf_len     Length of error buffer.
+ * @return Opaque dictionary handle, or NULL on error.
+ */
+void* tmsl_dataset_dictionary_open(void* dataset, const char* dictionary_name,
+                                   char* err_buf, size_t err_buf_len);
+
+/**
+ * Return the stable ID for a UTF-8 key, allocating one on a writable dictionary
+ * when the key is unknown.
+ *
+ * `key` is length-delimited UTF-8 and may contain embedded NUL bytes; the bytes
+ * are not treated as a C string. Empty keys, and keys containing ',' or CR/LF,
+ * are rejected. On a read-only dictionary an unknown key returns an error and
+ * allocates nothing. On success `*out_identifier` is written and 0 is returned;
+ * on failure it is left untouched.
+ *
+ * @param dictionary     Opaque dictionary handle.
+ * @param key            Key bytes (may contain embedded NUL).
+ * @param key_len        Number of key bytes.
+ * @param out_identifier Output: assigned stable ID.
+ * @param err_buf        Buffer for error message.
+ * @param err_buf_len    Length of error buffer.
+ * @return 0 on success, -1 on error.
+ */
+int tmsl_dataset_dictionary_key_identifier(void* dictionary, const unsigned char* key,
+                                           size_t key_len, uint32_t* out_identifier,
+                                           char* err_buf, size_t err_buf_len);
+
+/**
+ * List every dictionary key in ascending ID order.
+ *
+ * On success `*out_keys` points to a caller-owned array of `*out_count` entries
+ * and the call returns 0. Each entry carries its stable `identifier` and
+ * length-delimited UTF-8 key bytes (not NUL-terminated, embedded NUL allowed).
+ * On failure no output is published. Free the result with
+ * tmsl_dataset_dictionary_keys_free.
+ *
+ * @param dictionary  Opaque dictionary handle.
+ * @param out_keys    Output: array of keys.
+ * @param out_count   Output: number of keys.
+ * @param err_buf     Buffer for error message.
+ * @param err_buf_len Length of error buffer.
+ * @return 0 on success, -1 on error.
+ */
+int tmsl_dataset_dictionary_list_keys(void* dictionary, TmslDictionaryKey** out_keys,
+                                      size_t* out_count, char* err_buf, size_t err_buf_len);
+
+/**
+ * Free a key array returned by tmsl_dataset_dictionary_list_keys.
+ *
+ * Safe to call with NULL (does nothing).
+ */
+void tmsl_dataset_dictionary_keys_free(TmslDictionaryKey* keys, size_t count);
+
+/**
+ * Release a dictionary handle. Does not close the owning dataset.
+ *
+ * @return 0 on success, -1 on error (for example a NULL handle).
+ */
+int tmsl_dataset_dictionary_close(void* dictionary, char* err_buf, size_t err_buf_len);
 
 /* Queue API */
 

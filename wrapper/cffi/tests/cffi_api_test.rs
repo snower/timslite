@@ -1954,3 +1954,486 @@ fn cffi_compiled_index_filter_rejects_invalid_input_and_width_mismatch() {
     close_dataset(dataset, &mut err);
     assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
 }
+
+fn dictionary_key_identifier(
+    dictionary: *mut c_void,
+    key: &[u8],
+    err: &mut [c_char],
+) -> (i32, u32) {
+    let mut identifier = 0u32;
+    let rc = tmsl_dataset_dictionary_key_identifier(
+        dictionary,
+        key.as_ptr(),
+        key.len(),
+        &mut identifier,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    (rc, identifier)
+}
+
+fn dictionary_keys(dictionary: *mut c_void, err: &mut [c_char]) -> Vec<(u32, Vec<u8>)> {
+    let mut entries: *mut TmslDictionaryKey = ptr::null_mut();
+    let mut count = 0usize;
+    assert_eq!(
+        tmsl_dataset_dictionary_list_keys(
+            dictionary,
+            &mut entries,
+            &mut count,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "list keys failed: {}",
+        error_text(err)
+    );
+    let mut out = Vec::new();
+    for idx in 0..count {
+        let entry = unsafe { &*entries.add(idx) };
+        out.push((
+            entry.identifier,
+            unsafe { std::slice::from_raw_parts(entry.key, entry.key_len) }.to_vec(),
+        ));
+    }
+    tmsl_dataset_dictionary_keys_free(entries, count);
+    out
+}
+
+#[test]
+fn cffi_dictionary_assign_list_and_persist_in_id_order() {
+    let (tmp, kind, store, mut err) = open_cffi_store();
+    let name = CString::new("sensor").unwrap();
+    let dataset = tmsl_dataset_create(
+        store,
+        name.as_ptr(),
+        kind.as_ptr(),
+        64 * 1024 * 1024,
+        4 * 1024 * 1024,
+        6,
+        0,
+        0,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+
+    let dict_name = CString::new("station").unwrap();
+    let dict =
+        tmsl_dataset_dictionary_open(dataset, dict_name.as_ptr(), err.as_mut_ptr(), err.len());
+    assert!(
+        !dict.is_null(),
+        "open dictionary failed: {}",
+        error_text(&err)
+    );
+
+    // Keys may contain non-ASCII bytes, spaces, and embedded NUL bytes.
+    let keys: Vec<Vec<u8>> = vec![
+        b"Beijing North".to_vec(),
+        "北京南站".as_bytes().to_vec(),
+        b"byte\0zero".to_vec(),
+    ];
+    let mut ids = Vec::new();
+    for key in &keys {
+        let (rc, id) = dictionary_key_identifier(dict, key, &mut err);
+        assert_eq!(rc, 0, "assign failed: {}", error_text(&err));
+        ids.push(id);
+    }
+    assert_eq!(ids, vec![1, 2, 3]);
+
+    // Repeated lookup returns the stable ID and never appends a duplicate.
+    let (rc, id) = dictionary_key_identifier(dict, &keys[2], &mut err);
+    assert_eq!(rc, 0, "lookup failed: {}", error_text(&err));
+    assert_eq!(id, 3);
+
+    let listed = dictionary_keys(dict, &mut err);
+    assert_eq!(
+        listed,
+        vec![
+            (1, keys[0].clone()),
+            (2, keys[1].clone()),
+            (3, keys[2].clone())
+        ]
+    );
+
+    // Releasing the dictionary handle leaves the dataset usable.
+    assert_eq!(
+        tmsl_dataset_dictionary_close(dict, err.as_mut_ptr(), err.len()),
+        0
+    );
+    write(dataset, 1, b"payload", &mut err);
+
+    let reopened =
+        tmsl_dataset_dictionary_open(dataset, dict_name.as_ptr(), err.as_mut_ptr(), err.len());
+    assert!(
+        !reopened.is_null(),
+        "reopen dictionary failed: {}",
+        error_text(&err)
+    );
+    assert_eq!(dictionary_keys(reopened, &mut err).len(), 3);
+    assert_eq!(dictionary_key_identifier(reopened, &keys[0], &mut err).1, 1);
+    assert_eq!(
+        tmsl_dataset_dictionary_close(reopened, err.as_mut_ptr(), err.len()),
+        0
+    );
+
+    close_dataset(dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+
+    // A fresh store/dataset reloads the same persisted mapping.
+    let dir = CString::new(tmp.path().to_string_lossy().as_bytes()).unwrap();
+    let store2 = tmsl_store_open(dir.as_ptr(), err.as_mut_ptr(), err.len());
+    assert!(
+        !store2.is_null(),
+        "store reopen failed: {}",
+        error_text(&err)
+    );
+    let dataset2 = tmsl_dataset_open(
+        store2,
+        name.as_ptr(),
+        kind.as_ptr(),
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert!(
+        !dataset2.is_null(),
+        "dataset reopen failed: {}",
+        error_text(&err)
+    );
+    let dict3 =
+        tmsl_dataset_dictionary_open(dataset2, dict_name.as_ptr(), err.as_mut_ptr(), err.len());
+    assert!(
+        !dict3.is_null(),
+        "dictionary reopen failed: {}",
+        error_text(&err)
+    );
+    assert_eq!(
+        dictionary_keys(dict3, &mut err),
+        vec![
+            (1, keys[0].clone()),
+            (2, keys[1].clone()),
+            (3, keys[2].clone())
+        ]
+    );
+    assert_eq!(
+        tmsl_dataset_dictionary_close(dict3, err.as_mut_ptr(), err.len()),
+        0
+    );
+    close_dataset(dataset2, &mut err);
+    assert_eq!(tmsl_store_close(store2, err.as_mut_ptr(), err.len()), 0);
+}
+
+#[test]
+fn cffi_dictionary_handle_lifetime_is_independent_of_dataset_close() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let name = CString::new("lifetime").unwrap();
+    let dataset = tmsl_dataset_create(
+        store,
+        name.as_ptr(),
+        kind.as_ptr(),
+        64 * 1024 * 1024,
+        4 * 1024 * 1024,
+        6,
+        0,
+        0,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+
+    let dict_name = CString::new("station").unwrap();
+    let dict =
+        tmsl_dataset_dictionary_open(dataset, dict_name.as_ptr(), err.as_mut_ptr(), err.len());
+    assert!(
+        !dict.is_null(),
+        "open dictionary failed: {}",
+        error_text(&err)
+    );
+    assert_eq!(
+        dictionary_key_identifier(dict, b"north", &mut err).0,
+        0,
+        "assign failed: {}",
+        error_text(&err)
+    );
+
+    close_dataset(dataset, &mut err);
+
+    // The handle stays allocated, but the closed dataset invalidates its state.
+    let (rc, _) = dictionary_key_identifier(dict, b"north", &mut err);
+    assert_eq!(rc, -1);
+    assert!(
+        error_text(&err).contains("closed"),
+        "err: {}",
+        error_text(&err)
+    );
+
+    let mut entries: *mut TmslDictionaryKey = ptr::null_mut();
+    let mut count = 99usize;
+    assert_eq!(
+        tmsl_dataset_dictionary_list_keys(
+            dict,
+            &mut entries,
+            &mut count,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert!(entries.is_null());
+    assert_eq!(count, 99, "failed list must not publish the count");
+    assert!(
+        error_text(&err).contains("closed"),
+        "err: {}",
+        error_text(&err)
+    );
+
+    // The dictionary handle is released independently of the dataset.
+    assert_eq!(
+        tmsl_dataset_dictionary_close(dict, err.as_mut_ptr(), err.len()),
+        0
+    );
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}
+
+#[test]
+fn cffi_dictionary_rejects_invalid_inputs_without_publishing_output() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let name = CString::new("errors").unwrap();
+    let dataset = tmsl_dataset_create(
+        store,
+        name.as_ptr(),
+        kind.as_ptr(),
+        64 * 1024 * 1024,
+        4 * 1024 * 1024,
+        6,
+        0,
+        0,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+
+    let dict_name = CString::new("station").unwrap();
+    let dict =
+        tmsl_dataset_dictionary_open(dataset, dict_name.as_ptr(), err.as_mut_ptr(), err.len());
+    assert!(
+        !dict.is_null(),
+        "open dictionary failed: {}",
+        error_text(&err)
+    );
+
+    // Null data with a nonzero length is rejected before any output is written.
+    let mut identifier = 0xAAAA_AAAAu32;
+    assert_eq!(
+        tmsl_dataset_dictionary_key_identifier(
+            dict,
+            ptr::null(),
+            3,
+            &mut identifier,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(identifier, 0xAAAA_AAAA);
+    assert!(
+        error_text(&err).contains("null"),
+        "err: {}",
+        error_text(&err)
+    );
+
+    // Invalid UTF-8 input.
+    let (rc, _) = dictionary_key_identifier(dict, &[0xffu8, 0xfe], &mut err);
+    assert_eq!(rc, -1);
+    assert!(
+        error_text(&err).contains("UTF-8"),
+        "err: {}",
+        error_text(&err)
+    );
+
+    // Empty, comma, CR/LF keys are rejected by the shared Rust validation.
+    let (rc, _) = dictionary_key_identifier(dict, b"", &mut err);
+    assert_eq!(rc, -1);
+    assert!(
+        error_text(&err).contains("empty"),
+        "err: {}",
+        error_text(&err)
+    );
+    assert_eq!(dictionary_key_identifier(dict, b"a,b", &mut err).0, -1);
+    assert!(error_text(&err).contains(','), "err: {}", error_text(&err));
+    assert_eq!(dictionary_key_identifier(dict, b"a\nb", &mut err).0, -1);
+
+    // Null output pointer.
+    assert_eq!(
+        tmsl_dataset_dictionary_key_identifier(
+            dict,
+            b"ok".as_ptr(),
+            2,
+            ptr::null_mut(),
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+
+    // Null handle.
+    assert_eq!(
+        dictionary_key_identifier(ptr::null_mut(), b"ok", &mut err).0,
+        -1
+    );
+
+    // List with a null output pointer must not publish the count.
+    let mut count = 7usize;
+    assert_eq!(
+        tmsl_dataset_dictionary_list_keys(
+            dict,
+            ptr::null_mut(),
+            &mut count,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(count, 7);
+
+    // Invalid and null dictionary names.
+    let bad_name = CString::new("bad name").unwrap();
+    assert!(
+        tmsl_dataset_dictionary_open(dataset, bad_name.as_ptr(), err.as_mut_ptr(), err.len())
+            .is_null()
+    );
+    assert!(
+        tmsl_dataset_dictionary_open(dataset, ptr::null(), err.as_mut_ptr(), err.len()).is_null()
+    );
+
+    // Null dictionary handle cannot be closed.
+    assert_eq!(
+        tmsl_dataset_dictionary_close(ptr::null_mut(), err.as_mut_ptr(), err.len()),
+        -1
+    );
+
+    assert_eq!(
+        tmsl_dataset_dictionary_close(dict, err.as_mut_ptr(), err.len()),
+        0
+    );
+    close_dataset(dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}
+
+#[test]
+fn cffi_dictionary_read_only_snapshot_and_missing_dictionary() {
+    let (tmp, kind, store, mut err) = open_cffi_store();
+    let name = CString::new("readonly").unwrap();
+    let dataset = tmsl_dataset_create(
+        store,
+        name.as_ptr(),
+        kind.as_ptr(),
+        64 * 1024 * 1024,
+        4 * 1024 * 1024,
+        6,
+        0,
+        0,
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+
+    let dict_name = CString::new("station").unwrap();
+    let dict =
+        tmsl_dataset_dictionary_open(dataset, dict_name.as_ptr(), err.as_mut_ptr(), err.len());
+    assert!(
+        !dict.is_null(),
+        "open dictionary failed: {}",
+        error_text(&err)
+    );
+    assert_eq!(dictionary_key_identifier(dict, b"north", &mut err).1, 1);
+    assert_eq!(
+        dictionary_key_identifier(dict, "广州南站".as_bytes(), &mut err).1,
+        2
+    );
+    assert_eq!(
+        tmsl_dataset_dictionary_close(dict, err.as_mut_ptr(), err.len()),
+        0
+    );
+    close_dataset(dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+
+    // Reopen the same directory read-only.
+    let dir = CString::new(tmp.path().to_string_lossy().as_bytes()).unwrap();
+    let mut config: TmslStoreConfigFFI = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        tmsl_store_config_default(&mut config, err.as_mut_ptr(), err.len()),
+        0
+    );
+    config.read_only_mode = 2; // TMSL_STORE_READ_ONLY_TRUE
+    let ro_store = tmsl_store_open_with_config(dir.as_ptr(), &config, err.as_mut_ptr(), err.len());
+    assert!(
+        !ro_store.is_null(),
+        "read-only store failed: {}",
+        error_text(&err)
+    );
+    let ro_dataset = tmsl_dataset_open(
+        ro_store,
+        name.as_ptr(),
+        kind.as_ptr(),
+        err.as_mut_ptr(),
+        err.len(),
+    );
+    assert!(
+        !ro_dataset.is_null(),
+        "read-only dataset failed: {}",
+        error_text(&err)
+    );
+    let ro_dict =
+        tmsl_dataset_dictionary_open(ro_dataset, dict_name.as_ptr(), err.as_mut_ptr(), err.len());
+    assert!(
+        !ro_dict.is_null(),
+        "read-only dictionary failed: {}",
+        error_text(&err)
+    );
+
+    // The persisted snapshot, including non-ASCII keys, stays ordered by ID.
+    assert_eq!(
+        dictionary_keys(ro_dict, &mut err),
+        vec![(1, b"north".to_vec()), (2, "广州南站".as_bytes().to_vec())]
+    );
+    assert_eq!(dictionary_key_identifier(ro_dict, b"north", &mut err).1, 1);
+
+    // Unknown keys are rejected and never allocated in a read-only snapshot.
+    let (rc, _) = dictionary_key_identifier(ro_dict, b"east", &mut err);
+    assert_eq!(rc, -1);
+    assert!(
+        error_text(&err).to_lowercase().contains("not found"),
+        "err: {}",
+        error_text(&err)
+    );
+    assert_eq!(dictionary_keys(ro_dict, &mut err).len(), 2);
+
+    // A missing dictionary is reported and not created.
+    let missing_name = CString::new("missing").unwrap();
+    assert!(tmsl_dataset_dictionary_open(
+        ro_dataset,
+        missing_name.as_ptr(),
+        err.as_mut_ptr(),
+        err.len()
+    )
+    .is_null());
+    assert!(
+        error_text(&err).to_lowercase().contains("not found"),
+        "err: {}",
+        error_text(&err)
+    );
+    assert!(!tmp
+        .path()
+        .join("readonly")
+        .join("temperature")
+        .join("dictionary")
+        .join("missing")
+        .exists());
+
+    assert_eq!(
+        tmsl_dataset_dictionary_close(ro_dict, err.as_mut_ptr(), err.len()),
+        0
+    );
+    close_dataset(ro_dataset, &mut err);
+    assert_eq!(tmsl_store_close(ro_store, err.as_mut_ptr(), err.len()), 0);
+}

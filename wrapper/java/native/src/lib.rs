@@ -9,9 +9,10 @@ mod queue;
 // Re-export all UDL-defined types so the scaffolding can find them at the crate root.
 pub use bridge::{
     CompiledIndexFilterBridge, DataSetInfo, DataSetInspectResult, DataSetState, DatasetBridge,
-    JournalQueueBridge, JournalQueueConsumerBridge, JournalRecord, LengthEntry, QueueBridge,
-    QueueConsumerInfo, QueueConsumerInspectResult, QueueConsumerPendingEntry, QueueConsumerState,
-    Record, RecordWithIndexData, StoreBridge, TickResult,
+    DatasetDictionaryBridge, JournalQueueBridge, JournalQueueConsumerBridge, JournalRecord,
+    LengthEntry, QueueBridge, QueueConsumerInfo, QueueConsumerInspectResult,
+    QueueConsumerPendingEntry, QueueConsumerState, Record, RecordWithIndexData, StoreBridge,
+    TickResult,
 };
 pub use config::{
     CreateDatasetOptions, DatasetConfig, QueueConsumerConfig, QueueConsumerOptions, StoreConfig,

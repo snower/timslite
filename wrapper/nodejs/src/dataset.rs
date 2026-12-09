@@ -326,6 +326,16 @@ impl Dataset {
             .collect())
     }
 
+    /// Open (or reuse) a named dictionary owned by this dataset.
+    #[napi]
+    pub fn open_dictionary(
+        &self,
+        name: String,
+    ) -> napi::Result<crate::dictionary::DatasetDictionary> {
+        let dictionary = errors::wrap(self.inner.open_dictionary(&name))?;
+        Ok(crate::dictionary::DatasetDictionary::new(dictionary))
+    }
+
     #[napi]
     pub fn flush(&self) -> napi::Result<()> {
         errors::wrap(self.inner.flush())

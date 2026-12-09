@@ -176,6 +176,8 @@ interface StoreBridge {
     constructor(string path, StoreConfig config);
     boolean is_closed();
     [Throws=TmslError]
+    void close();
+    [Throws=TmslError]
     boolean is_read_only();
     [Throws=TmslError]
     void create_dataset(string name, string dataset_type, CreateDatasetOptions options);
@@ -212,6 +214,8 @@ interface StoreBridge {
 interface DatasetBridge {
     boolean is_closed();
     u64 identifier();
+    [Throws=TmslError]
+    DatasetDictionaryBridge open_dictionary(string dictionary_name);
     [Throws=TmslError]
     void write(i64 timestamp, sequence<u8> data);
     [Throws=TmslError]
@@ -266,6 +270,13 @@ interface DatasetBridge {
     QueryLengthIteratorBridge query_length_iter_with_index_filter(i64 start_ts, i64 end_ts, CompiledIndexFilterBridge index_filter);
     [Throws=TmslError]
     void flush();
+};
+
+interface DatasetDictionaryBridge {
+    [Throws=TmslError]
+    u32 key_identifier(string key);
+    [Throws=TmslError]
+    sequence<string> list_keys();
 };
 
 interface CompiledIndexFilterBridge {

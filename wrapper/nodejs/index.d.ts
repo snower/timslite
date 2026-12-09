@@ -177,6 +177,7 @@ export class Dataset {
   queryExistWithIndexFilter(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter): Buffer
   queryLengthWithIndexFilter(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter): QueryLengthIterator
   queryLengthAllWithIndexFilter(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter): Array<[bigint, number]>
+  openDictionary(name: string): DatasetDictionary
   flush(): void
   close(): void
   inspect(): DataSetInspectResult
@@ -185,6 +186,11 @@ export class Dataset {
   readonly dataDir: string
   readonly latestTimestamp: bigint | null
   readonly closed: boolean
+}
+
+export class DatasetDictionary {
+  keyIdentifier(key: string): number
+  listKeys(): string[]
 }
 
 export class QueryIterator implements Iterable<[bigint, Buffer]> {

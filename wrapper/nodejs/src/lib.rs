@@ -1,5 +1,6 @@
 pub mod config;
 pub mod dataset;
+pub mod dictionary;
 pub mod errors;
 pub mod filter;
 pub mod query;

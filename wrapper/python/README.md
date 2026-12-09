@@ -124,6 +124,33 @@ document path such as `$or[0]` or `<Q0`. A compiled filter is opaque and can be
 reused across queries; iterators keep their filter alive even if the Python
 object is released.
 
+### Dataset Dictionaries
+
+A dataset dictionary assigns stable integer IDs to a small, slowly growing set
+of keys. IDs are scoped to one named dictionary inside a dataset type and
+persist across reopen.
+
+```python
+store.create_dataset("sensor", "waveform")
+ds = store.open_dataset("sensor", "waveform")
+
+station = ds.open_dictionary("station")
+assert station.key_identifier("Beijing North") == 1
+assert station.key_identifier("Shanghai West") == 2
+# IDs are stable; existing keys never allocate.
+assert station.key_identifier("Beijing North") == 1
+# Keys are listed in numeric-ID order.
+assert station.list_keys() == ["Beijing North", "Shanghai West"]
+```
+
+Opening the same name again returns a handle sharing the same state, and
+handles stay valid while the dataset is open. Closing, dropping or renaming the
+dataset invalidates existing dictionary handles; a later call raises
+`TmslInvalidDataError`. On a read-only store, existing dictionaries and known
+keys can be read, while an unknown key or missing dictionary raises
+`TmslNotFoundError` without writing anything. Lookups that may touch disk
+release the GIL.
+
 ### Manual Background Tasks
 
 When `enable_background_thread=False`, the store does not spawn an internal

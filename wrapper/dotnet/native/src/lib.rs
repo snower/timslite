@@ -7,7 +7,8 @@ mod query;
 mod queue;
 
 pub use bridge::{
-    CompiledIndexFilterBridge, DatasetBridge, DataSetInfo, DataSetInspectResult, DataSetState,
+    CompiledIndexFilterBridge, DatasetBridge, DatasetDictionaryBridge, DataSetInfo,
+    DataSetInspectResult, DataSetState,
     JournalIndexInfo,
     JournalQueueBridge, JournalQueueConsumerBridge, JournalRecord, LengthEntry, QueueBridge,
     QueueConsumerInfo, QueueConsumerInspectResult, QueueConsumerPendingEntry, QueueConsumerState,

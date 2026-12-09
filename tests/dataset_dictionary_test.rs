@@ -484,3 +484,40 @@ fn rename_and_drop_invalidate_old_dictionary_handles() {
 
     store.close().unwrap();
 }
+
+#[test]
+fn dropping_store_fences_retained_dictionary_handles() {
+    let dir = temp_dir();
+    let (dataset, dict) = {
+        let mut store = Store::open(&dir, StoreConfig::default()).unwrap();
+        create_dataset(&mut store, "metrics", "raw");
+        let dataset = store.open_dataset("metrics", "raw").unwrap();
+        let dict = dataset.open_dictionary("station").unwrap();
+        assert_eq!(dict.key_identifier("north").unwrap(), 1);
+        (dataset, dict)
+    };
+
+    // The Store is gone, so its writer lock has been released. A retained
+    // dictionary handle must not be able to read or allocate against the file.
+    assert!(dict.key_identifier("north").is_err());
+    assert!(dict.key_identifier("south").is_err());
+    assert!(dict.list_keys().is_err());
+
+    // The retained dataset instance must be permanently fenced and unable to
+    // reopen a fresh dictionary behind the released writer lock.
+    assert!(dataset.open_dictionary("station").is_err());
+
+    // A writable reopen must work independently, with no duplicate/stale IDs.
+    let mut store = Store::open(&dir, StoreConfig::default()).unwrap();
+    let reopened = store.open_dataset("metrics", "raw").unwrap();
+    let reopened_dict = reopened.open_dictionary("station").unwrap();
+    assert_eq!(reopened_dict.key_identifier("north").unwrap(), 1);
+    assert_eq!(reopened_dict.key_identifier("south").unwrap(), 2);
+    assert_eq!(reopened_dict.list_keys().unwrap(), vec!["north", "south"]);
+
+    // Stale handles stay fenced even while a live Store owns the directory.
+    assert!(dict.key_identifier("east").is_err());
+    assert!(dataset.open_dictionary("station").is_err());
+
+    store.close().unwrap();
+}

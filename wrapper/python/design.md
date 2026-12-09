@@ -47,6 +47,7 @@ timslite
 ├── Store           # Main entry point, context manager
 ├── StoreConfig     # Configuration (kwargs-based, no builder)
 ├── Dataset         # Returned by store.open_dataset(), lock hidden
+├── DatasetDictionary  # Stable key->ID map opened from a Dataset
 ├── CompiledIndexFilter  # Opaque, reusable compiled index filter
 ├── QueryIterator   # Lazy iterator for query results
 ├── DatasetQueue    # Push/poll/ack queue with consumer groups
@@ -83,6 +84,7 @@ wrapper/python/
 │   ├── store.rs                # PyStore#[pyclass]
 │   ├── config.rs               # PyStoreConfig#[pyclass]
 │   ├── dataset.rs              # PyDataset#[pyclass]
+│   ├── dictionary.rs           # PyDatasetDictionary #[pyclass]
 │   ├── index_filter.rs         # PyCompiledIndexFilter + dict/list conversion
 │   ├── query.rs                # PyQueryIterator[#pyclass]
 │   ├── queue.rs                # PyDatasetQueue + PyDatasetQueueConsumer #[pyclass]
@@ -388,6 +390,9 @@ class Dataset:
     ) -> list[tuple[int, int]]:
         """Filtered counterpart of ``query_length_all``; collects all results."""
 
+    def open_dictionary(self, dictionary_name: str) -> DatasetDictionary:
+        """Open or reuse a named dictionary owned by this dataset."""
+
     def flush(self) -> None:
         """Flush pending data to disk."""
 
@@ -398,6 +403,29 @@ class Dataset:
 
 **Rust backing**: `PyDataset` holds `Arc<DataSet>` created from the `DataSet` returned by `Store::create_dataset*` or `Store::open_dataset*`.
 Each method calls `self.dataset.write(...)`, `self.dataset.read(...)`, etc.; the Rust DataSet owns the mutex.
+
+#### `DatasetDictionary`
+
+`Dataset.open_dictionary(name)` returns a thin handle around
+`timslite::DatasetDictionary`. The handle owns its shared dictionary state; its
+methods never re-enter the dataset registry or take the dataset mutex.
+
+```python
+class DatasetDictionary:
+    def key_identifier(self, key: str) -> int:
+        """Stable ID for ``key``; allocates on a writable dictionary if unknown."""
+
+    def list_keys(self) -> list[str]:
+        """All loaded keys ordered by numeric ID."""
+```
+
+A writable open creates a missing dictionary file lazily; a read-only open loads
+an existing snapshot. Unknown keys raise `TmslNotFoundError` in read-only mode,
+and invalid keys or names raise `TmslInvalidDataError`. Closing, dropping or
+renaming the owning dataset invalidates every handle through the existing
+dataset lifecycle. Keys are arbitrary valid UTF-8 (including embedded NUL) but
+cannot contain `,`, CR, LF, or be empty. `open_dictionary` and
+`key_identifier` release the GIL around possible disk I/O.
 
 ### 3.4 `QueryIterator` — `#[pyclass]`
 
@@ -733,6 +761,7 @@ This approach:
 
 - PyO3 automatically holds the GIL during `#[pymethods]` calls
 - DataSet locking happens inside the Rust public API; the Python layer does not take a dataset mutex directly
+- Dictionary methods touch only their own shared state; `open_dictionary` and `key_identifier` call `Python::detach` around possible file I/O, `list_keys` detaches around its copy/sort
 - Background flush thread runs separate from GIL — safe
 
 ### 5.5 Memory Ownership

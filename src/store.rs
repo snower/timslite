@@ -828,6 +828,9 @@ impl Store {
             guard.drain().map(|(_, ds_arc)| ds_arc).collect::<Vec<_>>()
         };
         for ds_arc in datasets {
+            // Fence retained dictionary handles even if the dataset close below
+            // fails partway through.
+            ds_arc.revoke_dictionaries();
             if let Err(e) = ds_arc.close() {
                 log::error!("[store] close failed: {}", e);
             }
@@ -883,6 +886,17 @@ impl Drop for Store {
         // Best-effort cleanup if close() wasn't called
         if let Some(mut bg) = self.bg_tasks.take() {
             bg.stop();
+        }
+        // Revoke dictionary state for every registered dataset before the
+        // writer lock is released when the `store_lock` field drops. Snapshot
+        // the registry first so the dataset mutex is never acquired while
+        // holding the registry lock.
+        let datasets: Vec<Arc<DataSet>> = match self.datasets.read() {
+            Ok(guard) => guard.values().cloned().collect(),
+            Err(poisoned) => poisoned.into_inner().values().cloned().collect(),
+        };
+        for ds_arc in datasets {
+            ds_arc.revoke_dictionaries();
         }
         let _ = self.journal.flush();
     }

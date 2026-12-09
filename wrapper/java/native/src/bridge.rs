@@ -446,6 +446,24 @@ impl CompiledIndexFilterBridge {
     }
 }
 
+pub struct DatasetDictionaryBridge {
+    inner: timslite::DatasetDictionary,
+}
+
+impl DatasetDictionaryBridge {
+    pub fn new(inner: timslite::DatasetDictionary) -> Self {
+        Self { inner }
+    }
+
+    pub fn key_identifier(&self, key: String) -> Result<u32, TmslError> {
+        Ok(self.inner.key_identifier(&key)?)
+    }
+
+    pub fn list_keys(&self) -> Result<Vec<String>, TmslError> {
+        Ok(self.inner.list_keys()?)
+    }
+}
+
 pub struct DatasetBridge {
     inner: Arc<timslite::DataSet>,
     identifier: u64,
@@ -470,6 +488,14 @@ impl DatasetBridge {
 
     pub fn is_closed(&self) -> bool {
         false
+    }
+
+    pub fn open_dictionary(
+        &self,
+        dictionary_name: String,
+    ) -> Result<Arc<DatasetDictionaryBridge>, TmslError> {
+        let dictionary = self.inner.open_dictionary(&dictionary_name)?;
+        Ok(Arc::new(DatasetDictionaryBridge::new(dictionary)))
     }
 
     pub fn write(&self, timestamp: i64, data: Vec<u8>) -> Result<(), TmslError> {

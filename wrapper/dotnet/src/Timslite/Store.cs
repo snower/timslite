@@ -28,13 +28,39 @@ public sealed class Store : IDisposable
 
     public void Dispose()
     {
-        if (!_disposed)
+        if (_disposed)
         {
-            _disposed = true;
-            _bridge?.Destroy();
-            _bridge = null;
+            return;
         }
-        GC.SuppressFinalize(this);
+        _disposed = true;
+
+        var bridge = _bridge;
+        _bridge = null;
+        if (bridge is null)
+        {
+            GC.SuppressFinalize(this);
+            return;
+        }
+
+        // Close the native Store so datasets and their dictionaries are
+        // invalidated before the writer lock is released. Destroy the UniFFI
+        // bridge even when closing fails.
+        try
+        {
+            try
+            {
+                bridge.Close();
+            }
+            catch (uniffi.timslite.TmslException e)
+            {
+                throw TmslException.FromUniFFI(e);
+            }
+        }
+        finally
+        {
+            bridge.Destroy();
+            GC.SuppressFinalize(this);
+        }
     }
 
     public bool IsClosed => _disposed || (_bridge?.IsClosed() ?? true);

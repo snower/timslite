@@ -38,7 +38,12 @@ public final class Dataset implements AutoCloseable {
         return bridge;
     }
 
-    /** Closes this dataset handle. */
+    /**
+     * Closes this dataset handle.
+     *
+     * <p>Open {@link DatasetDictionary} handles from this dataset are
+     * invalidated and reject further operations.</p>
+     */
     @Override
     public void close() {
         closed = true;
@@ -56,6 +61,34 @@ public final class Dataset implements AutoCloseable {
     private void checkNotClosed() {
         if (closed) {
             throw new IllegalStateException("Dataset is closed");
+        }
+    }
+
+    /**
+     * Opens (or reuses) a named dictionary owned by this dataset.
+     *
+     * <p>A writable dataset creates a missing dictionary file and its
+     * {@code dictionary/} directory. A read-only dataset only opens an
+     * existing dictionary; a missing dictionary is reported as
+     * {@link io.github.snower.timslite.errors.NotFoundException}.</p>
+     *
+     * <p>The returned handle must be closed when no longer needed (prefer
+     * try-with-resources). Closing it does not close this dataset, but closing
+     * this dataset invalidates the handle.</p>
+     *
+     * @param dictionaryName dictionary file name, matching {@code ^[0-9A-Za-z_-]+$}
+     * @return a dictionary handle
+     * @throws io.github.snower.timslite.errors.InvalidDataException if the name is invalid
+     * @throws TmslException if the dictionary cannot be opened
+     */
+    public DatasetDictionary openDictionary(String dictionaryName) {
+        checkNotClosed();
+        try {
+            io.github.snower.timslite.uniffi.DatasetDictionaryBridge dictionaryBridge =
+                    bridge.openDictionary(dictionaryName);
+            return new DatasetDictionary(this, dictionaryBridge);
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
         }
     }
 

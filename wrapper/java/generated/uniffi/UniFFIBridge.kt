@@ -3,10 +3,16 @@ package io.github.snower.timslite
 import io.github.snower.timslite.uniffi.StoreConfig
 import io.github.snower.timslite.uniffi.DatasetConfig
 import io.github.snower.timslite.uniffi.CreateDatasetOptions
+import io.github.snower.timslite.uniffi.DatasetDictionaryBridge
 import io.github.snower.timslite.uniffi.QueueConsumerConfig
 import io.github.snower.timslite.uniffi.QueueConsumerOptions
 
 object UniFFIBridge {
+    @JvmStatic
+    @Throws(io.github.snower.timslite.uniffi.TmslException::class)
+    fun keyIdentifier(bridge: DatasetDictionaryBridge, key: String): Long =
+        bridge.keyIdentifier(key).toLong()
+
     @JvmStatic
     fun buildStoreConfig(
         flushIntervalSecs: java.lang.Long?,

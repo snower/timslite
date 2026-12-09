@@ -6,6 +6,7 @@
 use pyo3::prelude::*;
 use std::sync::Arc;
 
+use crate::dictionary::PyDatasetDictionary;
 use crate::exceptions::wrap;
 use crate::index_filter::{convert_index_filter, PyCompiledIndexFilter};
 use crate::query::{PyQueryIterator, PyQueryLengthIterator};
@@ -358,6 +359,22 @@ impl PyDataset {
     /// Flush pending data to disk.
     fn flush(&mut self) -> PyResult<()> {
         wrap(self.inner.flush())
+    }
+
+    /// Open (or reuse) a named dictionary owned by this dataset.
+    ///
+    /// On a writable dataset a missing dictionary file and its `dictionary/`
+    /// directory are created. On a read-only dataset a missing dictionary
+    /// raises `TmslNotFoundError` and nothing is created.
+    fn open_dictionary(
+        &self,
+        py: Python<'_>,
+        dictionary_name: &str,
+    ) -> PyResult<PyDatasetDictionary> {
+        // Opening may create and sync dictionary files, so release the GIL.
+        py.detach(|| {
+            wrap(self.inner.open_dictionary(dictionary_name)).map(PyDatasetDictionary::new)
+        })
     }
 
     /// Base directory of this dataset.

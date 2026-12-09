@@ -118,6 +118,18 @@ pub struct TmslDataEntry {
     pub data_len: usize,
 }
 
+/// One dictionary key returned by `tmsl_dataset_dictionary_list_keys`.
+///
+/// `key` points to length-delimited UTF-8 bytes that are not NUL-terminated
+/// and may contain embedded NUL bytes; read exactly `key_len` bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TmslDictionaryKey {
+    pub identifier: u32,
+    pub key: *mut c_uchar,
+    pub key_len: usize,
+}
+
 #[repr(C)]
 pub struct TmslDataSetInfo {
     pub name: *mut c_char,
@@ -193,6 +205,10 @@ struct FfiLengthIter {
 
 struct FfiCompiledIndexFilter {
     filter: timslite::CompiledIndexFilter,
+}
+
+struct FfiDictionary {
+    dictionary: timslite::DatasetDictionary,
 }
 
 struct FfiQueue {
@@ -347,6 +363,21 @@ fn checked_input_slice<'a>(data: *const c_uchar, len: usize) -> timslite::Result
     Ok(unsafe { std::slice::from_raw_parts(data, len) })
 }
 
+/// Decode length-delimited UTF-8 input. Embedded NUL bytes are preserved; the
+/// C string's terminator is never consulted.
+fn checked_utf8_input<'a>(
+    data: *const c_uchar,
+    len: usize,
+    field: &str,
+) -> timslite::Result<&'a str> {
+    if len > isize::MAX as usize {
+        return Err(invalid_data(format!("{field} length exceeds isize::MAX")));
+    }
+    let bytes = checked_input_slice(data, len)?;
+    std::str::from_utf8(bytes)
+        .map_err(|err| invalid_data(format!("invalid UTF-8 in {field}: {err}")))
+}
+
 fn alloc_bytes(data: &[u8]) -> timslite::Result<*mut c_uchar> {
     if data.is_empty() {
         return Ok(ptr::null_mut());
@@ -375,6 +406,83 @@ fn write_alloc_bytes(
         *out_data_len = data.len();
     }
     Ok(())
+}
+
+/// Allocate a caller-owned array of length-delimited dictionary keys.
+///
+/// The array is only published once every element has been allocated, so a
+/// failure never leaks a partially filled result to the caller.
+fn write_dictionary_keys(
+    keys: Vec<String>,
+    out_keys: *mut *mut TmslDictionaryKey,
+    out_count: *mut usize,
+) -> timslite::Result<()> {
+    if out_keys.is_null() || out_count.is_null() {
+        return Err(invalid_data("output pointer is null"));
+    }
+    let count = keys.len();
+    if count == 0 {
+        unsafe {
+            *out_keys = ptr::null_mut();
+            *out_count = 0;
+        }
+        return Ok(());
+    }
+    let array_bytes = count
+        .checked_mul(std::mem::size_of::<TmslDictionaryKey>())
+        .ok_or_else(|| invalid_data("dictionary key array size overflow"))?;
+    let array = unsafe { malloc(array_bytes) }.cast::<TmslDictionaryKey>();
+    if array.is_null() {
+        return Err(invalid_data("malloc failed"));
+    }
+
+    let mut written = 0usize;
+    for (idx, key) in keys.iter().enumerate() {
+        let identifier = match u32::try_from(idx + 1) {
+            Ok(identifier) => identifier,
+            Err(_) => {
+                unsafe { free_dictionary_keys(array, written) };
+                return Err(invalid_data("dictionary key count exceeds u32"));
+            }
+        };
+        let allocated = match alloc_bytes(key.as_bytes()) {
+            Ok(allocated) => allocated,
+            Err(err) => {
+                unsafe { free_dictionary_keys(array, written) };
+                return Err(err);
+            }
+        };
+        unsafe {
+            *array.add(idx) = TmslDictionaryKey {
+                identifier,
+                key: allocated,
+                key_len: key.len(),
+            };
+        }
+        written = idx + 1;
+    }
+
+    unsafe {
+        *out_keys = array;
+        *out_count = count;
+    }
+    Ok(())
+}
+
+/// Free a dictionary key array and its nested key buffers. `written` bounds the
+/// currently initialized prefix; the caller may pass the full count once every
+/// element was published.
+unsafe fn free_dictionary_keys(array: *mut TmslDictionaryKey, written: usize) {
+    if array.is_null() {
+        return;
+    }
+    for idx in 0..written {
+        let entry = &*array.add(idx);
+        if !entry.key.is_null() {
+            free(entry.key.cast::<c_void>());
+        }
+    }
+    free(array.cast::<c_void>());
 }
 
 fn write_alloc_bytes_pair(
@@ -736,6 +844,17 @@ fn with_compiled_index_filter<T>(
     }
     let ffi_filter = unsafe { &*(index_filter as *const FfiCompiledIndexFilter) };
     f(&ffi_filter.filter)
+}
+
+fn with_dictionary<T>(
+    dictionary: *mut c_void,
+    f: impl FnOnce(&timslite::DatasetDictionary) -> timslite::Result<T>,
+) -> timslite::Result<T> {
+    if dictionary.is_null() {
+        return Err(invalid_data("dictionary is null"));
+    }
+    let ffi_dictionary = unsafe { &*(dictionary as *const FfiDictionary) };
+    f(&ffi_dictionary.dictionary)
 }
 
 /// Borrow caller-supplied UTF-8 bytes for a JSON document.
@@ -1541,6 +1660,102 @@ pub extern "C" fn tmsl_compiled_index_filter_free(index_filter: *mut c_void) {
             drop(Box::from_raw(index_filter as *mut FfiCompiledIndexFilter));
         }
     }
+}
+
+/// Open (or reuse) a named dictionary owned by a dataset.
+///
+/// The returned handle owns a dictionary reference and must be released with
+/// `tmsl_dataset_dictionary_close`, independently of closing the dataset.
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_dictionary_open(
+    dataset: *mut c_void,
+    dictionary_name: *const c_char,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> *mut c_void {
+    run_ptr(err_buf, err_buf_len, || {
+        let dictionary_name = cstr_to_str(dictionary_name, "dictionary_name")?;
+        with_dataset(dataset, |dataset| {
+            let dictionary = dataset.open_dictionary(dictionary_name)?;
+            Ok(Box::into_raw(Box::new(FfiDictionary { dictionary })) as *mut c_void)
+        })
+    })
+}
+
+/// Return the stable numeric ID for a UTF-8 key, allocating one when possible.
+///
+/// `key`/`key_len` are length-delimited UTF-8 and may contain embedded NUL
+/// bytes. On success writes the assignment to `out_identifier` and returns 0.
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_dictionary_key_identifier(
+    dictionary: *mut c_void,
+    key: *const c_uchar,
+    key_len: usize,
+    out_identifier: *mut u32,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> c_int {
+    run_int(err_buf, err_buf_len, || {
+        if out_identifier.is_null() {
+            return Err(invalid_data("out_identifier is null"));
+        }
+        let key = checked_utf8_input(key, key_len, "dictionary key")?;
+        with_dictionary(dictionary, |dictionary| {
+            let identifier = dictionary.key_identifier(key)?;
+            unsafe {
+                *out_identifier = identifier;
+            }
+            Ok(0)
+        })
+    })
+}
+
+/// List every dictionary key in ascending ID order.
+///
+/// On success writes a caller-owned `TmslDictionaryKey` array to `out_keys` and
+/// its element count to `out_count`. Each `key` is length-delimited UTF-8 and
+/// is not NUL-terminated. Free with `tmsl_dataset_dictionary_keys_free`.
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_dictionary_list_keys(
+    dictionary: *mut c_void,
+    out_keys: *mut *mut TmslDictionaryKey,
+    out_count: *mut usize,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> c_int {
+    run_int(err_buf, err_buf_len, || {
+        with_dictionary(dictionary, |dictionary| {
+            let keys = dictionary.list_keys()?;
+            write_dictionary_keys(keys, out_keys, out_count)?;
+            Ok(0)
+        })
+    })
+}
+
+/// Free a dictionary key array returned by `tmsl_dataset_dictionary_list_keys`.
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_dictionary_keys_free(keys: *mut TmslDictionaryKey, count: usize) {
+    unsafe {
+        free_dictionary_keys(keys, count);
+    }
+}
+
+/// Release a dictionary handle. Does not close the owning dataset.
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_dictionary_close(
+    dictionary: *mut c_void,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> c_int {
+    run_int(err_buf, err_buf_len, || {
+        if dictionary.is_null() {
+            return Err(invalid_data("dictionary is null"));
+        }
+        unsafe {
+            drop(Box::from_raw(dictionary as *mut FfiDictionary));
+        }
+        Ok(0)
+    })
 }
 
 #[no_mangle]

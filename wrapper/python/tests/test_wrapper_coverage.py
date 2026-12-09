@@ -145,9 +145,16 @@ class TestFFICoverage:
             "query_exist",
             "read_length",
             "query_length",
+            "open_dictionary",
         ]
         for method in expected_methods:
             assert hasattr(timslite.Dataset, method), f"Missing Dataset.{method}"
+
+    def test_dataset_dictionary_methods_exist(self):
+        """DatasetDictionary exposes key lookup and listing."""
+        assert timslite.DatasetDictionary is not None
+        assert hasattr(timslite.DatasetDictionary, "key_identifier")
+        assert hasattr(timslite.DatasetDictionary, "list_keys")
 
     def test_store_config_attributes(self):
         """StoreConfig has all expected attributes."""

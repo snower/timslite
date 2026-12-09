@@ -204,8 +204,17 @@ interface StoreBridge {
     sequence<JournalRecord> journal_query(i64 start_sequence, i64 end_sequence);
 };
 
+interface DatasetDictionaryBridge {
+    [Throws=TmslError]
+    u32 key_identifier(string key);
+    [Throws=TmslError]
+    sequence<string> list_keys();
+};
+
 interface DatasetBridge {
     boolean is_closed();
+    [Throws=TmslError]
+    DatasetDictionaryBridge open_dictionary(string dictionary_name);
     [Throws=TmslError]
     void write(i64 timestamp, sequence<u8> data);
     [Throws=TmslError]

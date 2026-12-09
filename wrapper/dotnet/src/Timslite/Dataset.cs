@@ -36,6 +36,39 @@ public sealed class Dataset : IDisposable
         }
     }
 
+    /// <summary>
+    /// Open (or reuse) a named dictionary owned by this dataset.
+    /// </summary>
+    /// <param name="dictionaryName">
+    /// Dictionary file name. Only <c>[0-9A-Za-z_-]+</c> path components are valid.
+    /// </param>
+    /// <remarks>
+    /// On a writable dataset a missing dictionary and its directory are created.
+    /// On a read-only dataset a missing dictionary fails with
+    /// <see cref="Errors.TmslErrorCode.NotFound"/> and nothing is created.
+    /// Releasing the returned handle does not close the dataset.
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="dictionaryName"/> is null.</exception>
+    /// <exception cref="ObjectDisposedException">This dataset is closed.</exception>
+    /// <exception cref="TmslException">The native dictionary could not be opened.</exception>
+    public DatasetDictionary OpenDictionary(string dictionaryName)
+    {
+        CheckNotClosed();
+        if (dictionaryName is null)
+        {
+            throw new ArgumentNullException(nameof(dictionaryName));
+        }
+        try
+        {
+            var bridge = _bridge!.OpenDictionary(dictionaryName);
+            return new DatasetDictionary(bridge);
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
     internal uniffi.timslite.DatasetBridge Bridge
     {
         get

@@ -1,12 +1,12 @@
 # Dataset Dictionary 架构与存储契约
 
-> 状态：已实现。首版仅提供 Rust API。
+> 状态：Rust 核心已实现。语言封装见[实施与验证清单](../plan/dataset-dictionary-wrappers.md)。
 
 ## 1. 目标与边界
 
 字典为同一 dataset type 内数量有限、很少新增的业务 key 分配稳定的整数 ID。映射只增不删；关闭并重新打开后，已经持久化的映射保持不变。每个字典独立从 `1` 分配，ID 不跨字典或 dataset type 唯一，也与 [Store 分配的 Dataset Identifier](dataset-identifier.md) 无关。
 
-采用**追加文本文件 + 按需加载的 `HashMap`**。已有 key 的查找不做文件 I/O，新增只追加一行，不重写整个文件；不引入独立存储引擎、锁文件或常驻文件句柄。不提供删除、重编号、跨 Store 实时刷新或 wrapper API。字典是 dataset 的附属文件，不参与时间索引、retention、queue、journal 或后台 flush；仅重放 journal 不会重建字典。
+采用**追加文本文件 + 按需加载的 `HashMap`**。已有 key 的查找不做文件 I/O，新增只追加一行，不重写整个文件；不引入独立存储引擎、锁文件或常驻文件句柄。不提供删除、重编号或跨 Store 实时刷新。C ABI、Python、Node.js、Java、.NET 封装直接调用 Rust 字典，不单独维护状态。字典是 dataset 的附属文件，不参与时间索引、retention、queue、journal 或后台 flush；仅重放 journal 不会重建字典。
 
 ## 2. 公开 API
 
@@ -28,6 +28,16 @@ impl DatasetDictionary {
 | `list_keys` | 返回当前字典中所有 key，按 ID 升序；空字典返回空数组 | 同样按 ID 升序，但只列出已加载的快照 |
 
 `DatasetDictionary` 从主 crate 导出，由 `DataSet` 打开，不在 `Store` 上增加转发 API。参数非法、磁盘格式损坏、ID 耗尽或 I/O 失败通过 `Result` 报告；dataset 已关闭时沿用现有的关闭错误语义。
+
+| 封装 | 打开、查找及列举 | ID 类型 |
+|------|------------------|---------|
+| C ABI | `tmsl_dataset_dictionary_open`、`tmsl_dataset_dictionary_key_identifier`、`tmsl_dataset_dictionary_list_keys` | `uint32_t` |
+| Python | `open_dictionary`、`key_identifier`、`list_keys` | `int` |
+| Node.js | `openDictionary`、`keyIdentifier`、`listKeys` | `number` |
+| Java | `openDictionary`、`keyIdentifier`、`listKeys` | `long` |
+| .NET | `OpenDictionary`、`KeyIdentifier`、`ListKeys` | `uint` |
+
+C API 的 key 使用显式字节长度，列表结果用 `tmsl_dataset_dictionary_keys_free` 释放，句柄用 `tmsl_dataset_dictionary_close` 释放。Java 和 .NET 可分别通过 `AutoCloseable` 与 `IDisposable` 释放字典句柄。单独释放字典句柄不会关闭 dataset。
 
 ## 3. 目录布局与文件格式
 
@@ -81,6 +91,7 @@ DataSetInner ── 字典名 → DatasetDictionary
 
 - 一个只读 dataset 实例在首次打开某字典时加载文件，之后复用该快照，不追踪其他 Store 的追加。需要看到新映射时，重新打开 dataset。首次加载如果恰好读到并发追加留下的半行，验证失败且不缓存，可重试；不保证与另一个 Store 的写入或同步完成点一致。
 - 显式关闭 dataset 时，在 dataset mutex 下逐一取得字典写锁、等待已开始的追加完成并使共享状态失效，再完成关闭。锁顺序单向：dataset mutex → 字典写锁；字典内部不会反向获取 dataset mutex。关闭返回后，即使外部仍持有底层 `Arc`，其所有字典操作也会因状态失效而失败。段文件的后台 idle-close 不使字典句柄失效。
+- 关闭或释放 Store 时，在释放 Store 写锁前使字典状态失效，即使 dataset 关闭步骤报错也不跳过失效。保留的旧 dataset 句柄不能重新打开字典，从而不会和接手写锁的新 Store 形成两份分配状态。
 - 重复关闭已关闭的 dataset 不能再次使 Store 中同名的替代实例失效，否则再次打开可能产生两份分配状态。
 - Store 重命名 dataset 时，`dictionary/` 随 dataset type 目录移动；删除时随目录删除。两者都不能让旧句柄继续写入原路径或同路径重新创建的 dataset。正常 dataset 加载不扫描字典，旧 dataset 不需要格式迁移，也不会因此创建 `dictionary/`。
 

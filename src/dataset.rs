@@ -618,6 +618,14 @@ impl DataSet {
         Ok(())
     }
 
+    /// Permanently revoke dictionary access for this dataset instance. Retained
+    /// handles fail immediately and cannot be reopened through a stale dataset
+    /// handle, even while the rest of the dataset stays usable.
+    pub(crate) fn revoke_dictionaries(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        inner.revoke_dictionaries();
+    }
+
     pub fn touch(&self) -> Result<()> {
         self.with_inner(|inner| {
             inner.touch();
@@ -739,6 +747,9 @@ pub(crate) struct DataSetInner {
     queue_notify: Option<Arc<QueueNotifier>>,
     runtime_context: DataSetRuntimeContext,
     dictionaries: HashMap<String, DatasetDictionary>,
+    /// Permanent fence: once false, no new dictionary may be opened through
+    /// this instance even if the dataset itself is not marked closed.
+    dictionaries_available: bool,
     closed: bool,
 }
 
@@ -890,6 +901,7 @@ impl DataSetInner {
             queue_notify: None,
             runtime_context: DataSetRuntimeContext::default(),
             dictionaries: HashMap::new(),
+            dictionaries_available: true,
             closed: false,
         })
     }
@@ -978,6 +990,7 @@ impl DataSetInner {
             queue_notify: None,
             runtime_context: DataSetRuntimeContext::default(),
             dictionaries: HashMap::new(),
+            dictionaries_available: true,
             closed: false,
         })
     }
@@ -1019,6 +1032,12 @@ impl DataSetInner {
 
     fn open_dictionary(&mut self, name: &str) -> Result<DatasetDictionary> {
         self.ensure_open()?;
+        if !self.dictionaries_available {
+            return Err(TmslError::InvalidData(format!(
+                "dictionary access for dataset {}/{} is revoked",
+                self.id.name, self.id.dataset_type
+            )));
+        }
         if let Some(existing) = self.dictionaries.get(name) {
             return Ok(existing.clone());
         }
@@ -1041,6 +1060,12 @@ impl DataSetInner {
         for dictionary in self.dictionaries.values() {
             dictionary.invalidate();
         }
+    }
+
+    /// Permanently revoke dictionary access and invalidate every live handle.
+    fn revoke_dictionaries(&mut self) {
+        self.dictionaries_available = false;
+        self.invalidate_dictionaries();
     }
 
     fn data_segment_offset_for(&self, block_offset: u64) -> u64 {
@@ -2500,18 +2525,23 @@ impl DataSetInner {
                 cache.invalidate_scope(self.identifier);
             }
         }
-        if self.runtime_context.read_only {
+        let result = (|| -> Result<()> {
+            if self.runtime_context.read_only {
+                self.dataset_state.close()?;
+                return Ok(());
+            }
+            self.close_queue()?;
+            self.idle_close_segments()?;
             self.dataset_state.close()?;
-            self.invalidate_dictionaries();
+            Ok(())
+        })();
+        // Revoke even when a close step failed so retained dictionary handles
+        // cannot write after the writer lock is released.
+        self.revoke_dictionaries();
+        if result.is_ok() {
             self.closed = true;
-            return Ok(());
         }
-        self.close_queue()?;
-        self.idle_close_segments()?;
-        self.dataset_state.close()?;
-        self.invalidate_dictionaries();
-        self.closed = true;
-        Ok(())
+        result
     }
 
     pub(crate) fn idle_close_segments(&mut self) -> Result<()> {
