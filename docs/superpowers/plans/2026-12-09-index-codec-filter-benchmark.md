@@ -1,0 +1,13 @@
+# Index codec and filter benchmark implementation plan
+
+**Goal:** Separate the effects of 16 custom index bytes, codec work, and predicate complexity without changing production code.
+
+**Design:** [Benchmark design](../../design/index-struct.md#性能基准). Use deterministic fixtures and the existing standalone Cargo bench convention. Keep setup and correctness checks out of timed query batches.
+
+**Result:** Implemented in `benchmarks/bench_index_codec_filter.rs`. Release smoke at scale `0.01` and default scale, format check, and all-target Clippy passed. The default run on Apple M4 (macOS arm64) verified 1,024 matches from 16,384 candidates, 512 through each OR branch. Bitmap medians were 362 µs for simple index-only, 649 µs for complex index-only, and 568 µs for time-gated complex. These results describe the fixed warm fixture, not cold or concurrent workloads.
+
+- [ ] Register `bench_index_codec_filter` (`harness = false`) and establish the smoke acceptance command: `TIMSLITE_BENCH_SCALE=0.01 cargo bench --bench bench_index_codec_filter`. Before registration this must fail for the missing target. Successful smoke must show both `>bBhfQ` and `>HiHd`, all three write and point-read modes, and unfiltered/filtered index and body queries. Also run a smoke where both complex branches have independently verified hits.
+- [ ] Create matching datasets at widths 0 and 16. With `ts >= 0`, use `B1 = ts % 16`, `h2 = (ts / 4) % 4`; choose the sign of `b0` from the parity of `ts / 16`, so successive hits alternate branches. Vary `f4` and `Q8` independently of `h2` so non-hits can fail at different nodes; both branches accept the intended hits. Exercise `f4` range and `Q8` membership with values above `i64::MAX`.
+- [ ] Validate all filtered cases against independently generated `ts % 16 == 0`, including exact bitmap positions, returned timestamps/body, and hits through both complex OR branches. Measure `query_exist` and `query` separately. For the mixed complex case build an explicit ordered `$and` with `T4` first.
+- [ ] Measure encode/decode for both layouts; timed writes are plain, pre-encoded, and encode+write on fresh datasets. Point reads compare width 0 `read`, width 16 `read_with_index_data`, and width 16 read+decode over identical keys. Warm read/query cases, interleave repeated query batches, and report medians with operation count, candidates and hits. No latency assertions.
+- [ ] Verify `cargo fmt -- --check`, `cargo clippy --all-targets -- -D warnings`, and release smoke/default output. Report workload, environment, and what the measurements do and do not establish.

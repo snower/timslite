@@ -55,3 +55,8 @@ path = "benchmarks/bench_hotpaths.rs"
 name = "bench_disorder_writing"
 harness = false
 path = "benchmarks/bench_disorder_writing.rs"
+
+[[bench]]
+name = "bench_index_codec_filter"
+harness = false
+path = "benchmarks/bench_index_codec_filter.rs"

@@ -48,6 +48,11 @@ jobs:
           cargo bench --bench bench_multi
           cargo bench --bench bench_disorder_writing
 
+      - name: Run index codec and filter benchmark smoke test
+        env:
+          TIMSLITE_BENCH_SCALE: "0.01"
+        run: cargo bench --bench bench_index_codec_filter
+
   coverage:
     name: Code Coverage
     runs-on: ubuntu-latest

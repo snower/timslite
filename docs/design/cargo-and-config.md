@@ -43,10 +43,10 @@ proptest = "1"
 当前仓库已经包含:
 
 - `.github/workflows/ci.yml`: GitHub Actions CI。
-- `benches/`: benchmark 目录已存在, 但当前没有 benchmark 源文件, `Cargo.toml` 也未声明 `[[bench]]` target。
+- `benchmarks/`: `Cargo.toml` 通过 `[[bench]]` 注册独立基准程序；定长索引数据的运行方法见[性能基准](index-struct.md#性能基准)。
 - `src/`, `tests/`, `include/`, `wrapper/python/`, `docs/design/`, `docs/plan/`, `docs/review/`。
 
-因此当前不应再描述为“缺少 `.github/workflows/` 或 `benches/` 目录”。同时, 在新增可运行 benchmark 前, `cargo bench` 不作为必过验证命令。
+基准用于定向性能对比，不用耗时阈值作为构建或测试门槛。
 
 ## 二十一、推荐本地验证
 

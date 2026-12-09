@@ -11,4 +11,6 @@ Rust 核心的 `cargo test -- --test-threads=1`：1121 项通过，0 失败，2 
 
 macOS arm64 上 C（42 项）、Python（186 项）、Node.js（159 项）、Java（140 项）和 .NET（154 项）全量测试均通过。C 通过头文件编译、动态链接和编解码往返验证；最终复审无阻塞项。
 
+- [x] 新增编解码、索引宽度和谓词复杂度基准，见[基准计划](../superpowers/plans/2026-12-09-index-codec-filter-benchmark.md)。
+
 [架构](../design/index-struct.md) · [Spec](../superpowers/specs/2026-12-09-index-struct-design.md) · [Plan](../superpowers/plans/2026-12-09-index-struct.md)
