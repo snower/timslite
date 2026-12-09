@@ -85,15 +85,16 @@ impl CompiledIndexFilter {
         }
     }
 
-    /// Evaluate the filter against one slot's custom index bytes.
+    /// Evaluate the filter against one candidate's timestamp and custom index bytes.
     ///
     /// The slice should be exactly `index_data_size` long; a shorter slice can
-    /// never satisfy a compiled field predicate.
-    pub(crate) fn matches(&self, bytes: &[u8]) -> bool {
+    /// never satisfy a compiled field predicate. Timestamp predicates use the
+    /// supplied timestamp directly, so no extra index lookup is needed.
+    pub(crate) fn matches(&self, timestamp: i64, bytes: &[u8]) -> bool {
         if bytes.len() < self.program.index_data_size as usize {
             return false;
         }
-        self.program.eval(self.program.root, bytes)
+        self.program.eval(self.program.root, timestamp, bytes)
     }
 }
 
@@ -107,7 +108,7 @@ struct FilterProgram {
 }
 
 impl FilterProgram {
-    fn eval(&self, index: u32, bytes: &[u8]) -> bool {
+    fn eval(&self, index: u32, timestamp: i64, bytes: &[u8]) -> bool {
         match &self.nodes[index as usize] {
             Node::AlwaysTrue => true,
             Node::All {
@@ -118,7 +119,7 @@ impl FilterProgram {
                 let end = start + *children_len as usize;
                 self.child_refs[start..end]
                     .iter()
-                    .all(|&child| self.eval(child, bytes))
+                    .all(|&child| self.eval(child, timestamp, bytes))
             }
             Node::Any {
                 children_start,
@@ -128,10 +129,10 @@ impl FilterProgram {
                 let end = start + *children_len as usize;
                 self.child_refs[start..end]
                     .iter()
-                    .any(|&child| self.eval(child, bytes))
+                    .any(|&child| self.eval(child, timestamp, bytes))
             }
-            Node::Not(child) => !self.eval(*child, bytes),
-            Node::Field(predicate) => predicate.matches(bytes),
+            Node::Not(child) => !self.eval(*child, timestamp, bytes),
+            Node::Field(predicate) => predicate.matches(timestamp, bytes),
         }
     }
 }
@@ -273,16 +274,20 @@ enum FieldKind {
 }
 
 #[derive(Clone, Copy)]
+enum FieldSource {
+    Bytes { offset: u32, endian: Endian },
+    Timestamp { modulus: i64 },
+}
+
+#[derive(Clone, Copy)]
 struct FieldSpec {
-    offset: u32,
-    endian: Endian,
+    source: FieldSource,
     kind: FieldKind,
 }
 
 enum FieldPredicate {
     Int {
-        offset: u32,
-        endian: Endian,
+        source: FieldSource,
         signed: bool,
         width: u8,
         checks: Box<[IntCheck]>,
@@ -296,25 +301,29 @@ enum FieldPredicate {
 }
 
 impl FieldPredicate {
-    fn matches(&self, bytes: &[u8]) -> bool {
+    fn matches(&self, timestamp: i64, bytes: &[u8]) -> bool {
         match self {
             FieldPredicate::Int {
-                offset,
-                endian,
+                source,
                 signed,
                 width,
                 checks,
             } => {
-                let raw = match read_bits(bytes, *offset, *width as usize, *endian) {
-                    Some(raw) => raw,
-                    None => return false,
-                };
-                let bits = *width as u32 * 8;
-                let value: i128 = if *signed {
-                    let shift = 64 - bits;
-                    ((raw << shift) as i64 >> shift) as i128
-                } else {
-                    raw as i128
+                let value: i128 = match source {
+                    FieldSource::Bytes { offset, endian } => {
+                        let raw = match read_bits(bytes, *offset, *width as usize, *endian) {
+                            Some(raw) => raw,
+                            None => return false,
+                        };
+                        let bits = *width as u32 * 8;
+                        if *signed {
+                            let shift = 64 - bits;
+                            ((raw << shift) as i64 >> shift) as i128
+                        } else {
+                            raw as i128
+                        }
+                    }
+                    FieldSource::Timestamp { modulus } => timestamp.rem_euclid(*modulus) as i128,
                 };
                 checks.iter().all(|check| check.matches(value))
             }
@@ -638,8 +647,7 @@ impl Compiler {
             FieldKind::Int { signed, width } => {
                 let constant = convert_int(value, spec.kind, path)?;
                 FieldPredicate::Int {
-                    offset: spec.offset,
-                    endian: spec.endian,
+                    source: spec.source,
                     signed,
                     width,
                     checks: vec![IntCheck::Eq(constant)].into_boxed_slice(),
@@ -647,9 +655,12 @@ impl Compiler {
             }
             FieldKind::Float { width } => {
                 let constant = convert_float(value, spec.kind, path)?;
+                let FieldSource::Bytes { offset, endian } = spec.source else {
+                    return Err(invalid(path, "timestamp field cannot be floating point"));
+                };
                 FieldPredicate::Float {
-                    offset: spec.offset,
-                    endian: spec.endian,
+                    offset,
+                    endian,
                     width,
                     checks: vec![FloatCheck::Eq(constant)].into_boxed_slice(),
                 }
@@ -762,18 +773,23 @@ impl Compiler {
             FieldKind::Int { signed, width } if !int_checks.is_empty() => {
                 self.bump_node(field_path)?;
                 parts.push(Expr::Field(FieldPredicate::Int {
-                    offset: spec.offset,
-                    endian: spec.endian,
+                    source: spec.source,
                     signed,
                     width,
                     checks: int_checks.into_boxed_slice(),
                 }));
             }
             FieldKind::Float { width } if !float_checks.is_empty() => {
+                let FieldSource::Bytes { offset, endian } = spec.source else {
+                    return Err(invalid(
+                        field_path,
+                        "timestamp field cannot be floating point",
+                    ));
+                };
                 self.bump_node(field_path)?;
                 parts.push(Expr::Field(FieldPredicate::Float {
-                    offset: spec.offset,
-                    endian: spec.endian,
+                    offset,
+                    endian,
                     width,
                     checks: float_checks.into_boxed_slice(),
                 }));
@@ -819,15 +835,41 @@ fn check_duplicate_keys(filter: &IndexFilter, path: &str) -> Result<()> {
 
 fn parse_field_key(key: &str, index_data_size: u32, path: &str) -> Result<FieldSpec> {
     let bytes = key.as_bytes();
-    let endian = match bytes.first() {
-        Some(b'<') => Endian::Little,
-        Some(b'>') => Endian::Big,
-        _ => return Err(invalid(path, "field key must start with '<' or '>'")),
+    let (prefixed_endian, rest) = match bytes.first() {
+        Some(b'<') => (Some(Endian::Little), &bytes[1..]),
+        Some(b'>') => (Some(Endian::Big), &bytes[1..]),
+        _ => (None, bytes),
     };
-    let type_code = match bytes.get(1) {
+    let type_code = match rest.first() {
         Some(code) => *code,
         None => return Err(invalid(path, "field key is missing a type code")),
     };
+
+    if type_code == b'T' {
+        if prefixed_endian.is_some() {
+            return Err(invalid(
+                path,
+                "timestamp field does not accept a byte-order prefix",
+            ));
+        }
+        let digits = &rest[1..];
+        let modulus = parse_decimal_digits(digits, path, "timestamp modulus")?;
+        let modulus: i64 = modulus
+            .parse()
+            .map_err(|_| invalid(path, "timestamp modulus is out of range"))?;
+        if modulus < 1 {
+            return Err(invalid(path, "timestamp modulus must be at least 1"));
+        }
+        return Ok(FieldSpec {
+            source: FieldSource::Timestamp { modulus },
+            kind: FieldKind::Int {
+                signed: true,
+                width: 8,
+            },
+        });
+    }
+
+    let endian = prefixed_endian.unwrap_or(Endian::Big);
     let kind = match type_code {
         b'b' => FieldKind::Int {
             signed: true,
@@ -870,14 +912,9 @@ fn parse_field_key(key: &str, index_data_size: u32, path: &str) -> Result<FieldS
             ))
         }
     };
-    let digits = &key[2..];
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(invalid(
-            path,
-            "field key requires one or more decimal offset digits",
-        ));
-    }
-    let offset: u32 = digits
+    let digits = &rest[1..];
+    let offset_text = parse_decimal_digits(digits, path, "field offset")?;
+    let offset: u32 = offset_text
         .parse()
         .map_err(|_| invalid(path, "field offset is out of range"))?;
     let width = match kind {
@@ -891,10 +928,21 @@ fn parse_field_key(key: &str, index_data_size: u32, path: &str) -> Result<FieldS
         ));
     }
     Ok(FieldSpec {
-        offset,
-        endian,
+        source: FieldSource::Bytes { offset, endian },
         kind,
     })
+}
+
+/// Validate ASCII decimal digits before parsing so malformed non-ASCII keys
+/// cannot panic on a UTF-8 slice boundary.
+fn parse_decimal_digits<'a>(digits: &'a [u8], path: &str, label: &str) -> Result<&'a str> {
+    if digits.is_empty() || !digits.iter().all(|byte| byte.is_ascii_digit()) {
+        return Err(invalid(
+            path,
+            format!("{label} requires one or more decimal digits"),
+        ));
+    }
+    std::str::from_utf8(digits).map_err(|_| invalid(path, format!("{label} is not valid ASCII")))
 }
 
 fn convert_int(value: &IndexFilterValue, kind: FieldKind, path: &str) -> Result<i128> {
@@ -1008,7 +1056,18 @@ mod tests {
     }
 
     fn matches(entries: Vec<(&str, IndexFilterValue)>, size: u32, bytes: &[u8]) -> bool {
-        compile(&f(entries), size).unwrap().matches(bytes)
+        matches_at(0, entries, size, bytes)
+    }
+
+    fn matches_at(
+        timestamp: i64,
+        entries: Vec<(&str, IndexFilterValue)>,
+        size: u32,
+        bytes: &[u8],
+    ) -> bool {
+        compile(&f(entries), size)
+            .unwrap()
+            .matches(timestamp, bytes)
     }
 
     fn expect_error(entries: Vec<(&str, IndexFilterValue)>, size: u32) -> String {
@@ -1033,9 +1092,9 @@ mod tests {
     #[test]
     fn empty_filter_matches_everything() {
         let filter = compile(&IndexFilter::new(), 0).unwrap();
-        assert!(filter.matches(&[]));
+        assert!(filter.matches(0, &[]));
         let filter = compile(&IndexFilter::new(), 4).unwrap();
-        assert!(filter.matches(&[0, 0, 0, 0]));
+        assert!(filter.matches(0, &[0, 0, 0, 0]));
     }
 
     #[test]
@@ -1055,9 +1114,9 @@ mod tests {
     #[test]
     fn short_slices_never_match_field_predicates() {
         let filter = compile(&f(vec![("<I0", i(0))]), 4).unwrap();
-        assert!(!filter.matches(&[]));
-        assert!(!filter.matches(&[0, 0]));
-        assert!(filter.matches(&[0, 0, 0, 0]));
+        assert!(!filter.matches(0, &[]));
+        assert!(!filter.matches(0, &[0, 0]));
+        assert!(filter.matches(0, &[0, 0, 0, 0]));
     }
 
     // ── Field decoding ──────────────────────────────────────────────────────
@@ -1090,7 +1149,7 @@ mod tests {
                 let filter = f(vec![(key.as_str(), i(expected))]);
                 let compiled = compile(&filter, width as u32).unwrap();
                 assert!(
-                    compiled.matches(&bytes),
+                    compiled.matches(0, &bytes),
                     "code {} width {} {:?}",
                     code as char,
                     width,
@@ -1108,12 +1167,12 @@ mod tests {
             let mut bytes = vec![0u8; 4];
             put(&mut bytes, 0, 4, endian, 1.5f32.to_bits() as u64);
             let filter = f(vec![(format!("{marker}f0").as_str(), fl(1.5))]);
-            assert!(compile(&filter, 4).unwrap().matches(&bytes));
+            assert!(compile(&filter, 4).unwrap().matches(0, &bytes));
 
             let mut bytes = vec![0u8; 8];
             put(&mut bytes, 0, 8, endian, 1.5f64.to_bits());
             let filter = f(vec![(format!("{marker}d0").as_str(), fl(1.5))]);
-            assert!(compile(&filter, 8).unwrap().matches(&bytes));
+            assert!(compile(&filter, 8).unwrap().matches(0, &bytes));
         }
     }
 
@@ -1124,7 +1183,52 @@ mod tests {
         // Smallest field is a single byte.
         put(&mut bytes, 7, 2, Endian::Big, 0xABCD);
         let filter = f(vec![("<I3", i(0x0102_0304)), (">H7", i(0xABCD))]);
-        assert!(compile(&filter, 16).unwrap().matches(&bytes));
+        assert!(compile(&filter, 16).unwrap().matches(0, &bytes));
+    }
+
+    #[test]
+    fn custom_fields_default_to_big_endian() {
+        let bytes = [0u8, 2u8];
+        assert!(matches(vec![("H0", i(2))], 2, &bytes));
+        assert!(matches(vec![(">H0", i(2))], 2, &bytes));
+        assert!(!matches(vec![("<H0", i(2))], 2, &bytes));
+    }
+
+    #[test]
+    fn malformed_non_ascii_field_key_is_rejected_without_panicking() {
+        assert!(compile(&f(vec![("Hé", i(1))]), 8).is_err());
+        assert!(compile(&f(vec![("é", i(1))]), 8).is_err());
+    }
+
+    // ── Timestamp remainder ─────────────────────────────────────────────────
+
+    #[test]
+    fn timestamp_remainder_matches_without_index_bytes() {
+        assert!(matches_at(-1, vec![("T100", i(99))], 0, &[]));
+        assert!(matches_at(99, vec![("T100", i(99))], 0, &[]));
+        assert!(!matches_at(0, vec![("T100", i(99))], 0, &[]));
+        assert!(matches_at(i64::MIN, vec![("T100", i(92))], 0, &[]));
+        assert!(matches_at(
+            150,
+            vec![("T100", obj(vec![("$gte", i(50)), ("$lt", i(99))]))],
+            0,
+            &[]
+        ));
+        assert!(matches_at(
+            0,
+            vec![("T100", obj(vec![("$ne", i(-1))]))],
+            0,
+            &[]
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_timestamp_field_keys() {
+        for key in ["T", "T0", "T-100", "<T100", ">T100", "T9223372036854775808"] {
+            assert!(compile(&f(vec![(key, i(0))]), 0).is_err(), "{key}");
+        }
+        assert!(compile(&f(vec![("T1", i(0))]), 0).is_ok());
+        assert!(compile(&f(vec![("T9223372036854775807", i(0))]), 0).is_ok());
     }
 
     // ── Integer operators ───────────────────────────────────────────────────
@@ -1158,7 +1262,7 @@ mod tests {
         for (operator, constant, expected) in cases {
             let filter = f(vec![(">I0", obj(vec![(operator, i(constant))]))]);
             assert_eq!(
-                compile(&filter, 4).unwrap().matches(&bytes),
+                compile(&filter, 4).unwrap().matches(0, &bytes),
                 expected,
                 "{operator} {constant}"
             );
@@ -1170,9 +1274,9 @@ mod tests {
         let mut bytes = vec![0u8; 4];
         put(&mut bytes, 0, 4, Endian::Little, 15);
         let filter = f(vec![("<I0", obj(vec![("$gte", i(10)), ("$lt", i(20))]))]);
-        assert!(compile(&filter, 4).unwrap().matches(&bytes));
+        assert!(compile(&filter, 4).unwrap().matches(0, &bytes));
         put(&mut bytes, 0, 4, Endian::Little, 25);
-        assert!(!compile(&filter, 4).unwrap().matches(&bytes));
+        assert!(!compile(&filter, 4).unwrap().matches(0, &bytes));
     }
 
     #[test]
@@ -1212,9 +1316,9 @@ mod tests {
         let mut bytes = vec![0u8; 4];
         put(&mut bytes, 0, 4, Endian::Big, 100);
         let filter = f(vec![(">I0", obj(vec![("$in", arr(values.clone()))]))]);
-        assert!(compile(&filter, 4).unwrap().matches(&bytes));
+        assert!(compile(&filter, 4).unwrap().matches(0, &bytes));
         put(&mut bytes, 0, 4, Endian::Big, 101);
-        assert!(!compile(&filter, 4).unwrap().matches(&bytes));
+        assert!(!compile(&filter, 4).unwrap().matches(0, &bytes));
     }
 
     // ── Numeric coercion and precision ──────────────────────────────────────
@@ -1258,7 +1362,7 @@ mod tests {
         let mut bytes = vec![0u8; 4];
         put(&mut bytes, 0, 4, Endian::Little, 0.1f32.to_bits() as u64);
         let filter = f(vec![("<f0", fl(0.1))]);
-        assert!(compile(&filter, 4).unwrap().matches(&bytes));
+        assert!(compile(&filter, 4).unwrap().matches(0, &bytes));
     }
 
     #[test]
@@ -1315,8 +1419,8 @@ mod tests {
             obj(vec![("$not", obj(vec![("$gt", fl(1.0))]))]),
         )]);
         let lte = f(vec![("<d0", obj(vec![("$lte", fl(1.0))]))]);
-        assert!(compile(&negated, 8).unwrap().matches(&bytes));
-        assert!(!compile(&lte, 8).unwrap().matches(&bytes));
+        assert!(compile(&negated, 8).unwrap().matches(0, &bytes));
+        assert!(!compile(&lte, 8).unwrap().matches(0, &bytes));
     }
 
     // ── Logical operators ───────────────────────────────────────────────────
@@ -1328,18 +1432,18 @@ mod tests {
         let b1_is = |value: i64| obj(vec![(">B1", i(value))]);
 
         let and = f(vec![(">B0", i(5)), (">B1", i(10))]);
-        assert!(compile(&and, 2).unwrap().matches(&bytes));
+        assert!(compile(&and, 2).unwrap().matches(0, &bytes));
 
         let or = f(vec![("$or", arr(vec![b0_is(99), b1_is(10)]))]);
-        assert!(compile(&or, 2).unwrap().matches(&bytes));
+        assert!(compile(&or, 2).unwrap().matches(0, &bytes));
 
         let nor = f(vec![("$nor", arr(vec![b0_is(99), b1_is(10)]))]);
-        assert!(!compile(&nor, 2).unwrap().matches(&bytes));
+        assert!(!compile(&nor, 2).unwrap().matches(0, &bytes));
 
         let not = f(vec![("$not", b0_is(99))]);
-        assert!(compile(&not, 2).unwrap().matches(&bytes));
+        assert!(compile(&not, 2).unwrap().matches(0, &bytes));
         let not = f(vec![("$not", b0_is(5))]);
-        assert!(!compile(&not, 2).unwrap().matches(&bytes));
+        assert!(!compile(&not, 2).unwrap().matches(0, &bytes));
     }
 
     #[test]
@@ -1389,10 +1493,11 @@ mod tests {
 
     #[test]
     fn rejects_malformed_field_keys() {
-        assert!(expect_error(vec![("I0", i(1))], 8).contains("'<' or '>'"));
+        assert!(compile(&f(vec![("I0", i(1))]), 4).is_ok());
+        assert!(expect_error(vec![("<", i(1))], 8).contains("type code"));
         assert!(expect_error(vec![("<Z0", i(1))], 8).contains("type code"));
-        assert!(expect_error(vec![("<I", i(1))], 8).contains("offset digits"));
-        assert!(expect_error(vec![("<Ix", i(1))], 8).contains("offset digits"));
+        assert!(expect_error(vec![("<I", i(1))], 8).contains("decimal digits"));
+        assert!(expect_error(vec![("<Ix", i(1))], 8).contains("decimal digits"));
         assert!(expect_error(vec![("<I999999999999999999999", i(1))], 8).contains("out of range"));
         assert!(expect_error(vec![("<I5", i(1))], 8).contains("index_data_size"));
     }

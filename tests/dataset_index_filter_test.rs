@@ -32,6 +32,14 @@ fn filter_eq_u32(value: u32) -> IndexFilter {
     vec![("<I0".to_string(), IndexFilterValue::U64(value as u64))]
 }
 
+fn bitmap(bits: &[usize], len: usize) -> Vec<u8> {
+    let mut out = vec![0u8; len.div_ceil(8)];
+    for &bit in bits {
+        out[bit / 8] |= 1 << (bit % 8);
+    }
+    out
+}
+
 fn write_sample(ds: &DataSet) {
     ds.write_with_index_data(100, b"a", &10u32.to_le_bytes())
         .unwrap();
@@ -269,4 +277,140 @@ fn zero_width_filter_matches_every_visible_record() {
         ds.query_exist_with_index_filter(100, 102, &filter).unwrap(),
         vec![0b0000_0101]
     );
+}
+
+#[test]
+fn timestamp_remainder_selects_negative_and_positive_matches() {
+    for continuous in [0u8, 1] {
+        let dir = tempfile::Builder::new()
+            .prefix("timslite_index_filter_timestamp_mod_")
+            .tempdir()
+            .unwrap();
+        let mut store = open_store(&dir);
+        let ds = create_dataset(&mut store, "idx_ts_mod", continuous, 0, 0);
+        ds.write(-1, b"neg").unwrap();
+        ds.write(0, b"zero").unwrap();
+        ds.write(99, b"hit").unwrap();
+
+        let filter = ds
+            .compile_index_filter(&vec![("T100".to_string(), IndexFilterValue::I64(99))])
+            .unwrap();
+        assert_eq!(
+            ds.query_with_index_filter(-1, 99, &filter).unwrap(),
+            vec![(-1, b"neg".to_vec()), (99, b"hit".to_vec())]
+        );
+        assert_eq!(
+            ds.query_iter_with_index_filter(-1, 99, &filter)
+                .unwrap()
+                .reverse()
+                .collect_all()
+                .unwrap(),
+            vec![(99, b"hit".to_vec()), (-1, b"neg".to_vec())]
+        );
+        assert_eq!(
+            ds.query_length_with_index_filter(-1, 99, &filter).unwrap(),
+            vec![(-1, 3), (99, 3)]
+        );
+        assert_eq!(
+            ds.query_length_iter_with_index_filter(-1, 99, &filter)
+                .unwrap()
+                .reverse()
+                .collect_all()
+                .unwrap(),
+            vec![(99, 3), (-1, 3)]
+        );
+        // Bit 0 is timestamp -1; bit 100 is timestamp 99.
+        assert_eq!(
+            ds.query_exist_with_index_filter(-1, 99, &filter).unwrap(),
+            bitmap(&[0, 100], 101)
+        );
+    }
+}
+
+#[test]
+fn timestamp_remainder_handles_i64_min() {
+    let dir = tempfile::Builder::new()
+        .prefix("timslite_index_filter_timestamp_min_")
+        .tempdir()
+        .unwrap();
+    let mut store = open_store(&dir);
+    let ds = create_dataset(&mut store, "idx_ts_min", 0, 0, 0);
+    ds.write(i64::MIN, b"min").unwrap();
+
+    let filter = ds
+        .compile_index_filter(&vec![("T100".to_string(), IndexFilterValue::I64(92))])
+        .unwrap();
+    assert_eq!(
+        ds.query_with_index_filter(i64::MIN, i64::MIN, &filter)
+            .unwrap(),
+        vec![(i64::MIN, b"min".to_vec())]
+    );
+    assert_eq!(
+        ds.query_exist_with_index_filter(i64::MIN, i64::MIN, &filter)
+            .unwrap(),
+        vec![1]
+    );
+}
+
+#[test]
+fn timestamp_and_custom_field_predicates_combine() {
+    let dir = tempfile::Builder::new()
+        .prefix("timslite_index_filter_timestamp_custom_")
+        .tempdir()
+        .unwrap();
+    let mut store = open_store(&dir);
+    let ds = create_dataset(&mut store, "idx_ts_custom", 0, 2, 0);
+    ds.write_with_index_data(99, b"both", &2u16.to_be_bytes())
+        .unwrap();
+    ds.write_with_index_data(100, b"bytes_only", &2u16.to_be_bytes())
+        .unwrap();
+    ds.write_with_index_data(199, b"ts_only", &3u16.to_be_bytes())
+        .unwrap();
+
+    let filter = ds
+        .compile_index_filter(&vec![
+            ("T100".to_string(), IndexFilterValue::I64(99)),
+            ("H0".to_string(), IndexFilterValue::U64(2)),
+        ])
+        .unwrap();
+    assert_eq!(
+        ds.query_with_index_filter(99, 199, &filter).unwrap(),
+        vec![(99, b"both".to_vec())]
+    );
+    // Start timestamp is 99, so the single match is bit 0.
+    assert_eq!(
+        ds.query_exist_with_index_filter(99, 199, &filter).unwrap(),
+        bitmap(&[0], 101)
+    );
+    assert_eq!(
+        ds.query_iter_with_index_filter(99, 199, &filter)
+            .unwrap()
+            .reverse()
+            .collect_all()
+            .unwrap(),
+        vec![(99, b"both".to_vec())]
+    );
+}
+
+#[test]
+fn timestamp_filter_still_rejects_cross_width_use() {
+    let dir = tempfile::Builder::new()
+        .prefix("timslite_index_filter_timestamp_width_")
+        .tempdir()
+        .unwrap();
+    let mut store = open_store(&dir);
+    let source = create_dataset(&mut store, "idx_ts_width_source", 0, 0, 0);
+    let other = create_dataset(&mut store, "idx_ts_width_other", 0, 2, 0);
+    let filter = source
+        .compile_index_filter(&vec![("T100".to_string(), IndexFilterValue::I64(0))])
+        .unwrap();
+
+    assert!(matches!(
+        other.query_with_index_filter(0, 1, &filter),
+        Err(TmslError::InvalidData(_))
+    ));
+    assert!(matches!(
+        other.query_exist_with_index_filter(0, 1, &filter),
+        Err(TmslError::InvalidData(_))
+    ));
 }

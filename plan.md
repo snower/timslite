@@ -64,6 +64,7 @@
 | 52 | 固定长度索引数据 wrapper | ✅ 完成 | [phase-52-wrapper-index-data.md](docs/plan/phase-52-wrapper-index-data.md) |
 | 53 | 索引过滤查询 | ✅ 完成 | [phase-53-index-filter-query.md](docs/plan/phase-53-index-filter-query.md) |
 | 54 | 索引过滤查询 wrapper | ✅ 完成 | [phase-54-wrapper-index-filter.md](docs/plan/phase-54-wrapper-index-filter.md) |
+| 55 | 过滤字段默认大端与时间戳取模 | ✅ 完成 | [phase-55-index-filter-timestamp-modulo.md](docs/plan/phase-55-index-filter-timestamp-modulo.md) |
 | PY | Python Package (PyO3) | ✅ 完成 | [wrapper/python/plan.md](wrapper/python/plan.md) |
 | NODE | Node.js Package (Node-API) | ✅ 完成 | [wrapper/nodejs/plan.md](wrapper/nodejs/plan.md) |
 | JAVA | Java Package (UniFFI) | ✅ 完成 | [wrapper/java/plan.md](wrapper/java/plan.md) |

@@ -1729,7 +1729,7 @@ impl TimeIndex {
                 if entry.is_filler() {
                     continue;
                 }
-                if !seg.matches_index_data_at(entry_index, filter)? {
+                if !seg.matches_index_data_at(entry_index, entry.timestamp, filter)? {
                     continue;
                 }
                 return Ok(Some((
@@ -1852,7 +1852,7 @@ impl TimeIndex {
                 if entry.is_filler() {
                     continue;
                 }
-                if !seg.matches_index_data_at(entry_index, filter)? {
+                if !seg.matches_index_data_at(entry_index, entry.timestamp, filter)? {
                     continue;
                 }
                 return Ok(Some((

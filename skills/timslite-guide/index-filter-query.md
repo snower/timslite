@@ -6,7 +6,9 @@ Index filters select records in a timestamp range by numeric fields in their fix
 
 ## Field keys
 
-A field key has the form `[<>][bBhHiIlLqQfd][0-9]+`: byte order (`<` little-endian or `>` big-endian), one type code, and a zero-based decimal **byte offset** from the start of `index_data`. Types use standard Python `struct` sizes, without native alignment or padding.
+### Custom index fields
+
+Custom fields use `[<>]?[bBhHiIlLqQfd][0-9]+`: an optional byte-order prefix (`<` little-endian or `>` big-endian), one type code, and a zero-based decimal **byte offset** from the start of `index_data`. Omit the prefix for big-endian fields: `H8` is equivalent to `>H8`. Keep the `<` prefix for little-endian bytes. This default changes how the query interprets bytes, not how they are stored. Types use standard Python `struct` sizes, without native alignment or padding.
 
 | Signed | Unsigned | Width | Meaning |
 |---|---|---:|---|
@@ -18,6 +20,22 @@ A field key has the form `[<>][bBhHiIlLqQfd][0-9]+`: byte order (`<` little-endi
 | `d` | — | 8 bytes | IEEE 754 double precision |
 
 For example, `<Q0` reads a little-endian unsigned 64-bit integer at byte 0; `>H8` reads a big-endian unsigned 16-bit integer at byte 8. Fields can be unaligned or overlap, but must fit within `index_data_size` (`offset + width <= index_data_size`). Zero-filled index bytes represent real zeros, not missing fields.
+
+### Timestamp remainder fields
+
+Use `T` followed by a positive decimal modulus to test a record's timestamp remainder, not its custom index bytes. `T100` produces the nonnegative remainder of the timestamp modulo `100`: both `-1` and `99` produce `99`. The modulus must be between `1` and `9223372036854775807`; `T0`, `T-100`, `<T100`, and `>T100` are invalid. No time unit conversion is performed.
+
+```json
+{"T100": 99}
+```
+
+This matches timestamps such as `-1`, `99`, and `199` when they are in the requested range. A timestamp-only filter works with `index_data_size = 0`. `T` uses the same operators as integer fields; operands must fit in a signed 64-bit integer. Comparisons to values outside the possible remainder range are valid: `{"T100": {"$ne": -1}}` matches every visible record in the range.
+
+```json
+{"T100": {"$in": [0, 25]}, "H8": 2}
+```
+
+This matches records whose timestamp remainder is `0` or `25` and whose big-endian status field at byte 8 equals `2`. This mixed filter requires at least 10 index bytes. `T` filters within the requested range; it does not seek directly to matching timestamps. Keep using the query's start and end arguments to restrict the range. Compiled filters still require the same `index_data_size` when reused on another dataset.
 
 ## Filter documents
 

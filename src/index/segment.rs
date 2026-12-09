@@ -1526,6 +1526,7 @@ impl IndexSegment {
     pub(crate) fn matches_index_data_at(
         &self,
         entry_index: usize,
+        timestamp: i64,
         filter: &CompiledIndexFilter,
     ) -> Result<bool> {
         if entry_index >= self.wrote_count {
@@ -1545,7 +1546,7 @@ impl IndexSegment {
                 "index entry {entry_index} custom region at {pos} is beyond file bounds"
             )));
         }
-        Ok(filter.matches(&mmap[pos..end]))
+        Ok(filter.matches(timestamp, &mmap[pos..end]))
     }
 
     pub(crate) fn last_timestamp(&mut self) -> Option<i64> {
