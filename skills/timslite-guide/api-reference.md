@@ -285,6 +285,14 @@ Returns the numeric dataset identifier assigned by the Store. Low-level non-Stor
 
 ---
 
+### Dataset Dictionaries
+
+- `DataSet::open_dictionary(&self, dictionary_name: &str) -> Result<DatasetDictionary>`
+- `DatasetDictionary::key_identifier(&self, key: &str) -> Result<u32>` returns an existing ID or allocates one on a writable Store.
+- `DatasetDictionary::list_keys(&self) -> Result<Vec<String>>` returns keys in ascending ID order.
+
+See [Dataset Dictionaries](dataset-dictionaries.md) for usage, read-only snapshots, and lifetime rules.
+
 ## 3. Inspect Structs
 
 ### 3.1 DataSetInfo (immutable config)
@@ -636,6 +644,22 @@ Each filtered query starts with `(dataset, start_ts, end_ts, index_filter)` and 
 
 Free successful bitmap and length-array allocations with `tmsl_data_free`; the length-array count is in elements, not bytes. Close iterators with `tmsl_iter_close` or `tmsl_length_iter_close`, respectively.
 
+### C ABI Dataset Dictionaries
+
+```c
+void* tmsl_dataset_dictionary_open(void* dataset, const char* dictionary_name,
+                                   char* err_buf, size_t err_buf_len);
+int tmsl_dataset_dictionary_key_identifier(void* dictionary, const unsigned char* key,
+                                          size_t key_len, uint32_t* out_identifier,
+                                          char* err_buf, size_t err_buf_len);
+int tmsl_dataset_dictionary_list_keys(void* dictionary, TmslDictionaryKey** out_keys,
+                                     size_t* out_count, char* err_buf, size_t err_buf_len);
+void tmsl_dataset_dictionary_keys_free(TmslDictionaryKey* keys, size_t count);
+int tmsl_dataset_dictionary_close(void* dictionary, char* err_buf, size_t err_buf_len);
+```
+
+Open returns an opaque handle or `NULL` on error. The other operations returning `int` report `0` on success and `-1` on error; inspect `err_buf` for details. Pass an explicit UTF-8 byte count for keys, excluding any terminator that is not part of the key. A `TmslDictionaryKey` contains `uint32_t identifier`, `unsigned char* key`, and `size_t key_len`. Results are sorted by ID; key buffers are not NUL-terminated. An empty list returns `NULL` and count `0`. Free the result with `tmsl_dataset_dictionary_keys_free(keys, count)`, not by freeing entries separately. Close the handle even if the dataset is already closed. See [Dataset Dictionaries](dataset-dictionaries.md).
+
 ### 8.1 Core FFI Functions
 
 | Function | Purpose |
@@ -810,6 +834,14 @@ ds.inspect()  # -> DataSetInspectResult
 ```
 
 **Cross-language note**: In Rust, `query()` returns `Vec<(i64, Vec<u8>)>` (eager). In Python, `query()` returns a lazy `QueryIterator` — use `query_all()` for an eager list or iterate with `for ts, data in ds.query(...)`.
+
+#### Python Dataset Dictionaries
+
+- `dataset.open_dictionary(dictionary_name: str) -> DatasetDictionary`
+- `dictionary.key_identifier(key: str) -> int`
+- `dictionary.list_keys() -> list[str]`
+
+See the [Python API reference](python/api-reference.md#dataset-dictionaries).
 
 ### 9.4 Python Queue API
 

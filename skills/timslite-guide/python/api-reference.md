@@ -291,6 +291,16 @@ Each method below takes `(start_ts: int, end_ts: int, index_filter: CompiledInde
 | `query_length_with_index_filter` | `QueryLengthIterator` yielding `(timestamp, length)` |
 | `query_length_all_with_index_filter` | `list[tuple[int, int]]` |
 
+### Dataset Dictionaries
+
+| API | Result |
+| --- | --- |
+| `dataset.open_dictionary(dictionary_name: str)` | `DatasetDictionary` |
+| `dictionary.key_identifier(key: str)` | `int` |
+| `dictionary.list_keys()` | `list[str]` in ascending ID order |
+
+`DatasetDictionary` can be imported from `timslite`. A missing dictionary or key on a read-only Store raises `TmslNotFoundError`. See [Dataset Dictionaries](../dataset-dictionaries.md).
+
 ## 4. QueryIterator
 
 Lazy iterator returned by `query()`.

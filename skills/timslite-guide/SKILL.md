@@ -1,6 +1,6 @@
 ---
 name: timslite-guide
-description: Use when integrating or using the timslite time-series storage library (Rust/Python/Node.js/Java/.NET), when writing/reading time-series data via Store/DataSet/Queue/Journal APIs, when debugging timslite errors, when configuring StoreConfig/DataSetConfig, or when understanding mmap-backed block storage and retention/queue/journal semantics
+description: Use when integrating timslite in Rust, C, Python, Node.js, Java, or .NET; reading or writing time-series records; assigning stable business key IDs with dataset dictionaries; using queues or the journal; or troubleshooting storage configuration and errors.
 ---
 
 # timslite Developer Guide
@@ -18,6 +18,7 @@ timslite is a high-performance **mmap-backed time-series data storage library** 
 - High-throughput writes with mmap-backed persistence
 - Block-level compression (zstd/deflate) to save disk space
 - Multi-consumer-group queues on top of time-series data
+- Stable numeric IDs for a bounded set of business keys: see [Dataset Dictionaries](dataset-dictionaries.md).
 - A change log (journal) for hot migration, sync, or audit
 - Cross-language bindings (Rust, Python, Node.js, Java, .NET, C/C++)
 

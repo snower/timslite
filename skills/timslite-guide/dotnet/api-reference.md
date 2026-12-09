@@ -405,6 +405,17 @@ Each method below takes `(long startTs, long endTs, CompiledIndexFilter indexFil
 | `QueryIterWithIndexFilter` | `QueryIterator` |
 | `QueryLengthIterWithIndexFilter` | `QueryLengthIterator` |
 
+### Dataset Dictionaries
+
+| API | Result |
+| --- | --- |
+| `dataset.OpenDictionary(string dictionaryName)` | `DatasetDictionary` |
+| `dictionary.KeyIdentifier(string key)` | `uint` |
+| `dictionary.ListKeys()` | `IReadOnlyList<string>` in ascending ID order |
+| `dictionary.Dispose()` | Releases the handle without closing the dataset |
+
+`DatasetDictionary` implements `IDisposable`; use `using`. Missing read-only dictionaries and keys are reported through the usual `TmslException` not-found error. See [Dataset Dictionaries](../dataset-dictionaries.md).
+
 ## 3. QueryIterator
 
 Lazy iterator for query results. Implements `IEnumerator<Record>`, `IEnumerable<Record>`, `IDisposable`.

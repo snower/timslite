@@ -411,6 +411,16 @@ Each method below takes `(&self, start_ts: i64, end_ts: i64, index_filter: &Comp
 | `query_iter_with_index_filter` | `Result<QueryIterator>` |
 | `query_length_iter_with_index_filter` | `Result<QueryLengthIterator>` |
 
+### Dataset Dictionaries
+
+```rust
+DataSet::open_dictionary(&self, dictionary_name: &str) -> Result<DatasetDictionary>
+DatasetDictionary::key_identifier(&self, key: &str) -> Result<u32>
+DatasetDictionary::list_keys(&self) -> Result<Vec<String>>
+```
+
+`DatasetDictionary` is exported by `timslite` and can be cloned. The clones share the same mapping and become invalid when the underlying dataset or Store closes. A missing dictionary or key on a read-only Store returns `TmslError::NotFound`. See [Dataset Dictionaries](../dataset-dictionaries.md) for allocation and read-only behavior.
+
 ## 3. Iterators
 
 ### 3.1 QueryIterator

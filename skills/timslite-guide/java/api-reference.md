@@ -329,6 +329,17 @@ Each method below takes `(long startTs, long endTs, CompiledIndexFilter indexFil
 | `queryIterWithIndexFilter` | `QueryIterator` |
 | `queryLengthIterWithIndexFilter` | `QueryLengthIterator` |
 
+### Dataset Dictionaries
+
+| API | Result |
+| --- | --- |
+| `dataset.openDictionary(String name)` | `DatasetDictionary` |
+| `dictionary.keyIdentifier(String key)` | `long` (unsigned 32-bit ID represented without sign loss) |
+| `dictionary.listKeys()` | `List<String>` in ascending ID order |
+| `dictionary.close()` | Releases the handle without closing the dataset |
+
+`DatasetDictionary` implements `AutoCloseable`; use try-with-resources. A missing dictionary or key on a read-only Store throws `NotFoundException`. See [Dataset Dictionaries](../dataset-dictionaries.md).
+
 ## 5. CreateDatasetOptions
 
 Use `CreateDatasetOptionsBuilder` to create options:

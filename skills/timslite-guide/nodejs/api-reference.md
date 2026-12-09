@@ -275,6 +275,16 @@ Each method below takes `(startTs: number | bigint, endTs: number | bigint, inde
 | `queryLengthWithIndexFilter` | `QueryLengthIterator` |
 | `queryLengthAllWithIndexFilter` | `Array<[bigint, number]>` |
 
+### Dataset Dictionaries
+
+| API | Result |
+| --- | --- |
+| `dataset.openDictionary(name: string)` | `DatasetDictionary` |
+| `dictionary.keyIdentifier(key: string)` | `number` (exact unsigned 32-bit ID, not `bigint`) |
+| `dictionary.listKeys()` | `string[]` in ascending ID order |
+
+`DatasetDictionary` is exported by the package. A missing dictionary or key on a read-only Store produces `TMSL_NOT_FOUND`. See [Dataset Dictionaries](../dataset-dictionaries.md).
+
 ## 4. QueryIterator
 
 ```js
