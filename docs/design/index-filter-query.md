@@ -1,12 +1,12 @@
 # 索引过滤查询架构
 
-`DataSet` 的索引过滤查询在读取记录长度或正文之前筛选时间范围内的可见记录。自定义字段可省略字节序，谓词也可以直接检查索引时间戳的余数。不新增二级索引，不改变磁盘格式、公开查询签名、点读、Queue 或 Journal；各语言 wrapper 沿用已有接口。
+`DataSet` 的索引过滤在读取记录长度或正文之前筛选可见记录。自定义字段可省略字节序，谓词也可以直接检查索引时间戳的余数。不新增二级索引，不改变磁盘格式、已有查询或点读签名、Queue 或 Journal。新增点读和计数仅在 Rust 核心 API 暴露；各语言 wrapper 沿用已有接口。
 
 相关设计：[DataSet 操作](dataset-operations.md)、[读取操作](dataset-read-operations.md)、[时间索引](time-index.md)、[查询迭代器](query-iterator.md)。
 
 ## 1. API 与生命周期
 
-调用方构造 `IndexFilter`，通过 `DataSet::compile_index_filter(&filter) -> Result<CompiledIndexFilter>` 显式编译，然后把同一个 `&CompiledIndexFilter` 传给任意过滤查询。六个方法都采用 `(start_ts: i64, end_ts: i64, index_filter: &CompiledIndexFilter)`，保持对应原方法的返回类型、闭区间、顺序和错误处理约定。
+调用方构造 `IndexFilter`，通过 `DataSet::compile_index_filter(&filter) -> Result<CompiledIndexFilter>` 显式编译，然后把同一个 `&CompiledIndexFilter` 传给任意过滤读操作。下表的六个查询方法都采用 `(start_ts: i64, end_ts: i64, index_filter: &CompiledIndexFilter)`，保持对应原方法的返回类型、闭区间、顺序和错误处理约定。
 
 | 方法 | 返回值（省略外层 `Result`） | 数据段访问 |
 |---|---|---|
@@ -17,7 +17,11 @@
 | `query_iter_with_index_filter` | `QueryIterator` | 惰性读取命中项的正文 |
 | `query_length_iter_with_index_filter` | `QueryLengthIterator` | 惰性读取命中项的记录长度 |
 
-编译结果记录编译所用的 `index_data_size`，不绑定 dataset 句柄、索引 segment 或 mmap 生命周期。同尺寸 dataset 可以复用编译结果，但字段布局是否一致由调用方保证。查询入口只验证过滤器绑定的尺寸与当前 dataset 相同，不重新校验语法或操作数；尺寸不符返回 `InvalidData`，即使范围为空。原有的 dataset 状态、范围及 retention 检查继续执行。
+`read_with_index_filter`、`read_exist_with_index_filter`、`read_length_with_index_filter` 在原有时间戳参数后追加 `&CompiledIndexFilter`；`read_latest_with_index_filter` 仅接收过滤器，只查最大已写时间戳，不回退。返回类型与未过滤版本相同，缺失、删除、过期或未命中返回 `None` 或 `false`。一次精确定位后先跳过 filler，再直接匹配槽内索引数据；只有正文和长度的命中项才访问数据段。
+
+`count(start_ts, end_ts)` 与 `count_with_index_filter(start_ts, end_ts, index_filter)` 返回 `Result<usize>`，按对应查询的闭区间及 retention 裁剪统计可见非 filler 索引项；空范围返回 `0`。一次 dataset 锁内用索引游标累加，不构造结果列表或位图，不访问数据段；正常存储下等于对应查询的结果长度，但不检查正文是否可读，也不受位图大小上限约束。
+
+编译结果记录编译所用的 `index_data_size`，不绑定 dataset 句柄、索引 segment 或 mmap 生命周期。同尺寸 dataset 可以复用编译结果，但字段布局是否一致由调用方保证。过滤入口只验证过滤器绑定的尺寸与当前 dataset 相同，不重新校验语法或操作数；尺寸不符返回 `InvalidData`，即使范围为空或点读没有结果。原有的 dataset 状态、范围及 retention 检查继续执行。
 
 `CompiledIndexFilter` 对外是不透明、可克隆的不可变值，内部共享 `Arc<FilterProgram>`。迭代器创建时克隆一次共享所有权，不借用调用方的过滤器；它仍按现有惰性扫描语义运行，不冻结索引内容。
 

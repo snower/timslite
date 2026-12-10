@@ -705,6 +705,47 @@ impl TimeIndex {
         Ok(seg.find_exact_cs(timestamp, ic))
     }
 
+    /// Find an exact visible entry whose custom index data satisfies `filter`.
+    ///
+    /// Filler slots are rejected before the predicate runs and the caller
+    /// validates the filter width against the dataset index width.
+    pub(crate) fn find_entry_with_index_filter(
+        &mut self,
+        timestamp: i64,
+        filter: &CompiledIndexFilter,
+    ) -> Result<Option<IndexEntry>> {
+        let ic = self.index_continuous;
+
+        let segment_start = if ic {
+            match self.segment_start_for(timestamp) {
+                Ok(start) => Some(start),
+                Err(TmslError::NotFound(_)) => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            self.segment_start_candidate_for_ts(timestamp)
+        };
+        let Some(segment_start) = segment_start else {
+            return Ok(None);
+        };
+        let seg = match self.open_index_segment(segment_start) {
+            Ok(seg) => seg,
+            Err(TmslError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let Some((entry_index, entry)) = seg.find_entry_index_and_entry_cs(timestamp, ic, None)
+        else {
+            return Ok(None);
+        };
+        if entry.is_filler() {
+            return Ok(None);
+        }
+        if !seg.matches_index_data_at(entry_index, entry.timestamp, filter)? {
+            return Ok(None);
+        }
+        Ok(Some(entry))
+    }
+
     /// Find an exact entry and copy its custom index region in one lookup.
     pub(crate) fn find_entry_with_index_data(
         &mut self,

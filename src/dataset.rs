@@ -465,6 +465,59 @@ impl DataSet {
         self.with_open_inner(|inner| inner.read_length(timestamp))
     }
 
+    /// Read a record at an exact timestamp when its index data matches `filter`.
+    pub fn read_with_index_filter(
+        &self,
+        timestamp: i64,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<Option<(i64, Vec<u8>)>> {
+        self.with_open_inner(|inner| inner.read_with_index_filter(timestamp, index_filter))
+    }
+
+    /// Read the latest record only when its index data matches; never searches
+    /// backward to an earlier matching record.
+    pub fn read_latest_with_index_filter(
+        &self,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<Option<(i64, Vec<u8>)>> {
+        self.with_open_inner(|inner| inner.read_latest_with_index_filter(index_filter))
+    }
+
+    /// Check whether an exact timestamp has visible data matching `filter`.
+    pub fn read_exist_with_index_filter(
+        &self,
+        timestamp: i64,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<bool> {
+        self.with_open_inner(|inner| inner.read_exist_with_index_filter(timestamp, index_filter))
+    }
+
+    /// Read the logical data length for an exact timestamp whose index data
+    /// matches `filter`.
+    pub fn read_length_with_index_filter(
+        &self,
+        timestamp: i64,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<Option<u32>> {
+        self.with_open_inner(|inner| inner.read_length_with_index_filter(timestamp, index_filter))
+    }
+
+    /// Count visible records in the inclusive range without reading data segments.
+    pub fn count(&self, start_ts: i64, end_ts: i64) -> Result<usize> {
+        self.with_open_inner(|inner| inner.count(start_ts, end_ts))
+    }
+
+    /// Count visible records whose index data matches, without reading data
+    /// segments.
+    pub fn count_with_index_filter(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<usize> {
+        self.with_open_inner(|inner| inner.count_with_index_filter(start_ts, end_ts, index_filter))
+    }
+
     /// Compile an index filter against this dataset's immutable index width.
     pub fn compile_index_filter(&self, index_filter: &IndexFilter) -> Result<CompiledIndexFilter> {
         self.with_inner_ref(|inner| {
@@ -1909,6 +1962,148 @@ impl DataSetInner {
         let data_len = self.segments.read_record_data_len(&re, cache.as_deref())?;
         self.last_used_at = Instant::now();
         Ok(Some(data_len))
+    }
+
+    /// Read a record at an exact timestamp when its index data matches.
+    pub fn read_with_index_filter(
+        &mut self,
+        timestamp: i64,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<Option<(i64, Vec<u8>)>> {
+        index_filter.validate_size(self.config.index_data_size)?;
+        if self.is_timestamp_expired(timestamp)? {
+            return Ok(None);
+        }
+        let Some(entry) = self
+            .time_index
+            .find_entry_with_index_filter(timestamp, index_filter)?
+        else {
+            return Ok(None);
+        };
+        let re = ReadIndexEntry {
+            timestamp: entry.timestamp,
+            block_offset: entry.block_offset,
+            in_block_offset: entry.in_block_offset,
+        };
+        let cache = self.scoped_block_cache();
+        let (ts, data) = self.segments.read_at_index(&re, cache.as_deref())?;
+        Self::ensure_entry_record_timestamp(&entry, ts)?;
+        self.last_used_at = Instant::now();
+        Ok(Some((ts, data)))
+    }
+
+    /// Read the latest record only when its index data matches; never searches
+    /// backward to an earlier matching record.
+    pub fn read_latest_with_index_filter(
+        &mut self,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<Option<(i64, Vec<u8>)>> {
+        index_filter.validate_size(self.config.index_data_size)?;
+        let Some(timestamp) = self.latest_written_timestamp else {
+            return Ok(None);
+        };
+        self.read_with_index_filter(timestamp, index_filter)
+    }
+
+    /// Check whether an exact timestamp has visible data matching `filter`.
+    pub fn read_exist_with_index_filter(
+        &mut self,
+        timestamp: i64,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<bool> {
+        index_filter.validate_size(self.config.index_data_size)?;
+        if self.is_timestamp_expired(timestamp)? {
+            return Ok(false);
+        }
+        Ok(self
+            .time_index
+            .find_entry_with_index_filter(timestamp, index_filter)?
+            .is_some())
+    }
+
+    /// Read the logical data length for an exact timestamp whose index data
+    /// matches `filter`.
+    pub fn read_length_with_index_filter(
+        &mut self,
+        timestamp: i64,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<Option<u32>> {
+        index_filter.validate_size(self.config.index_data_size)?;
+        if self.is_timestamp_expired(timestamp)? {
+            return Ok(None);
+        }
+        let Some(entry) = self
+            .time_index
+            .find_entry_with_index_filter(timestamp, index_filter)?
+        else {
+            return Ok(None);
+        };
+        let re = ReadIndexEntry {
+            timestamp: entry.timestamp,
+            block_offset: entry.block_offset,
+            in_block_offset: entry.in_block_offset,
+        };
+        let cache = self.scoped_block_cache();
+        let data_len = self.segments.read_record_data_len(&re, cache.as_deref())?;
+        self.last_used_at = Instant::now();
+        Ok(Some(data_len))
+    }
+
+    /// Count visible records in the inclusive range without reading data segments.
+    pub fn count(&mut self, start_ts: i64, end_ts: i64) -> Result<usize> {
+        self.count_visible_index_entries(start_ts, end_ts, None)
+    }
+
+    /// Count visible records whose index data matches, without reading data
+    /// segments.
+    pub fn count_with_index_filter(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<usize> {
+        index_filter.validate_size(self.config.index_data_size)?;
+        self.count_visible_index_entries(start_ts, end_ts, Some(index_filter))
+    }
+
+    /// Shared cursor scan for both counts: index-only, propagates scan errors,
+    /// and terminates explicitly at the highest timestamp.
+    fn count_visible_index_entries(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: Option<&CompiledIndexFilter>,
+    ) -> Result<usize> {
+        let (start_ts, end_ts) = self.clamp_query_range(start_ts, end_ts)?;
+        if start_ts > end_ts {
+            return Ok(0);
+        }
+
+        let mut count = 0usize;
+        let mut cursor = None;
+        let mut next_ts = start_ts;
+        loop {
+            let next = match index_filter {
+                Some(filter) => self
+                    .time_index
+                    .next_filtered_query_entry_at_or_after(next_ts, end_ts, cursor, filter)?,
+                None => self
+                    .time_index
+                    .next_query_entry_at_or_after(next_ts, end_ts, cursor)?,
+            };
+            let Some((position, entry)) = next else {
+                break;
+            };
+            cursor = Some(position);
+            if !entry.is_filler() {
+                count += 1;
+            }
+            next_ts = match entry.timestamp.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        Ok(count)
     }
 
     pub(crate) fn next_query_index_entry_from_position(

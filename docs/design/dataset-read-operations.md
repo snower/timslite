@@ -1,6 +1,6 @@
 # 数据集读操作 - DataSet Read Operations
 
-> 统一描述 DataSet 所有读相关接口: read、query、query_iter 及新增的 read_exist、query_exist、read_length、query_length、query_length_iter。
+> 统一描述 DataSet 的点读、范围查询、存在性、长度、计数和迭代接口。
 
 ---
 
@@ -16,6 +16,7 @@
 | `query_iter(start, end)` | `QueryIterator` | 惰性范围查询迭代器 | 是 (按需) |
 | `read_exist(ts)` | `bool` | 检查单个时间戳当前是否有可见数据 | **否** |
 | `query_exist(start, end)` | `Vec<u8>` (bitmap) | 范围数据存在性快速检查 | **否** |
+| `count(start, end)` / `count_with_index_filter(start, end, filter)` | `usize` | 可见索引记录数量，可选过滤 | **否** |
 | `read_length(ts)` | `Option<u32>` | 读取单条记录数据长度 | 仅 header |
 | `query_length(start, end)` | `Vec<(i64, u32)>` | 范围查询数据长度列表 | 仅 header |
 | `query_length_iter(start, end)` | `QueryLengthIterator` | 惰性范围数据长度迭代器 | 仅 header (按需) |
@@ -26,7 +27,7 @@
 - **中**: `read_length`, `query_length`, `query_length_iter` — 需定位并读取 record header (12 bytes)
 - **慢**: `read`, `query`, `query_iter` — 需读取完整数据
 
-两个扩展点读 API 的第三项恰好为 `index_data_size` 字节，不含对齐填充。缺失、删除、过期均为 `Ok(None)`。它们不做过滤；使用索引数据进行解压前筛选是后续 `query` 的能力。
+两个 `*_with_index_data` 点读 API 的第三项恰好为 `index_data_size` 字节，不含对齐填充；它们不做过滤。四个 `*_with_index_filter` 点读 API 保留原返回类型，未命中时返回 `None` 或 `false`；过滤版 latest 不回退。详见[索引过滤设计](index-filter-query.md)。
 
 ---
 
