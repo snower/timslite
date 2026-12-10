@@ -2071,10 +2071,9 @@ mod tests {
         // frame is 21 bytes. Sealing thus needs more data capacity than the
         // pending raw block occupied and must resize/remap before writing.
         let data = [0xDEu8, 0xAD, 0xBE, 0xEF, 0x01, 0x23, 0x45, 0x67];
-        let record_span =
-            ((RECORD_HEADER_SIZE + data.len() + crate::block::RECORD_OFFSET_UNIT_BYTES - 1)
-                / crate::block::RECORD_OFFSET_UNIT_BYTES
-                * crate::block::RECORD_OFFSET_UNIT_BYTES) as u64;
+        let record_span = ((RECORD_HEADER_SIZE + data.len())
+            .div_ceil(crate::block::RECORD_OFFSET_UNIT_BYTES)
+            * crate::block::RECORD_OFFSET_UNIT_BYTES) as u64;
         let initial_size = DATA_HEADER_SIZE + crate::block::BLOCK_HEADER_SIZE + record_span;
         let mut seg = DataSegment::create(&path, 0, initial_size, 1024 * 1024).unwrap();
 
