@@ -2541,18 +2541,18 @@ impl DataSetInner {
             return Ok(bitmap);
         }
 
-        let entries = self.time_index.query(effective_start, end_ts)?;
-        for entry in entries {
-            if entry.block_offset == BLOCK_OFFSET_FILLER {
-                continue;
-            }
-            let offset = (entry.timestamp - start_ts) as usize;
-            let byte_index = offset / 8;
-            let bit_index = offset % 8;
-            if byte_index < bitmap.len() {
-                bitmap[byte_index] |= 1 << bit_index;
-            }
-        }
+        self.time_index
+            .for_each_entry_in_range(effective_start, end_ts, |entry| {
+                if entry.block_offset == BLOCK_OFFSET_FILLER {
+                    return;
+                }
+                let offset = (entry.timestamp - start_ts) as usize;
+                let byte_index = offset / 8;
+                let bit_index = offset % 8;
+                if byte_index < bitmap.len() {
+                    bitmap[byte_index] |= 1 << bit_index;
+                }
+            })?;
         Ok(bitmap)
     }
 
@@ -6007,6 +6007,38 @@ mod tests {
         (id, dir, ds)
     }
 
+    fn create_with_index_layout(
+        name: &str,
+        index_data_size: u32,
+        index_continuous: u8,
+        index_segment_size: u64,
+        retention_window: u64,
+    ) -> (DataSetKey, PathBuf, DataSetInner) {
+        let dir = temp_dir(name);
+        let id = DataSetKey {
+            name: name.into(),
+            dataset_type: "data".into(),
+        };
+        let ds = DataSetInner::create_with_compression(
+            id.clone(),
+            dir.clone(),
+            64 * 1024 * 1024,
+            index_segment_size,
+            6,
+            crate::compress::COMPRESS_TYPE_ZSTD,
+            index_continuous,
+            256 * 1024,
+            index_segment_size,
+            retention_window,
+            0,
+            false,
+            index_data_size,
+            0,
+        )
+        .unwrap();
+        (id, dir, ds)
+    }
+
     #[test]
     fn test_index_data_size_roundtrip_and_reopen() {
         let (id, dir, mut ds) = create_with_index_data_size("index_data_size_reopen", 16, 0);
@@ -6119,6 +6151,87 @@ mod tests {
             other.query_index_entries_with_index_filter(200, 199, &filter),
             Err(TmslError::InvalidData(_))
         ));
+    }
+
+    #[test]
+    fn query_exist_does_not_collect_intermediate_index_entries() {
+        let (_id, _dir, mut ds) =
+            create_with_index_data_size("query_exist_no_intermediate_collect", 0, 0);
+        for ts in 100..=103 {
+            ds.write(ts, b"x").unwrap();
+        }
+
+        crate::index::test_hooks::reset_intermediate_index_collections();
+        assert_eq!(ds.query_exist(100, 103).unwrap(), vec![0b0000_1111]);
+        assert_eq!(
+            crate::index::test_hooks::intermediate_index_collections(),
+            0,
+            "query_exist must stream entries instead of collecting a Vec<IndexEntry>"
+        );
+    }
+
+    #[test]
+    fn query_exist_sparse_across_segments_sets_every_real_bit() {
+        let (_id, _dir, mut ds) =
+            create_with_index_layout("query_exist_sparse_cross_segment", 0, 0, 128 + 16 * 4, 0);
+        for ts in 100..=107 {
+            ds.write(ts, b"x").unwrap();
+        }
+        assert_eq!(ds.query_exist(100, 107).unwrap(), vec![0xFF]);
+    }
+
+    #[test]
+    fn query_exist_continuous_skips_fillers_across_segments() {
+        let (_id, _dir, mut ds) =
+            create_with_index_layout("query_exist_continuous_fillers", 0, 1, 128 + 16 * 4, 0);
+        ds.write(100, b"a").unwrap();
+        ds.write(109, b"b").unwrap();
+        // Fillers 101..=108 are skipped; only 100 and 109 contribute.
+        assert_eq!(
+            ds.query_exist(100, 109).unwrap(),
+            vec![0b0000_0001, 0b0000_0010]
+        );
+    }
+
+    #[test]
+    fn query_exist_retention_keeps_bitmap_origin() {
+        let (_id, _dir, mut ds) =
+            create_with_index_layout("query_exist_retention_origin", 0, 0, 4 * 1024 * 1024, 2);
+        for ts in 100..=102 {
+            ds.write(ts, b"x").unwrap();
+        }
+        let bitmap = ds.query_exist(50, 102).unwrap();
+        assert_eq!(bitmap.len(), 7);
+        assert_eq!(bitmap[..6], [0u8; 6]);
+        assert_eq!(bitmap[6], 0b0001_1100);
+    }
+
+    #[test]
+    fn query_exist_honors_range_boundaries() {
+        let (_id, _dir, mut ds) =
+            create_with_index_layout("query_exist_boundaries", 0, 0, 4 * 1024 * 1024, 0);
+        ds.write(100, b"a").unwrap();
+        ds.write(102, b"b").unwrap();
+        assert_eq!(ds.query_exist(100, 100).unwrap(), vec![0b0000_0001]);
+        assert_eq!(ds.query_exist(101, 101).unwrap(), vec![0b0000_0000]);
+        assert_eq!(ds.query_exist(99, 100).unwrap(), vec![0b0000_0010]);
+        assert_eq!(ds.query_exist(102, 102).unwrap(), vec![0b0000_0001]);
+        assert!(ds.query_exist(103, 102).unwrap().is_empty());
+    }
+
+    #[test]
+    fn query_exist_skips_malformed_slot_and_keeps_following() {
+        let (_id, _dir, mut ds) =
+            create_with_index_layout("query_exist_malformed_slot", 1, 0, 128 + 24 * 4, 0);
+        for ts in 100..=102 {
+            ds.write_with_index_data(ts, b"x", b"i").unwrap();
+        }
+        match ds.time_index.index_segments.get_mut(&100).unwrap() {
+            crate::index::IndexSegmentEntryState::Open(seg) => seg.corrupt_alignment_padding_at(1),
+            _ => panic!("index segment should be open"),
+        }
+        // Slot 101 is malformed and skipped; slot 102 still contributes.
+        assert_eq!(ds.query_exist(100, 102).unwrap(), vec![0b0000_0101]);
     }
 
     #[test]

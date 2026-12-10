@@ -72,6 +72,18 @@ fn write_u48_le(buf: &mut [u8], value: u64) {
     buf[..DELTA_LEN].copy_from_slice(&raw[..DELTA_LEN]);
 }
 
+/// Validate the runtime stride against the configured custom width.
+fn validate_entry_stride(entry_stride: usize, index_data_size: u32) -> Result<()> {
+    let expected_stride = index_entry_stride(index_data_size)?;
+    if entry_stride != expected_stride {
+        return Err(TmslError::InvalidData(format!(
+            "index entry stride {} does not match index_data_size {} (expected {})",
+            entry_stride, index_data_size, expected_stride
+        )));
+    }
+    Ok(())
+}
+
 /// How the custom region of a slot should be updated by a direct mmap write.
 enum CustomWrite<'a> {
     /// Leave existing custom bytes untouched (real -> real without explicit data).
@@ -179,13 +191,7 @@ impl IndexEntry {
         index_data_size: u32,
         custom_bytes: &[u8],
     ) -> Result<Vec<u8>> {
-        let expected_stride = index_entry_stride(index_data_size)?;
-        if entry_stride != expected_stride {
-            return Err(TmslError::InvalidData(format!(
-                "index entry stride {} does not match index_data_size {} (expected {})",
-                entry_stride, index_data_size, expected_stride
-            )));
-        }
+        validate_entry_stride(entry_stride, index_data_size)?;
         if custom_bytes.len() != index_data_size as usize {
             return Err(TmslError::InvalidData(format!(
                 "index custom bytes length {} does not match index_data_size {}",
@@ -195,6 +201,8 @@ impl IndexEntry {
         }
 
         let prefix = self.encode_prefix(base_block_offset)?;
+        #[cfg(test)]
+        super::test_hooks::record_slot_buffer_encoding();
         let mut buf = vec![0u8; entry_stride];
         buf[..INDEX_ENTRY_SIZE].copy_from_slice(&prefix);
         if self.is_filler() {
@@ -203,6 +211,21 @@ impl IndexEntry {
         }
         buf[CUSTOM_OFFSET..CUSTOM_OFFSET + index_data_size as usize].copy_from_slice(custom_bytes);
         Ok(buf)
+    }
+
+    /// Validate the stride and fixed prefix without materializing the full slot
+    /// or its implicit zero custom region.
+    ///
+    /// Callers keep the filler short-circuit; a real entry is rejected with the
+    /// same stride then prefix errors as [`Self::to_bytes_for_disk`].
+    pub(crate) fn validate_slot_prefix(
+        &self,
+        base_block_offset: u64,
+        entry_stride: usize,
+        index_data_size: u32,
+    ) -> Result<()> {
+        validate_entry_stride(entry_stride, index_data_size)?;
+        self.encode_prefix(base_block_offset).map(|_| ())
     }
 
     /// Parse an entry from its runtime-stride on-disk representation.
@@ -225,13 +248,7 @@ impl IndexEntry {
     ) -> Result<(Self, Option<Vec<u8>>)> {
         #[cfg(test)]
         test_hooks::record_old_slot_decode();
-        let expected_stride = index_entry_stride(index_data_size)?;
-        if entry_stride != expected_stride {
-            return Err(TmslError::InvalidData(format!(
-                "index entry stride {} does not match index_data_size {} (expected {})",
-                entry_stride, index_data_size, expected_stride
-            )));
-        }
+        validate_entry_stride(entry_stride, index_data_size)?;
         if buf.len() != entry_stride {
             return Err(TmslError::InvalidData(format!(
                 "index entry buffer length {} does not match stride {}",
@@ -1730,15 +1747,19 @@ impl IndexSegment {
         Self::read_timestamp_at_pos(mmap, pos)
     }
 
-    /// Continuous-safe range query: O(1) starting index in continuous mode.
-    pub fn query_range_cs(
+    /// Continuous-safe range scan: O(1) starting index in continuous mode.
+    ///
+    /// Decode failures are skipped so a malformed slot does not abort the scan;
+    /// the timestamp read still gates the end bound. Shared by
+    /// [`Self::query_range_cs`] and the streaming bitmap path.
+    pub(crate) fn for_each_entry_in_range(
         &self,
         start_ts: i64,
         end_ts: i64,
         index_continuous: bool,
-    ) -> Vec<IndexEntry> {
+        mut visit: impl FnMut(IndexEntry),
+    ) {
         let mmap = self.mmap.as_ref().expect("index segment must be open");
-        let mut results = Vec::new();
         let start_idx = self.lower_bound_cs(start_ts, index_continuous);
         for i in start_idx..self.wrote_count {
             let pos = self.entry_pos(i);
@@ -1755,9 +1776,24 @@ impl IndexSegment {
                 self.entry_stride,
                 self.index_data_size,
             ) {
-                results.push(entry);
+                visit(entry);
             }
         }
+    }
+
+    /// Continuous-safe range query: O(1) starting index in continuous mode.
+    pub fn query_range_cs(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        index_continuous: bool,
+    ) -> Vec<IndexEntry> {
+        let mut results = Vec::new();
+        self.for_each_entry_in_range(start_ts, end_ts, index_continuous, |entry| {
+            #[cfg(test)]
+            super::test_hooks::record_intermediate_index_collection();
+            results.push(entry);
+        });
         results
     }
 

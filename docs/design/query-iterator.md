@@ -17,6 +17,8 @@
 
 Vec 查询在一次 dataset 锁内完成，保留调用期间的一致性边界。lazy iterator 创建时固定有效查询范围，每次推进在一次 dataset 锁内完成索引定位和 record 读取；两次推进之间允许并发修改，不承诺创建时的完整数据快照。cursor 不保存 mmap 借用。`query_length` 返回每条可见 record 的长度，不等同于索引条数统计。
 
+`query_exist` 逐段扫描索引并直接设置位图，不物化中间索引条目列表。它保留原扫描的行为：打开索引段失败时返回错误，无法解码的槽位与 filler 不设置位；retention 只移动扫描起点，不改变位图的起始时间戳。带索引过滤的位图查询仍走过滤游标。
+
 ```text
 DataSet::query_iter(start_ts, end_ts)
     -> clamp retention query range

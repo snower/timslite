@@ -28,12 +28,29 @@ use crate::config::index_entry_stride;
 use crate::error::{Result, TmslError};
 use crate::header::INDEX_HEADER_SIZE;
 
-/// Deterministic sparse bound-search instrumentation used by cursor tests.
+/// Instrumentation for index hot-path tests.
 #[cfg(test)]
-mod test_hooks {
+pub(crate) mod test_hooks {
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static INDEX_BOUND_SEARCHES: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SLOT_BUFFER_ENCODINGS: Cell<usize> = const { Cell::new(0) };
+        static INTERMEDIATE_INDEX_COLLECTIONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn reset_intermediate_index_collections() {
+        INTERMEDIATE_INDEX_COLLECTIONS.set(0);
+    }
+
+    pub(crate) fn intermediate_index_collections() -> usize {
+        INTERMEDIATE_INDEX_COLLECTIONS.get()
+    }
+
+    pub(crate) fn record_intermediate_index_collection() {
+        INTERMEDIATE_INDEX_COLLECTIONS.set(INTERMEDIATE_INDEX_COLLECTIONS.get() + 1);
+    }
 
     pub(super) fn reset_index_bound_searches() {
         INDEX_BOUND_SEARCHES.store(0, Ordering::SeqCst);
@@ -45,6 +62,18 @@ mod test_hooks {
 
     pub(super) fn record_index_bound_search() {
         INDEX_BOUND_SEARCHES.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn reset_slot_buffer_encodings() {
+        SLOT_BUFFER_ENCODINGS.set(0);
+    }
+
+    pub(super) fn slot_buffer_encodings() -> usize {
+        SLOT_BUFFER_ENCODINGS.get()
+    }
+
+    pub(super) fn record_slot_buffer_encoding() {
+        SLOT_BUFFER_ENCODINGS.set(SLOT_BUFFER_ENCODINGS.get() + 1);
     }
 }
 
@@ -1291,21 +1320,7 @@ impl TimeIndex {
         if entry.is_filler() {
             return Ok(());
         }
-        let custom_storage;
-        let custom: &[u8] = if self.index_data_size == 0 {
-            &[]
-        } else {
-            custom_storage = vec![0u8; self.index_data_size as usize];
-            &custom_storage
-        };
-        entry
-            .to_bytes_for_disk(
-                base_block_offset,
-                self.entry_stride,
-                self.index_data_size,
-                custom,
-            )
-            .map(|_| ())
+        entry.validate_slot_prefix(base_block_offset, self.entry_stride, self.index_data_size)
     }
 
     fn segment_base_for_start(&self, segment_start: i64) -> Option<u64> {
@@ -1508,18 +1523,35 @@ impl TimeIndex {
         sink.set_archived_index_timestamp_range(self.timestamp_range_snapshot())
     }
 
+    /// Stream entries in the time range [start_ts, end_ts].
+    ///
+    /// Uses the same per-segment opening order, open errors and invalid-slot
+    /// skip as [`Self::query`], but hands each entry to `visit` instead of
+    /// materializing a `Vec<IndexEntry>`.
+    pub(crate) fn for_each_entry_in_range(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        mut visit: impl FnMut(IndexEntry),
+    ) -> Result<()> {
+        let ic = self.index_continuous;
+        for key in self.segment_keys_for_range(start_ts, end_ts) {
+            let seg = self.open_index_segment(key)?;
+            seg.ensure_open()?;
+            seg.for_each_entry_in_range(start_ts, end_ts, ic, &mut visit);
+        }
+        Ok(())
+    }
+
     /// Query entries in the time range [start_ts, end_ts].
     /// In continuous mode, uses O(1) direct calculation for segment lookups.
     pub fn query(&mut self, start_ts: i64, end_ts: i64) -> Result<Vec<IndexEntry>> {
         let mut results = Vec::new();
-        let ic = self.index_continuous;
-
-        for key in self.segment_keys_for_range(start_ts, end_ts) {
-            let seg = self.open_index_segment(key)?;
-            seg.ensure_open()?;
-            results.extend(seg.query_range_cs(start_ts, end_ts, ic));
-        }
-
+        self.for_each_entry_in_range(start_ts, end_ts, |entry| {
+            #[cfg(test)]
+            test_hooks::record_intermediate_index_collection();
+            results.push(entry);
+        })?;
         Ok(results)
     }
 
@@ -2361,6 +2393,93 @@ mod tests {
         );
     }
 
+    fn assert_preflight_matches_full_slot(name: &str, preflight: Result<()>, full: Result<()>) {
+        match (&preflight, &full) {
+            (Ok(()), Ok(())) => {}
+            (Err(preflight_err), Err(full_err)) => {
+                assert_eq!(preflight_err.to_string(), full_err.to_string(), "{name}")
+            }
+            _ => panic!("{name}: preflight={preflight:?} full={full:?}"),
+        }
+    }
+
+    #[test]
+    fn test_preflight_parity_with_full_slot_encoding() {
+        let base = 10_000u64;
+        for index_data_size in [0u32, 3, 16] {
+            let cases = [
+                ("zero_delta", IndexEntry::new(1, base, 0)),
+                ("nonzero_delta", IndexEntry::new(2, base + 500, 1)),
+                ("below_base", IndexEntry::new(3, base - 1, 0)),
+                (
+                    "over_limit",
+                    IndexEntry::new(4, base + segment::MAX_REAL_BLOCK_OFFSET_DELTA + 1, 0),
+                ),
+                ("block_sentinel", IndexEntry::new(5, BLOCK_OFFSET_FILLER, 0)),
+                (
+                    "units_sentinel",
+                    IndexEntry::new(6, base + 1, IN_BLOCK_OFFSET_FILLER),
+                ),
+                (
+                    "filler",
+                    IndexEntry::new(7, BLOCK_OFFSET_FILLER, IN_BLOCK_OFFSET_FILLER),
+                ),
+            ];
+            for (label, entry) in cases {
+                let name = format!("preflight_parity_{index_data_size}_{label}");
+                let sub = fresh_subdir(&name);
+                let idx = TimeIndex::new(&sub, 4096, 4096, false, index_data_size).unwrap();
+                let preflight = idx.preflight_against_base(&entry, base);
+                let custom = vec![0u8; index_data_size as usize];
+                let full = entry
+                    .to_bytes_for_disk(base, idx.entry_stride, index_data_size, &custom)
+                    .map(|_| ());
+                assert_preflight_matches_full_slot(&name, preflight, full);
+            }
+        }
+    }
+
+    #[test]
+    fn test_preflight_stride_mismatch_and_filler_short_circuit() {
+        let base = 1_000u64;
+        let sub = fresh_subdir("preflight_stride_mismatch");
+        let mut idx = TimeIndex::new(&sub, 4096, 4096, false, 3).unwrap();
+        assert_eq!(idx.entry_stride, 24);
+        idx.entry_stride = 16;
+
+        let entry = IndexEntry::new(10, base + 5, 0);
+        let preflight = idx.preflight_against_base(&entry, base);
+        let full = entry.to_bytes_for_disk(base, 16, 3, &[0, 0, 0]).map(|_| ());
+        assert_preflight_matches_full_slot("stride_mismatch", preflight, full);
+
+        let filler = IndexEntry::new(11, BLOCK_OFFSET_FILLER, IN_BLOCK_OFFSET_FILLER);
+        assert!(idx.preflight_against_base(&filler, base).is_ok());
+    }
+
+    #[test]
+    fn test_preflight_does_not_encode_slot_buffer() {
+        let sub = fresh_subdir("preflight_no_slot_buffer");
+        let idx = TimeIndex::new(&sub, 4096, 4096, false, 3).unwrap();
+        let base = 1_000u64;
+        let entry = IndexEntry::new(10, base + 128, 2);
+
+        super::test_hooks::reset_slot_buffer_encodings();
+        assert!(idx.preflight_against_base(&entry, base).is_ok());
+        assert_eq!(super::test_hooks::slot_buffer_encodings(), 0);
+
+        let rejected = IndexEntry::new(11, base - 1, 0);
+        super::test_hooks::reset_slot_buffer_encodings();
+        assert!(idx.preflight_against_base(&rejected, base).is_err());
+        assert_eq!(super::test_hooks::slot_buffer_encodings(), 0);
+
+        super::test_hooks::reset_slot_buffer_encodings();
+        let custom = vec![0u8; 3];
+        entry
+            .to_bytes_for_disk(base, idx.entry_stride, 3, &custom)
+            .unwrap();
+        assert_eq!(super::test_hooks::slot_buffer_encodings(), 1);
+    }
+
     #[test]
     fn test_continuous_segment_capacity_uses_fixed_index_area_start() {
         let dir = temp_dir();
@@ -2716,6 +2835,110 @@ mod tests {
         // Edge: end after segment (range 25..50, segment has 10..29)
         let r = seg.query_range_cs(25, 50, true);
         assert_eq!(r.len(), 5); // timestamps 25, 26, 27, 28, 29
+    }
+
+    #[test]
+    fn test_for_each_entry_in_range_streams_sparse_cross_segment() {
+        let sub = fresh_subdir("for_each_sparse_cross_segment");
+        // 192-byte segment = capacity 4 with 16-byte entries.
+        let mut idx = TimeIndex::new(&sub, 192, 192, false, 0).unwrap();
+        for ts in 100..108 {
+            idx.add_entry(ts, ts as u64, 0).unwrap();
+        }
+        assert_eq!(idx.total_len(), 2);
+
+        let mut seen = Vec::new();
+        idx.for_each_entry_in_range(100, 107, |entry| seen.push(entry.timestamp))
+            .unwrap();
+        assert_eq!(seen, (100..108).collect::<Vec<_>>());
+
+        seen.clear();
+        idx.for_each_entry_in_range(101, 103, |entry| seen.push(entry.timestamp))
+            .unwrap();
+        assert_eq!(seen, vec![101, 102, 103]);
+
+        seen.clear();
+        idx.for_each_entry_in_range(108, 200, |entry| seen.push(entry.timestamp))
+            .unwrap();
+        assert!(seen.is_empty());
+
+        seen.clear();
+        idx.for_each_entry_in_range(99, 100, |entry| seen.push(entry.timestamp))
+            .unwrap();
+        assert_eq!(seen, vec![100]);
+
+        // The collecting query keeps the same per-segment walk.
+        assert_eq!(idx.query(102, 106).unwrap().len(), 5);
+    }
+
+    #[test]
+    fn test_for_each_entry_in_range_streams_continuous_fillers() {
+        let sub = fresh_subdir("for_each_continuous_fillers");
+        // 192-byte segment = capacity 4 with 16-byte entries.
+        let mut idx = TimeIndex::new(&sub, 192, 192, true, 0).unwrap();
+        idx.add_entry(100, 100, 0).unwrap();
+        idx.add_sparse_continuous_entry(Some(100), 104, 104, 0)
+            .unwrap();
+        idx.add_sparse_continuous_entry(Some(104), 108, 108, 0)
+            .unwrap();
+        idx.add_sparse_continuous_entry(Some(108), 109, 109, 0)
+            .unwrap();
+        assert_eq!(idx.total_len(), 3);
+
+        let mut seen = Vec::new();
+        idx.for_each_entry_in_range(100, 109, |entry| {
+            seen.push((entry.timestamp, entry.block_offset == BLOCK_OFFSET_FILLER))
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 10);
+        assert_eq!(
+            seen.iter()
+                .filter(|(_, filler)| !*filler)
+                .map(|(ts, _)| *ts)
+                .collect::<Vec<_>>(),
+            vec![100, 104, 108, 109]
+        );
+        assert_eq!(seen.iter().filter(|(_, filler)| *filler).count(), 6);
+    }
+
+    #[test]
+    fn test_for_each_entry_in_range_skips_malformed_slot_and_keeps_following() {
+        let sub = fresh_subdir("for_each_malformed_slot_continue");
+        // stride 24 (index_data_size 1), capacity 4.
+        let mut idx = TimeIndex::new(&sub, 128 + 24 * 4, 128 + 24 * 4, false, 1).unwrap();
+        for ts in 100..103 {
+            idx.add_entry_with_index_data_and_archived_range_sink(
+                ts,
+                ts as u64,
+                0,
+                Some(b"i".as_slice()),
+                None,
+            )
+            .unwrap();
+        }
+        match idx.index_segments.get_mut(&100).unwrap() {
+            IndexSegmentEntryState::Open(seg) => seg.corrupt_alignment_padding_at(1),
+            _ => panic!("index segment should be open"),
+        }
+
+        let mut seen = Vec::new();
+        idx.for_each_entry_in_range(100, 102, |entry| seen.push(entry.timestamp))
+            .unwrap();
+        assert_eq!(
+            seen,
+            vec![100, 102],
+            "malformed slot is skipped, not surfaced as Err"
+        );
+
+        // The collecting query shares the same skip.
+        let collected = idx.query(100, 102).unwrap();
+        assert_eq!(
+            collected
+                .iter()
+                .map(|entry| entry.timestamp)
+                .collect::<Vec<_>>(),
+            vec![100, 102]
+        );
     }
 
     #[test]
