@@ -47,6 +47,10 @@
 
 **DataSet 写入分配与扩容**: [专项设计](docs/superpowers/specs/2026-12-10-dataset-write-allocations-design.md)说明索引槽位直接写入 mmap 及大记录同段扩容时复用压缩结果的约束。
 
+**DataSet 范围读取**: [专项设计](docs/superpowers/specs/2026-12-10-dataset-range-read-fast-path-design.md)说明稀疏游标边界搜索和过滤槽位借用。
+
+**DataSet 写入定位**: [专项设计](docs/superpowers/specs/2026-12-10-dataset-write-lookup-design.md)说明最新数据段定位及稀疏乱序覆盖的复用。
+
 ### 按功能查找
 - **写入数据**: [数据段管理](docs/design/data-segment.md) → [数据集操作·写入流程](docs/design/dataset-operations.md#九写入流程详解) → [压缩策略](docs/design/compression.md)
 - **Record 编码**: [数据模型·Block Payload 内部结构](docs/design/data-model.md#block-payload-内部结构-record-编码)

@@ -19,6 +19,26 @@ use crate::header::{
 };
 use crate::CompiledIndexFilter;
 
+/// Deterministic decode instrumentation used by sparse-overwrite tests.
+#[cfg(test)]
+mod test_hooks {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static OLD_SLOT_DECODES: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn reset_old_slot_decodes() {
+        OLD_SLOT_DECODES.store(0, Ordering::SeqCst);
+    }
+
+    pub(super) fn old_slot_decodes() -> usize {
+        OLD_SLOT_DECODES.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn record_old_slot_decode() {
+        OLD_SLOT_DECODES.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 // ─── IndexEntry ──────────────────────────────────────────────────────────────
 
 /// On-disk compact core size before custom bytes and alignment padding.
@@ -203,6 +223,8 @@ impl IndexEntry {
         index_data_size: u32,
         capture_custom: bool,
     ) -> Result<(Self, Option<Vec<u8>>)> {
+        #[cfg(test)]
+        test_hooks::record_old_slot_decode();
         let expected_stride = index_entry_stride(index_data_size)?;
         if entry_stride != expected_stride {
             return Err(TmslError::InvalidData(format!(
@@ -1424,15 +1446,7 @@ impl IndexSegment {
                 entry_index, self.wrote_count
             )));
         }
-        if let Some(bytes) = index_data {
-            if bytes.len() != self.index_data_size as usize {
-                return Err(TmslError::InvalidData(format!(
-                    "index custom bytes length {} does not match index_data_size {}",
-                    bytes.len(),
-                    self.index_data_size
-                )));
-            }
-        }
+        self.validate_custom_bytes(index_data)?;
         let pos = self.entry_pos(entry_index);
         let mmap = self
             .mmap
@@ -1450,6 +1464,61 @@ impl IndexSegment {
             self.index_data_size,
             false,
         )?;
+        self.write_entry_using_decoded_old(entry_index, new_entry, index_data, old_entry)?;
+        Ok(old_entry)
+    }
+
+    /// Replace an existing sparse (non-continuous) slot in one exclusive borrow.
+    ///
+    /// The target is decoded exactly once during the exact lookup; that decoded
+    /// entry decides the no-op case and, on an overwrite, the custom-region
+    /// handling without a second decode. A missing timestamp, including a slot
+    /// that fails to decode, yields `Ok(None)` and leaves the mmap untouched.
+    pub(crate) fn overwrite_sparse_entry_if_present(
+        &mut self,
+        new_entry: &IndexEntry,
+        index_data: Option<&[u8]>,
+    ) -> Result<Option<IndexEntry>> {
+        self.validate_custom_bytes(index_data)?;
+        let Some((entry_index, old_entry)) =
+            self.find_entry_index_and_entry_cs(new_entry.timestamp, false, None)
+        else {
+            return Ok(None);
+        };
+        if old_entry == *new_entry && index_data.is_none() {
+            return Ok(Some(old_entry));
+        }
+        self.write_entry_using_decoded_old(entry_index, new_entry, index_data, old_entry)?;
+        Ok(Some(old_entry))
+    }
+
+    /// Validate an explicit custom region against this segment's configured
+    /// width without touching the mmap.
+    fn validate_custom_bytes(&self, index_data: Option<&[u8]>) -> Result<()> {
+        if let Some(bytes) = index_data {
+            if bytes.len() != self.index_data_size as usize {
+                return Err(TmslError::InvalidData(format!(
+                    "index custom bytes length {} does not match index_data_size {}",
+                    bytes.len(),
+                    self.index_data_size
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Commit a full slot write, reusing the already-decoded `old_entry` to
+    /// decide custom-region handling instead of decoding the slot again.
+    /// Callers must validate `entry_index` and `index_data` first; encoding
+    /// still happens before the mutable mmap borrow so a failure leaves the
+    /// complete slot untouched.
+    fn write_entry_using_decoded_old(
+        &mut self,
+        entry_index: usize,
+        new_entry: &IndexEntry,
+        index_data: Option<&[u8]>,
+        old_entry: IndexEntry,
+    ) -> Result<()> {
         let custom = if new_entry.is_filler() {
             CustomWrite::Zero
         } else if let Some(bytes) = index_data {
@@ -1463,11 +1532,16 @@ impl IndexSegment {
         // Validate and encode before taking the mutable mmap so invalid entries
         // leave the complete slot untouched.
         let prefix = new_entry.encode_prefix(self.base_block_offset)?;
-
+        let pos = self.entry_pos(entry_index);
         let mmap = self
             .mmap
             .as_mut()
             .ok_or_else(|| TmslError::MmapError("index segment closed".into()))?;
+        if pos + self.entry_stride > mmap.len() {
+            return Err(TmslError::InvalidData(format!(
+                "index entry {entry_index} at {pos} is beyond file bounds"
+            )));
+        }
         write_slot(
             &mut mmap[pos..pos + self.entry_stride],
             &prefix,
@@ -1477,7 +1551,7 @@ impl IndexSegment {
         // No header update needed — record_count stays the same
         self.last_accessed_at = Instant::now();
         self.mark_dirty();
-        Ok(old_entry)
+        Ok(())
     }
 
     /// Prepare an in-place custom-region update for an existing real slot.
@@ -1536,8 +1610,12 @@ impl IndexSegment {
         })
     }
 
-    /// Read one entry by zero-based entry index.
-    pub fn read_entry_at_index(&mut self, entry_index: usize) -> Result<IndexEntry> {
+    /// Resolve a checked, open slot and mark the segment accessed.
+    ///
+    /// Borrows the mapping once, validates the full stride, then returns the
+    /// runtime-stride slot slice. The plain read and filtered borrow paths share
+    /// this so both keep identical bounds, error and access-time semantics.
+    fn checked_slot(&mut self, entry_index: usize) -> Result<&[u8]> {
         self.ensure_open()?;
         if entry_index >= self.wrote_count {
             return Err(TmslError::InvalidData(format!(
@@ -1546,22 +1624,61 @@ impl IndexSegment {
             )));
         }
         let pos = self.entry_pos(entry_index);
+        let entry_stride = self.entry_stride;
         let mmap = self
             .mmap
             .as_ref()
             .ok_or_else(|| TmslError::MmapError("index segment closed".into()))?;
-        if pos + self.entry_stride > mmap.len() {
+        if pos + entry_stride > mmap.len() {
             return Err(TmslError::InvalidData(format!(
                 "index entry {entry_index} at {pos} is beyond file bounds"
             )));
         }
         self.last_accessed_at = Instant::now();
-        IndexEntry::from_bytes_for_disk(
-            &mmap[pos..pos + self.entry_stride],
-            self.base_block_offset,
-            self.entry_stride,
-            self.index_data_size,
-        )
+        Ok(&mmap[pos..pos + entry_stride])
+    }
+
+    /// Read one entry by zero-based entry index.
+    pub fn read_entry_at_index(&mut self, entry_index: usize) -> Result<IndexEntry> {
+        let base_block_offset = self.base_block_offset;
+        let entry_stride = self.entry_stride;
+        let index_data_size = self.index_data_size;
+        let slot = self.checked_slot(entry_index)?;
+        IndexEntry::from_bytes_for_disk(slot, base_block_offset, entry_stride, index_data_size)
+    }
+
+    /// Read one entry and borrow its custom index region from a single checked
+    /// slot access.
+    ///
+    /// The complete stride is bounds-checked and decoded once, so callers can
+    /// evaluate a predicate on the borrowed bytes without a second mmap read or
+    /// a copy. The returned slice covers exactly `index_data_size` bytes and
+    /// never includes alignment padding. Access time is updated after the
+    /// bounds check, matching [`Self::read_entry_at_index`].
+    pub(crate) fn read_entry_and_index_data_at(
+        &mut self,
+        entry_index: usize,
+    ) -> Result<(IndexEntry, &[u8])> {
+        let base_block_offset = self.base_block_offset;
+        let entry_stride = self.entry_stride;
+        let index_data_size = self.index_data_size;
+        let slot = self.checked_slot(entry_index)?;
+        let (entry, _) = IndexEntry::decode_slot(
+            slot,
+            base_block_offset,
+            entry_stride,
+            index_data_size,
+            false,
+        )?;
+        let custom_end = CUSTOM_OFFSET + index_data_size as usize;
+        Ok((entry, &slot[CUSTOM_OFFSET..custom_end]))
+    }
+
+    /// Test hook: set a nonzero byte in an entry's alignment padding.
+    #[cfg(test)]
+    pub(crate) fn corrupt_alignment_padding_at(&mut self, entry_index: usize) {
+        let pos = self.entry_pos(entry_index) + CUSTOM_OFFSET + self.index_data_size as usize;
+        self.mmap.as_mut().expect("index segment must be open")[pos] = 0x7F;
     }
 
     /// Test the filter against one slot's custom index region.
@@ -2608,6 +2725,51 @@ mod tests {
     }
 
     #[test]
+    fn test_read_entry_and_index_data_at_uses_one_checked_slot() {
+        let dir = temp_dir();
+        let sub = dir.join("read_entry_and_index_data_at");
+        let _ = std::fs::remove_dir_all(&sub);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut seg = IndexSegment::create(&sub, 100, 4096, 4096, 1_000, 3).unwrap();
+        assert_eq!(seg.entry_stride, 24);
+        seg.append_entry_with_index_data(&IndexEntry::new(100, 1_000, 0), Some(&[1, 2, 3]))
+            .unwrap();
+        seg.append_entry(&IndexEntry::new(110, 1_100, 1)).unwrap();
+        seg.append_entry(&IndexEntry::new(
+            130,
+            BLOCK_OFFSET_FILLER,
+            IN_BLOCK_OFFSET_FILLER,
+        ))
+        .unwrap();
+
+        // A real slot returns its decoded entry and exactly the custom bytes,
+        // never the alignment padding that follows them.
+        let (entry, custom) = seg.read_entry_and_index_data_at(0).unwrap();
+        assert_eq!(entry.timestamp, 100);
+        assert_eq!(custom, &[1, 2, 3]);
+        assert_eq!(custom.len(), seg.index_data_size as usize);
+
+        // Filler slots are still borrowed so the caller can reject them before
+        // running predicates; their custom region is zeroed.
+        let (filler, custom) = seg.read_entry_and_index_data_at(2).unwrap();
+        assert!(filler.is_filler());
+        assert_eq!(custom, &[0, 0, 0]);
+
+        // An out-of-range index is rejected instead of indexing the map.
+        let err = seg
+            .read_entry_and_index_data_at(seg.wrote_count)
+            .unwrap_err();
+        assert!(format!("{err}").contains("out of range"), "err: {err}");
+
+        // A malformed in-range slot surfaces the padding error from the single
+        // decode rather than returning borrowed bytes.
+        seg.corrupt_alignment_padding_at(0);
+        let err = seg.read_entry_and_index_data_at(0).unwrap_err();
+        assert!(format!("{err}").contains("padding"), "err: {err}");
+    }
+
+    #[test]
     fn test_insert_raw_slot_expands_physical_capacity() {
         let dir = temp_dir();
         let sub = dir.join("insert_raw_slot_expand");
@@ -2821,6 +2983,161 @@ mod tests {
             seg.find_entry_with_index_data_cs(10, false).unwrap().1,
             vec![0, 0, 0]
         );
+    }
+
+    #[test]
+    fn test_sparse_overwrite_if_present_decodes_once_and_stable_noop() {
+        let dir = temp_dir();
+        let sub = dir.join("sparse_overwrite_single_decode");
+        let _ = std::fs::remove_dir_all(&sub);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut seg = IndexSegment::create(&sub, 0, 4096, 4096, 1_000, 3).unwrap();
+        let first = IndexEntry::new(10, 1_010, 1);
+        let target = IndexEntry::new(20, 1_020, 2);
+        seg.append_entry_with_index_data(&first, Some(&[1, 2, 3]))
+            .unwrap();
+        seg.append_entry_with_index_data(&target, Some(&[4, 5, 6]))
+            .unwrap();
+
+        // The found path decodes the old slot once and reuses it to write.
+        test_hooks::reset_old_slot_decodes();
+        let old = seg
+            .overwrite_sparse_entry_if_present(&IndexEntry::new(20, 1_025, 3), Some(&[7, 8, 9]))
+            .unwrap();
+        assert_eq!(old, Some(target));
+        assert_eq!(
+            test_hooks::old_slot_decodes(),
+            1,
+            "found sparse overwrite must decode the old entry exactly once"
+        );
+        let (entry, custom) = seg.find_entry_with_index_data_cs(20, false).unwrap();
+        assert_eq!(entry, IndexEntry::new(20, 1_025, 3));
+        assert_eq!(custom, vec![7, 8, 9]);
+
+        // Repeating the identical write with no explicit bytes is a stable
+        // no-op: one lookup decode and no dirtying.
+        seg.sync().unwrap();
+        assert!(seg.is_flushed);
+        test_hooks::reset_old_slot_decodes();
+        let old = seg
+            .overwrite_sparse_entry_if_present(&IndexEntry::new(20, 1_025, 3), None)
+            .unwrap();
+        assert_eq!(old, Some(IndexEntry::new(20, 1_025, 3)));
+        assert_eq!(test_hooks::old_slot_decodes(), 1);
+        assert!(
+            seg.is_flushed,
+            "no-op sparse overwrite must not dirty the segment"
+        );
+        assert_eq!(
+            seg.find_entry_with_index_data_cs(20, false).unwrap().1,
+            vec![7, 8, 9]
+        );
+
+        // A missing timestamp is a miss and never decodes a slot.
+        test_hooks::reset_old_slot_decodes();
+        assert_eq!(
+            seg.overwrite_sparse_entry_if_present(&IndexEntry::new(15, 1_015, 0), None)
+                .unwrap(),
+            None
+        );
+        assert_eq!(test_hooks::old_slot_decodes(), 0);
+        assert_eq!(seg.find_exact(10).unwrap(), first);
+    }
+
+    #[test]
+    fn test_sparse_overwrite_if_present_custom_and_filler_handling() {
+        let dir = temp_dir();
+        let sub = dir.join("sparse_overwrite_custom_filler");
+        let _ = std::fs::remove_dir_all(&sub);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut seg = IndexSegment::create(&sub, 0, 4096, 4096, 1_000, 3).unwrap();
+        let original = IndexEntry::new(10, 1_010, 1);
+        seg.append_entry_with_index_data(&original, Some(&[1, 2, 3]))
+            .unwrap();
+
+        // Real -> real with default bytes preserves the existing region.
+        let old = seg
+            .overwrite_sparse_entry_if_present(&IndexEntry::new(10, 1_020, 2), None)
+            .unwrap();
+        assert_eq!(old, Some(original));
+        assert_eq!(
+            seg.find_entry_with_index_data_cs(10, false).unwrap().1,
+            vec![1, 2, 3]
+        );
+
+        // Real -> real with explicit bytes replaces the whole region.
+        seg.overwrite_sparse_entry_if_present(&IndexEntry::new(10, 1_030, 3), Some(&[4, 5, 6]))
+            .unwrap();
+        assert_eq!(
+            seg.find_entry_with_index_data_cs(10, false).unwrap().1,
+            vec![4, 5, 6]
+        );
+
+        // Wrong explicit length is rejected before touching the slot.
+        assert!(seg
+            .overwrite_sparse_entry_if_present(&IndexEntry::new(10, 1_035, 4), Some(&[9, 9]))
+            .is_err());
+        assert_eq!(
+            seg.find_entry_with_index_data_cs(10, false).unwrap().1,
+            vec![4, 5, 6]
+        );
+
+        // Real -> filler clears the region even when the old bytes were nonzero.
+        seg.overwrite_sparse_entry_if_present(
+            &IndexEntry::new(10, BLOCK_OFFSET_FILLER, IN_BLOCK_OFFSET_FILLER),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            seg.find_entry_with_index_data_cs(10, false).unwrap().1,
+            vec![0, 0, 0]
+        );
+
+        // Filler resurrection through the sparse path starts from zero bytes.
+        seg.overwrite_sparse_entry_if_present(&IndexEntry::new(10, 1_040, 5), None)
+            .unwrap();
+        let (entry, custom) = seg.find_entry_with_index_data_cs(10, false).unwrap();
+        assert_eq!(entry, IndexEntry::new(10, 1_040, 5));
+        assert_eq!(custom, vec![0, 0, 0]);
+    }
+
+    #[test]
+    fn test_sparse_overwrite_if_present_corrupt_slot_miss_and_failure_atomic() {
+        let dir = temp_dir();
+        let sub = dir.join("sparse_overwrite_corrupt_atomic");
+        let _ = std::fs::remove_dir_all(&sub);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut seg = IndexSegment::create(&sub, 0, 4096, 4096, 1_000, 3).unwrap();
+        let original = IndexEntry::new(10, 1_010, 1);
+        seg.append_entry_with_index_data(&original, Some(&[1, 2, 3]))
+            .unwrap();
+        seg.sync().unwrap();
+
+        // A wrong explicit width fails before any lookup/decode and leaves the
+        // complete slot untouched.
+        let stride = seg.entry_stride;
+        let pos = seg.header_size as usize;
+        let before = seg.mmap.as_ref().unwrap()[pos..pos + stride].to_vec();
+        test_hooks::reset_old_slot_decodes();
+        assert!(seg
+            .overwrite_sparse_entry_if_present(&IndexEntry::new(10, 1_020, 2), Some(&[9, 9]))
+            .is_err());
+        assert_eq!(test_hooks::old_slot_decodes(), 0);
+        assert_eq!(&seg.mmap.as_ref().unwrap()[pos..pos + stride], &before[..]);
+        assert_eq!(seg.find_exact(10).unwrap(), original);
+
+        // A slot that fails to decode is treated as a miss, not a rewrite.
+        seg.corrupt_alignment_padding_at(0);
+        let corrupt = seg.mmap.as_ref().unwrap()[pos..pos + stride].to_vec();
+        assert_eq!(
+            seg.overwrite_sparse_entry_if_present(&IndexEntry::new(10, 1_030, 3), None)
+                .unwrap(),
+            None
+        );
+        assert_eq!(&seg.mmap.as_ref().unwrap()[pos..pos + stride], &corrupt[..]);
     }
 
     #[test]

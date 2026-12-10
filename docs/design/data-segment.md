@@ -197,6 +197,8 @@ impl DataSegment {
 
 **append 发布顺序约束**:
 
+正常追加在已定位的最新段中继续写入，不会再次按 offset 查询段注册表。已空闲关闭的段仍按需重开，且只在成功重开时克隆 dirty sink。创建和换段路径保留原有同步、归档与发布顺序。
+
 `DataSegment::append_record` 返回的 `(block_segment_offset, in_block_offset)` 会被 `DataSet` 与当前 `segment.file_offset` 合成为 `block_offset`, 再写入 `TimeIndex`。因此 data segment 侧必须先完成 record payload 和 block/header state 更新, 再让上层发布 index entry。对于新 pending block、追加 pending block、exclusive/single-record block 三类路径, 设计上的可见性顺序都是:
 
 1. 写入 record payload。

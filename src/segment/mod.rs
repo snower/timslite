@@ -25,6 +25,7 @@ pub(crate) mod test_hooks {
     use super::{AtomicUsize, Ordering};
 
     static FIND_OR_OPEN_SEGMENT_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static APPEND_SEGMENT_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
 
     pub(crate) fn reset_find_or_open_segment_calls() {
         FIND_OR_OPEN_SEGMENT_CALLS.store(0, Ordering::SeqCst);
@@ -36,6 +37,18 @@ pub(crate) mod test_hooks {
 
     pub(super) fn record_find_or_open_segment() {
         FIND_OR_OPEN_SEGMENT_CALLS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn reset_append_segment_lookups() {
+        APPEND_SEGMENT_LOOKUPS.store(0, Ordering::SeqCst);
+    }
+
+    pub(crate) fn append_segment_lookups() -> usize {
+        APPEND_SEGMENT_LOOKUPS.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn record_append_segment_lookup() {
+        APPEND_SEGMENT_LOOKUPS.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -274,11 +287,24 @@ impl DataSegmentSet {
                 )));
             }
         };
+        Self::open_entry(entry, file_offset, self.segment_size, &self.dirty_sink)
+    }
+
+    /// Open an occupied entry in place, converting `Closed` to `Open` on demand.
+    ///
+    /// The dirty sink is borrowed and only cloned on a real reopen, matching the
+    /// original lazy-open cost (the sink owns a heap-allocated dataset key).
+    fn open_entry<'a>(
+        entry: &'a mut DataSegmentEntry,
+        file_offset: u64,
+        segment_size: u64,
+        dirty_sink: &Option<SegmentDirtySink>,
+    ) -> Result<&'a mut DS> {
         if let DataSegmentEntry::Closed(meta) = entry {
             let path = meta.path.clone();
             let meta_offset = meta.file_offset;
-            let mut seg = DS::open(&path, meta_offset, self.segment_size)?;
-            seg.set_dirty_sink(self.dirty_sink.clone());
+            let mut seg = DS::open(&path, meta_offset, segment_size)?;
+            seg.set_dirty_sink(dirty_sink.clone());
             *entry = DataSegmentEntry::Open(seg);
         }
         match entry {
@@ -362,66 +388,22 @@ impl DataSegmentSet {
         data: &[u8],
         mut archive_sink: Option<&mut dyn DataSegmentArchiveSink>,
     ) -> Result<(u64, u64, u16)> {
-        // Get current segment for writing
-        let segment_size = self.segment_size;
-        let current_offset = if self.segments.is_empty() {
-            self.next_offset
-        } else {
-            let latest_offset = *self.segments.last_key_value().unwrap().0;
-            let last = self.lazy_open(latest_offset)?;
-            if last.lifecycle == SL::Closed
-                || last.data_wrote_position
-                    + crate::block::BLOCK_HEADER_SIZE
-                    + data::RECORD_OVERHEAD
-                    > segment_size
-            {
-                self.next_offset
-            } else {
-                last.file_offset
-            }
-        };
-
         // Extract config values
         let compress_level = self.compress_level;
-        let compress_type = self.compress_type;
 
-        // Try to open existing segment, or create a new one
-        let seg = match self.lazy_open(current_offset) {
-            Ok(s) => s,
-            Err(_) => {
-                if let Some(DataSegmentEntry::Open(last)) =
-                    self.segments.last_entry().map(|entry| entry.into_mut())
-                {
-                    last.sync()?;
-                }
-                self.archive_before_segment_create(current_offset, &mut archive_sink)?;
-                // Create new segment with initial_size
-                let file_name = format!("{:020}", current_offset);
-                let path = self.base_dir.join(&file_name);
-                let mut new_seg = DataSegment::create_with_compression(
-                    &path,
-                    current_offset,
-                    self.initial_segment_size,
-                    self.segment_size,
-                    compress_level,
-                    compress_type,
-                )?;
-                new_seg.set_dirty_sink(self.dirty_sink.clone());
-                self.segments
-                    .insert(current_offset, DataSegmentEntry::Open(new_seg));
-                self.next_offset += self.segment_size;
-                match self.segments.get_mut(&current_offset) {
-                    Some(DataSegmentEntry::Open(seg)) => seg,
-                    _ => unreachable!(),
-                }
-            }
+        // Resolve the write target. The common append reuses the latest
+        // occupied segment through a single registry lookup; only a tail that
+        // cannot take the write falls through to segment creation.
+        let seg = match self.try_reuse_latest_segment()? {
+            Some(seg) => seg,
+            None => self.create_append_segment(self.next_offset, &mut archive_sink)?,
         };
         if seg.lifecycle == SL::Closed {
             seg.ensure_open(compress_level)?;
         }
 
         // Try append, expanding repeatedly until it fits or max_file_size is hit.
-        let mut written_segment_offset = current_offset;
+        let mut written_segment_offset = seg.file_offset;
         let (block_rel_off, in_block_off) =
             match seg.append_record_expanding(timestamp, data, compress_level) {
                 Ok(result) => result,
@@ -441,7 +423,7 @@ impl DataSegmentSet {
                         self.initial_segment_size,
                         self.segment_size,
                         compress_level,
-                        compress_type,
+                        self.compress_type,
                     )?;
                     new_seg.set_dirty_sink(self.dirty_sink.clone());
                     self.segments
@@ -470,6 +452,69 @@ impl DataSegmentSet {
 
         self.last_used_at = Instant::now();
         Ok((written_segment_offset, block_rel_off, in_block_off))
+    }
+
+    /// Try to reuse the latest occupied segment for a normal write.
+    ///
+    /// The common append path acquires the registry entry exactly once and
+    /// returns the still-open tail. `None` means the tail cannot take the write
+    /// (empty registry, over capacity, or closing) and creation is required.
+    fn try_reuse_latest_segment(&mut self) -> Result<Option<&mut DS>> {
+        let segment_size = self.segment_size;
+
+        #[cfg(test)]
+        test_hooks::record_append_segment_lookup();
+
+        if let Some(entry) = self.segments.last_entry() {
+            let latest_offset = *entry.key();
+            let seg = Self::open_entry(
+                entry.into_mut(),
+                latest_offset,
+                segment_size,
+                &self.dirty_sink,
+            )?;
+            if seg.lifecycle != SL::Closed
+                && seg.data_wrote_position + crate::block::BLOCK_HEADER_SIZE + data::RECORD_OVERHEAD
+                    <= segment_size
+            {
+                return Ok(Some(seg));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Create and register a new tail segment at `current_offset`, syncing the
+    /// previous tail and running the archive sink first.
+    fn create_append_segment(
+        &mut self,
+        current_offset: u64,
+        archive_sink: &mut Option<&mut dyn DataSegmentArchiveSink>,
+    ) -> Result<&mut DS> {
+        if let Some(DataSegmentEntry::Open(last)) =
+            self.segments.last_entry().map(|entry| entry.into_mut())
+        {
+            last.sync()?;
+        }
+        self.archive_before_segment_create(current_offset, archive_sink)?;
+
+        let file_name = format!("{:020}", current_offset);
+        let path = self.base_dir.join(&file_name);
+        let mut new_seg = DataSegment::create_with_compression(
+            &path,
+            current_offset,
+            self.initial_segment_size,
+            self.segment_size,
+            self.compress_level,
+            self.compress_type,
+        )?;
+        new_seg.set_dirty_sink(self.dirty_sink.clone());
+        self.segments
+            .insert(current_offset, DataSegmentEntry::Open(new_seg));
+        self.next_offset += self.segment_size;
+        match self.segments.get_mut(&current_offset) {
+            Some(DataSegmentEntry::Open(seg)) => Ok(seg),
+            _ => unreachable!(),
+        }
     }
 
     fn archive_before_segment_create(
@@ -852,6 +897,41 @@ mod tests {
     }
 
     #[test]
+    fn test_append_after_idle_close_reattaches_dirty_sink() {
+        let dir = temp_dir("dirty_sink_after_reopen");
+        let mut set = DataSegmentSet::new_with_compression(
+            &dir,
+            8192,
+            4096,
+            6,
+            crate::compress::COMPRESS_TYPE_ZSTD,
+        )
+        .unwrap();
+        let dataset = DataSetKey {
+            name: "test".into(),
+            dataset_type: "data".into(),
+        };
+        let queue: Arc<Mutex<std::collections::VecDeque<DataSetFlushTarget>>> =
+            Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        set.set_dirty_sink(Some(SegmentDirtySink::new(dataset.clone(), queue.clone())));
+
+        set.append(100, b"first").unwrap();
+        assert_eq!(queue.lock().unwrap().len(), 1);
+        set.idle_close_all().unwrap();
+
+        // Reopen via append; the borrowed sink must be cloned back onto the
+        // reopened segment so new writes re-enqueue.
+        set.append(200, b"second").unwrap();
+        let queue = queue.lock().unwrap();
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[1].dataset, dataset);
+        assert!(matches!(
+            queue[1].segment,
+            SegmentFlushTarget::Data { file_offset: 0 }
+        ));
+    }
+
+    #[test]
     fn test_data_segment_set_archive_sink_runs_before_new_segment_create() {
         let dir = temp_dir("archive_sink_before_data_create");
         let mut set = DataSegmentSet::new_with_compression(
@@ -1066,6 +1146,112 @@ mod tests {
             let last = set.segments.last_key_value().unwrap().0;
             assert!(*last >= last_seg);
         }
+    }
+
+    #[test]
+    fn test_append_reuses_latest_with_single_registry_lookup() {
+        let dir = temp_dir("append_reuse_single_lookup");
+        let mut set = DataSegmentSet::new_with_compression(
+            &dir,
+            8192,
+            4096,
+            6,
+            crate::compress::COMPRESS_TYPE_ZSTD,
+        )
+        .unwrap();
+
+        let (seg_off, _, _) = set.append(100, b"first").unwrap();
+        assert_eq!(seg_off, 0);
+        assert_eq!(set.total_len(), 1);
+        let next_offset_after_first = set.next_offset;
+        assert_eq!(next_offset_after_first, 8192);
+
+        let mut sink = CaptureArchiveSink::default();
+        test_hooks::reset_append_segment_lookups();
+
+        let (seg_off, _, _) = set
+            .append_with_archive_sink(200, b"second", Some(&mut sink))
+            .unwrap();
+
+        assert_eq!(seg_off, 0);
+        assert_eq!(
+            test_hooks::append_segment_lookups(),
+            1,
+            "hot append must acquire the registry entry exactly once"
+        );
+        assert_eq!(set.total_len(), 1, "hot append must not create a segment");
+        assert_eq!(set.next_offset, next_offset_after_first);
+        assert!(sink.calls.is_empty(), "reuse must not archive");
+    }
+
+    #[test]
+    fn test_append_reuses_idle_closed_latest_after_lazy_reopen() {
+        let dir = temp_dir("append_reuse_idle_closed");
+        let mut set = DataSegmentSet::new_with_compression(
+            &dir,
+            8192,
+            4096,
+            6,
+            crate::compress::COMPRESS_TYPE_ZSTD,
+        )
+        .unwrap();
+
+        set.append(100, b"first").unwrap();
+        set.idle_close_all().unwrap();
+        assert_eq!(set.open_len(), 0);
+        assert_eq!(set.closed_len(), 1);
+        let next_offset_after_first = set.next_offset;
+
+        let mut sink = CaptureArchiveSink::default();
+        test_hooks::reset_append_segment_lookups();
+
+        let (seg_off, _, _) = set
+            .append_with_archive_sink(200, b"second", Some(&mut sink))
+            .unwrap();
+
+        assert_eq!(
+            seg_off, 0,
+            "idle-closed tail must be reopened, not replaced"
+        );
+        assert_eq!(
+            test_hooks::append_segment_lookups(),
+            1,
+            "lazy reopen reuses the tail through a single registry lookup"
+        );
+        assert_eq!(set.total_len(), 1);
+        assert_eq!(set.open_len(), 1);
+        assert_eq!(set.closed_len(), 0);
+        assert_eq!(set.next_offset, next_offset_after_first);
+        assert!(sink.calls.is_empty());
+    }
+
+    #[test]
+    fn test_append_lazy_reopen_failure_propagates_without_new_segment() {
+        let dir = temp_dir("append_lazy_reopen_failure");
+        let mut set = DataSegmentSet::new_with_compression(
+            &dir,
+            8192,
+            4096,
+            6,
+            crate::compress::COMPRESS_TYPE_ZSTD,
+        )
+        .unwrap();
+
+        set.append(100, b"first").unwrap();
+        set.idle_close_all().unwrap();
+        let next_offset_after_first = set.next_offset;
+
+        let path = set.base_dir.join(format!("{:020}", 0));
+        fs::remove_file(&path).unwrap();
+
+        let result = set.append(200, b"second");
+
+        assert!(
+            result.is_err(),
+            "lazy reopen failure must propagate to the caller"
+        );
+        assert_eq!(set.total_len(), 1, "must not silently create a new segment");
+        assert_eq!(set.next_offset, next_offset_after_first);
     }
 
     #[test]

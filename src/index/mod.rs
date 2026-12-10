@@ -28,6 +28,26 @@ use crate::config::index_entry_stride;
 use crate::error::{Result, TmslError};
 use crate::header::INDEX_HEADER_SIZE;
 
+/// Deterministic sparse bound-search instrumentation used by cursor tests.
+#[cfg(test)]
+mod test_hooks {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static INDEX_BOUND_SEARCHES: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn reset_index_bound_searches() {
+        INDEX_BOUND_SEARCHES.store(0, Ordering::SeqCst);
+    }
+
+    pub(super) fn index_bound_searches() -> usize {
+        INDEX_BOUND_SEARCHES.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn record_index_bound_search() {
+        INDEX_BOUND_SEARCHES.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 pub(crate) enum IndexSegmentEntryState {
     Open(IndexSegment),
     Closed(IndexSegmentMeta),
@@ -161,6 +181,18 @@ impl TimeIndex {
 
     fn cursor_slot_matches(seg: &IndexSegment, cursor: &IndexEntryPosition) -> bool {
         seg.read_timestamp_at_index(cursor.entry_index) == Some(cursor.timestamp)
+    }
+
+    fn lower_bound_cs_probed(seg: &IndexSegment, target_ts: i64, index_continuous: bool) -> usize {
+        #[cfg(test)]
+        test_hooks::record_index_bound_search();
+        seg.lower_bound_cs(target_ts, index_continuous)
+    }
+
+    fn upper_bound_cs_probed(seg: &IndexSegment, target_ts: i64, index_continuous: bool) -> usize {
+        #[cfg(test)]
+        test_hooks::record_index_bound_search();
+        seg.upper_bound_cs(target_ts, index_continuous)
     }
 
     fn segment_timestamp_range(entry: &IndexSegmentEntryState) -> Option<(i64, i64)> {
@@ -928,15 +960,8 @@ impl TimeIndex {
         let entry = IndexEntry::new(timestamp, new_block_offset, new_in_block_offset);
         let candidate = self.segment_start_candidate_for_ts(timestamp);
         if let Some(start) = candidate {
-            let found = {
-                let seg = self.open_index_segment(start)?;
-                seg.find_entry_index_and_entry_cs(timestamp, false, None)
-            };
-            if let Some((entry_index, old_entry)) = found {
-                if old_entry != entry || index_data.is_some() {
-                    let seg = self.open_index_segment(start)?;
-                    seg.overwrite_entry_with_index_data(entry_index, &entry, index_data)?;
-                }
+            let seg = self.open_index_segment(start)?;
+            if let Some(old_entry) = seg.overwrite_sparse_entry_if_present(&entry, index_data)? {
                 return Ok(Some(old_entry));
             }
         }
@@ -1549,13 +1574,34 @@ impl TimeIndex {
                 continue;
             }
 
-            let after_cursor_index = position
+            let start_index = match position
                 .as_ref()
                 .filter(|position| position.segment_start_timestamp == segment_start_timestamp)
-                .and_then(|position| position.entry_index.checked_add(1));
-            let lower_bound = seg.lower_bound_cs(start_ts, ic);
-            let start_index =
-                after_cursor_index.map_or(lower_bound, |index| index.max(lower_bound));
+            {
+                None => Self::lower_bound_cs_probed(seg, start_ts, ic),
+                Some(position) => match position.entry_index.checked_add(1) {
+                    None => Self::lower_bound_cs_probed(seg, start_ts, ic),
+                    Some(next_index) if next_index >= seg.wrote_count => {
+                        // The cursor was this segment's last slot; nothing follows it.
+                        key = self.next_segment_key_after(segment_start_timestamp);
+                        continue;
+                    }
+                    Some(next_index)
+                        if !ic
+                            && seg
+                                .read_timestamp_at_index(next_index)
+                                .is_some_and(|timestamp| timestamp >= start_ts) =>
+                    {
+                        // Sparse ordering plus a checked adjacent timestamp proves
+                        // the lower bound sits at or before the cursor's successor.
+                        next_index
+                    }
+                    Some(next_index) => {
+                        let lower_bound = Self::lower_bound_cs_probed(seg, start_ts, ic);
+                        next_index.max(lower_bound)
+                    }
+                },
+            };
 
             for entry_index in start_index..seg.wrote_count {
                 let entry = seg.read_entry_at_index(entry_index)?;
@@ -1628,18 +1674,34 @@ impl TimeIndex {
                 continue;
             }
 
-            let before_cursor_index = position
+            let same_segment_position = position
                 .as_ref()
-                .filter(|position| position.segment_start_timestamp == segment_start_timestamp)
-                .and_then(|position| position.entry_index.checked_sub(1));
-            let lower_bound = seg.lower_bound_cs(start_ts, ic);
-            let upper_bound = seg.upper_bound_cs(end_ts, ic);
-            if lower_bound >= upper_bound {
-                key = self.previous_segment_key_before(segment_start_timestamp);
-                continue;
-            }
-            let last_index =
-                before_cursor_index.map_or(upper_bound - 1, |index| index.min(upper_bound - 1));
+                .filter(|position| position.segment_start_timestamp == segment_start_timestamp);
+            let before_cursor_index =
+                same_segment_position.and_then(|position| position.entry_index.checked_sub(1));
+            let lower_bound = Self::lower_bound_cs_probed(seg, start_ts, ic);
+            let adjacent_upper_index = if ic {
+                None
+            } else {
+                // The lower-bound cutoff above already fences off stale or
+                // corrupt slots below the range, so an in-range successor can
+                // replace the redundant upper-bound search.
+                before_cursor_index.filter(|index| {
+                    seg.read_timestamp_at_index(*index)
+                        .is_some_and(|timestamp| timestamp <= end_ts)
+                })
+            };
+            let last_index = match adjacent_upper_index {
+                Some(index) => index,
+                None => {
+                    let upper_bound = Self::upper_bound_cs_probed(seg, end_ts, ic);
+                    if lower_bound >= upper_bound {
+                        key = self.previous_segment_key_before(segment_start_timestamp);
+                        continue;
+                    }
+                    before_cursor_index.map_or(upper_bound - 1, |index| index.min(upper_bound - 1))
+                }
+            };
             if last_index < lower_bound {
                 key = self.previous_segment_key_before(segment_start_timestamp);
                 continue;
@@ -1733,14 +1795,12 @@ impl TimeIndex {
                 continue;
             }
 
-            let lower_bound = seg.lower_bound_cs(scan_start, ic);
             let start_index = match position
                 .as_ref()
                 .filter(|position| position.segment_start_timestamp == segment_start_timestamp)
             {
-                None => lower_bound,
+                None => Self::lower_bound_cs_probed(seg, scan_start, ic),
                 Some(position) => match position.entry_index.checked_add(1) {
-                    Some(index) => index.max(lower_bound),
                     None => {
                         // A cursor at the last representable slot cannot advance
                         // inside this segment; continue with the next segment
@@ -1748,11 +1808,29 @@ impl TimeIndex {
                         key = self.next_segment_key_after(segment_start_timestamp);
                         continue;
                     }
+                    Some(next_index) if next_index >= seg.wrote_count => {
+                        key = self.next_segment_key_after(segment_start_timestamp);
+                        continue;
+                    }
+                    Some(next_index)
+                        if !ic
+                            && seg
+                                .read_timestamp_at_index(next_index)
+                                .is_some_and(|timestamp| timestamp >= scan_start) =>
+                    {
+                        // Sparse ordering plus a checked adjacent timestamp proves
+                        // the lower bound sits at or before the cursor's successor.
+                        next_index
+                    }
+                    Some(next_index) => {
+                        let lower_bound = Self::lower_bound_cs_probed(seg, scan_start, ic);
+                        next_index.max(lower_bound)
+                    }
                 },
             };
 
             for entry_index in start_index..seg.wrote_count {
-                let entry = seg.read_entry_at_index(entry_index)?;
+                let (entry, index_data) = seg.read_entry_and_index_data_at(entry_index)?;
                 if entry.timestamp < scan_start {
                     continue;
                 }
@@ -1762,7 +1840,7 @@ impl TimeIndex {
                 if entry.is_filler() {
                     continue;
                 }
-                if !seg.matches_index_data_at(entry_index, entry.timestamp, filter)? {
+                if !filter.matches(entry.timestamp, index_data) {
                     continue;
                 }
                 return Ok(Some((
@@ -1847,27 +1925,46 @@ impl TimeIndex {
                 continue;
             }
 
-            let lower_bound = seg.lower_bound_cs(start_ts, ic);
-            let upper_bound = seg.upper_bound_cs(scan_end, ic);
-            if lower_bound >= upper_bound {
-                key = self.previous_segment_key_before(segment_start_timestamp);
-                continue;
-            }
-            let last_index = match position
+            let lower_bound = Self::lower_bound_cs_probed(seg, start_ts, ic);
+            let same_segment_position = position
                 .as_ref()
-                .filter(|position| position.segment_start_timestamp == segment_start_timestamp)
-            {
-                None => upper_bound - 1,
-                Some(position) => match position.entry_index.checked_sub(1) {
-                    Some(index) => index.min(upper_bound - 1),
-                    None => {
-                        // The cursor was the first slot of this segment: there is
-                        // nothing left behind it here, so move to the prior segment
-                        // instead of restarting this segment at its tail.
+                .filter(|position| position.segment_start_timestamp == segment_start_timestamp);
+            let before_cursor_index =
+                same_segment_position.and_then(|position| position.entry_index.checked_sub(1));
+            let adjacent_upper_index = if ic {
+                None
+            } else {
+                // The lower-bound cutoff above already fences off stale or
+                // corrupt slots below the range, so an in-range successor can
+                // replace the redundant upper-bound search.
+                before_cursor_index.filter(|index| {
+                    seg.read_timestamp_at_index(*index)
+                        .is_some_and(|timestamp| timestamp <= scan_end)
+                })
+            };
+            let last_index = match adjacent_upper_index {
+                Some(index) => index,
+                None => {
+                    let upper_bound = Self::upper_bound_cs_probed(seg, scan_end, ic);
+                    if lower_bound >= upper_bound {
                         key = self.previous_segment_key_before(segment_start_timestamp);
                         continue;
                     }
-                },
+                    match same_segment_position {
+                        None => upper_bound - 1,
+                        Some(position) => match position.entry_index.checked_sub(1) {
+                            Some(index) => index.min(upper_bound - 1),
+                            None => {
+                                // The cursor was the first slot of this segment:
+                                // there is nothing left behind it here, so move to
+                                // the prior segment instead of restarting this
+                                // segment at its tail.
+                                key = self.previous_segment_key_before(segment_start_timestamp);
+                                continue;
+                            }
+                        },
+                    }
+                }
             };
             if last_index < lower_bound {
                 key = self.previous_segment_key_before(segment_start_timestamp);
@@ -1875,7 +1972,7 @@ impl TimeIndex {
             }
 
             for entry_index in (lower_bound..=last_index).rev() {
-                let entry = seg.read_entry_at_index(entry_index)?;
+                let (entry, index_data) = seg.read_entry_and_index_data_at(entry_index)?;
                 if entry.timestamp > scan_end {
                     continue;
                 }
@@ -1885,7 +1982,7 @@ impl TimeIndex {
                 if entry.is_filler() {
                     continue;
                 }
-                if !seg.matches_index_data_at(entry_index, entry.timestamp, filter)? {
+                if !filter.matches(entry.timestamp, index_data) {
                     continue;
                 }
                 return Ok(Some((
@@ -3101,6 +3198,59 @@ mod tests {
     }
 
     #[test]
+    fn test_sparse_upsert_existing_reuses_one_segment_borrow() {
+        let sub = fresh_subdir("sparse_upsert_single_borrow");
+        let size = index_data_segment_capacity_size(6, 3);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 3).unwrap();
+        idx.add_entry_with_index_data_and_archived_range_sink(
+            100,
+            1_000,
+            0,
+            Some(&[1, 2, 3]),
+            None,
+        )
+        .unwrap();
+        idx.add_entry_with_index_data_and_archived_range_sink(
+            200,
+            2_000,
+            0,
+            Some(&[4, 5, 6]),
+            None,
+        )
+        .unwrap();
+
+        // An exact overwrite opens the candidate segment once for both the
+        // lookup and the write.
+        idx.cursor_lookups = 0;
+        let old = idx
+            .upsert_sparse_entry_with_index_data(100, 1_500, 4, Some(&[7, 8, 9]), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(old, IndexEntry::new(100, 1_000, 0));
+        assert_eq!(
+            idx.cursor_lookups, 1,
+            "existing sparse overwrite must not open the segment twice"
+        );
+        let (current, custom) = idx.find_entry_with_index_data(100).unwrap().unwrap();
+        assert_eq!(current, IndexEntry::new(100, 1_500, 4));
+        assert_eq!(custom, vec![7, 8, 9]);
+
+        // A repeated identical timestamp with default custom bytes is a no-op
+        // and still uses a single segment borrow.
+        idx.cursor_lookups = 0;
+        let old = idx
+            .upsert_sparse_entry_with_index_data(100, 1_500, 4, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(old, IndexEntry::new(100, 1_500, 4));
+        assert_eq!(idx.cursor_lookups, 1);
+        assert_eq!(
+            idx.find_entry_with_index_data(100).unwrap().unwrap().1,
+            vec![7, 8, 9]
+        );
+    }
+
+    #[test]
     fn test_sparse_backfill_grows_full_segment_in_place() {
         let sub = fresh_subdir("sparse_backfill_growth");
         let capacity = 4;
@@ -3519,6 +3669,196 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_sparse_cursor_forward_advance_skips_repeated_bound_search() {
+        let sub = fresh_subdir("sparse_cursor_forward_bound_search");
+        let size = segment_capacity_size(8);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [50, 100, 200, 300] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+
+        let (position, entry) = idx
+            .next_query_entry_at_or_after(100, 400, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.timestamp, 100);
+
+        super::test_hooks::reset_index_bound_searches();
+        let (_, found) = idx
+            .next_query_entry_at_or_after(101, 400, Some(position))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.timestamp, 200);
+        assert_eq!(
+            super::test_hooks::index_bound_searches(),
+            0,
+            "a valid same-segment forward cursor must not repeat the sparse lower-bound search"
+        );
+    }
+
+    #[test]
+    fn test_sparse_cursor_reverse_advance_skips_repeated_bound_search() {
+        let sub = fresh_subdir("sparse_cursor_reverse_bound_search");
+        let size = segment_capacity_size(8);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [50, 100, 200, 300] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+
+        let (position, entry) = idx
+            .next_query_entry_at_or_before(0, 300, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.timestamp, 300);
+
+        super::test_hooks::reset_index_bound_searches();
+        let (_, found) = idx
+            .next_query_entry_at_or_before(0, 299, Some(position))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.timestamp, 200);
+        assert_eq!(
+            super::test_hooks::index_bound_searches(),
+            1,
+            "reverse advance must keep the lower-bound cutoff but skip the redundant upper-bound search"
+        );
+    }
+
+    #[test]
+    fn test_sparse_cursor_shifted_bounds_still_seek() {
+        let sub = fresh_subdir("sparse_cursor_shifted_bounds");
+        let size = segment_capacity_size(8);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [50, 100, 200, 300] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+
+        let (forward_position, _) = idx
+            .next_query_entry_at_or_after(100, 400, None)
+            .unwrap()
+            .unwrap();
+        super::test_hooks::reset_index_bound_searches();
+        let (_, found) = idx
+            .next_query_entry_at_or_after(250, 400, Some(forward_position))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.timestamp, 300);
+        assert_eq!(
+            super::test_hooks::index_bound_searches(),
+            1,
+            "an adjacent slot below the shifted start bound must fall back to the lower-bound search"
+        );
+
+        let (reverse_position, _) = idx
+            .next_query_entry_at_or_before(0, 300, None)
+            .unwrap()
+            .unwrap();
+        super::test_hooks::reset_index_bound_searches();
+        let (_, found) = idx
+            .next_query_entry_at_or_before(0, 199, Some(reverse_position))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.timestamp, 100);
+        assert_eq!(
+            super::test_hooks::index_bound_searches(),
+            2,
+            "an adjacent slot above the shifted end bound must fall back to both bound searches"
+        );
+    }
+
+    #[test]
+    fn test_sparse_cursor_advance_at_segment_edges() {
+        let sub = fresh_subdir("sparse_cursor_segment_edges");
+        let size = segment_capacity_size(2);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [100, 101, 200, 201] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+
+        // Last slot of a segment advances into the next segment without a
+        // redundant lower-bound search in the exhausted segment.
+        let (forward_position, entry) = idx
+            .next_query_entry_at_or_after(101, 300, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.timestamp, 101);
+        super::test_hooks::reset_index_bound_searches();
+        let (_, found) = idx
+            .next_query_entry_at_or_after(102, 300, Some(forward_position))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.timestamp, 200);
+        assert_eq!(
+            super::test_hooks::index_bound_searches(),
+            1,
+            "only the next segment needs a lower-bound search"
+        );
+
+        // Reverse from the first slot of a segment crosses to the previous
+        // segment; the caller's exclusive end keeps the exhausted segment from
+        // being rescanned.
+        let (reverse_position, entry) = idx
+            .next_query_entry_at_or_before(0, 200, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.timestamp, 200);
+        let (_, found) = idx
+            .next_query_entry_at_or_before(0, 199, Some(reverse_position))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.timestamp, 101);
+    }
+
+    #[test]
+    fn test_sparse_cursor_scan_handles_i64_extremes() {
+        let sub = fresh_subdir("sparse_cursor_i64_extremes");
+        let size = segment_capacity_size(8);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for (offset, ts) in [
+            (10u64, i64::MIN),
+            (20, i64::MIN + 1),
+            (30, i64::MAX - 1),
+            (40, i64::MAX),
+        ] {
+            idx.add_entry(ts, offset, 0).unwrap();
+        }
+        let expected = vec![i64::MIN, i64::MIN + 1, i64::MAX - 1, i64::MAX];
+
+        let mut forward = Vec::new();
+        let mut cursor = None;
+        let mut next_ts = i64::MIN;
+        while let Some((position, entry)) = idx
+            .next_query_entry_at_or_after(next_ts, i64::MAX, cursor)
+            .unwrap()
+        {
+            forward.push(entry.timestamp);
+            cursor = Some(position);
+            next_ts = match entry.timestamp.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        assert_eq!(forward, expected);
+
+        let mut reverse = Vec::new();
+        let mut cursor = None;
+        let mut end_ts = i64::MAX;
+        while let Some((position, entry)) = idx
+            .next_query_entry_at_or_before(i64::MIN, end_ts, cursor)
+            .unwrap()
+        {
+            reverse.push(entry.timestamp);
+            cursor = Some(position);
+            end_ts = match entry.timestamp.checked_sub(1) {
+                Some(previous) => previous,
+                None => break,
+            };
+        }
+        let expected_reverse: Vec<i64> = expected.into_iter().rev().collect();
+        assert_eq!(reverse, expected_reverse);
+    }
+
     fn compiled_u8_eq(value: u64) -> CompiledIndexFilter {
         let filter: crate::IndexFilter =
             vec![("<B0".to_string(), crate::IndexFilterValue::U64(value))];
@@ -3635,6 +3975,57 @@ mod tests {
             collect_filtered_reverse(&mut idx, 100, 102, &filter),
             vec![102, 100]
         );
+    }
+
+    #[test]
+    fn test_index_filtered_in_range_malformed_padding_surfaces_error() {
+        let sub = fresh_subdir("filtered_malformed_padding");
+        let size = index_data_segment_capacity_size(8, 1);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
+        for timestamp in [100, 101, 102] {
+            add_u8_index_data_entry(&mut idx, timestamp, 0);
+        }
+        // Corrupt the alignment padding of an in-range slot. A filtered scan
+        // that reaches it must decode the slot and report the malformed entry
+        // instead of silently skipping it.
+        match idx.index_segments.get_mut(&100).unwrap() {
+            IndexSegmentEntryState::Open(seg) => seg.corrupt_alignment_padding_at(0),
+            IndexSegmentEntryState::Closed(_) => panic!("expected open segment"),
+        }
+
+        let filter = compiled_u8_eq(9);
+        let err = idx
+            .next_filtered_query_entry_at_or_after(100, 102, None, &filter)
+            .unwrap_err();
+        assert!(format!("{err}").contains("padding"), "err: {err}");
+        let err = idx
+            .next_filtered_query_entry_at_or_before(100, 102, None, &filter)
+            .unwrap_err();
+        assert!(format!("{err}").contains("padding"), "err: {err}");
+    }
+
+    #[test]
+    fn test_index_filtered_reverse_ignores_corrupt_predecessor_below_start() {
+        let sub = fresh_subdir("filtered_reverse_corrupt_below_start");
+        let size = index_data_segment_capacity_size(8, 1);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
+        for (timestamp, value) in [(50, 0u8), (100, 0), (200, 0), (300, 1)] {
+            add_u8_index_data_entry(&mut idx, timestamp, value);
+        }
+
+        // Slot 0 (ts 50) is below the reverse scan's start bound and must never
+        // be decoded, so corrupt padding there cannot affect a scan from 100.
+        match idx.index_segments.get_mut(&50).unwrap() {
+            IndexSegmentEntryState::Open(seg) => seg.corrupt_alignment_padding_at(0),
+            IndexSegmentEntryState::Closed(_) => panic!("expected open segment"),
+        }
+        let filter = compiled_u8_eq(1);
+        let (position, entry) = idx
+            .next_filtered_query_entry_at_or_before(100, 300, None, &filter)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.timestamp, 300);
+        assert_eq!(position.timestamp, 300);
     }
 
     #[test]
