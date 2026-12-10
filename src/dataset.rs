@@ -1405,37 +1405,39 @@ impl DataSetInner {
         }
 
         // Normal write: timestamp > latest
+        self.write_forward(timestamp, data, index_data)
+    }
+
+    /// Shared forward-write path for `write` and forward `append`.
+    ///
+    /// Callers have already validated the record length, retention, and
+    /// timestamp ordering; this only appends the payload and publishes the
+    /// index entry. The two indexing modes differ solely in how the index
+    /// entry is materialized.
+    fn write_forward(
+        &mut self,
+        timestamp: i64,
+        data: &[u8],
+        index_data: Option<&[u8]>,
+    ) -> Result<WriteOutcome> {
+        let (seg_offset, block_rel_offset, in_block_offset) =
+            self.segments.append_with_archive_sink(
+                timestamp,
+                data,
+                Some(&mut self.dataset_state as &mut dyn DataSegmentArchiveSink),
+            )?;
+        let block_offset = seg_offset + block_rel_offset;
+        let sink = Some(&mut self.dataset_state as &mut dyn ArchivedIndexTimestampRangeSink);
         if self.config.index_continuous == 0 {
-            let (seg_offset, block_rel_offset, in_block_offset) =
-                self.segments.append_with_archive_sink(
-                    timestamp,
-                    data,
-                    Some(&mut self.dataset_state as &mut dyn DataSegmentArchiveSink),
-                )?;
-            let block_offset = seg_offset + block_rel_offset;
             self.time_index
                 .add_entry_with_index_data_and_archived_range_sink(
                     timestamp,
                     block_offset,
                     in_block_offset,
                     index_data,
-                    Some(&mut self.dataset_state as &mut dyn ArchivedIndexTimestampRangeSink),
+                    sink,
                 )?;
-            self.latest_written_timestamp = Some(timestamp);
-            self.last_used_at = Instant::now();
-            self.notify_queue();
-            Ok(WriteOutcome {
-                index_entry: IndexEntry::new(timestamp, block_offset, in_block_offset),
-                branch: WriteBranch::Normal,
-            })
         } else {
-            let (seg_offset, block_rel_offset, in_block_offset) =
-                self.segments.append_with_archive_sink(
-                    timestamp,
-                    data,
-                    Some(&mut self.dataset_state as &mut dyn DataSegmentArchiveSink),
-                )?;
-            let block_offset = seg_offset + block_rel_offset;
             self.time_index
                 .add_sparse_continuous_entry_with_index_data_and_archived_range_sink(
                     self.latest_written_timestamp,
@@ -1443,16 +1445,16 @@ impl DataSetInner {
                     block_offset,
                     in_block_offset,
                     index_data,
-                    Some(&mut self.dataset_state as &mut dyn ArchivedIndexTimestampRangeSink),
+                    sink,
                 )?;
-            self.latest_written_timestamp = Some(timestamp);
-            self.last_used_at = Instant::now();
-            self.notify_queue();
-            Ok(WriteOutcome {
-                index_entry: IndexEntry::new(timestamp, block_offset, in_block_offset),
-                branch: WriteBranch::Normal,
-            })
         }
+        self.latest_written_timestamp = Some(timestamp);
+        self.last_used_at = Instant::now();
+        self.notify_queue();
+        Ok(WriteOutcome {
+            index_entry: IndexEntry::new(timestamp, block_offset, in_block_offset),
+            branch: WriteBranch::Normal,
+        })
     }
 
     pub fn append(&mut self, timestamp: i64, data: &[u8]) -> Result<()> {
@@ -1509,7 +1511,7 @@ impl DataSetInner {
         timestamp: i64,
         data: &[u8],
         index_data: Option<&[u8]>,
-        cache: Option<&BlockCache>,
+        _cache: Option<&BlockCache>,
     ) -> Result<Option<AppendOutcome>> {
         validate_record_data_len(data.len())?;
         self.ensure_not_expired(timestamp)?;
@@ -1528,8 +1530,7 @@ impl DataSetInner {
             .latest_written_timestamp
             .is_none_or(|latest| timestamp > latest)
         {
-            let outcome =
-                self.write_with_cache_outcome_inner(timestamp, data, index_data, cache)?;
+            let outcome = self.write_forward(timestamp, data, index_data)?;
             return Ok(Some(AppendOutcome {
                 index_entry: outcome.index_entry,
                 data_offset: 0,
@@ -1537,27 +1538,25 @@ impl DataSetInner {
             }));
         }
 
-        let entry = self.time_index.find_entry(timestamp)?.ok_or_else(|| {
-            TmslError::NotFound(format!("no index entry for append timestamp {}", timestamp))
-        })?;
-        if entry.block_offset == BLOCK_OFFSET_FILLER {
-            return Err(TmslError::NotFound(format!(
-                "latest index entry at timestamp {} is deleted",
-                timestamp
-            )));
-        }
+        let data_len = data_len_u32(data.len())?;
 
-        // Prepare the custom-region replacement before appending payload bytes.
-        // The guard holds the exclusive index borrow, so commit only after the
-        // append succeeds.
-        let prepared = match index_data {
+        // Explicit nonempty custom bytes use one slot lookup: the prepared
+        // guard carries the real old entry, so no preceding `find_entry` is
+        // needed. Plain/zero-sized paths keep the ordinary lookup.
+        let (entry, prepared) = match index_data {
             Some(bytes) if !bytes.is_empty() => {
                 match self
                     .time_index
                     .prepare_index_data_update(timestamp, Some(bytes))?
                 {
-                    PreparedIndexDataUpdate::Real(guard) => Some(guard),
-                    PreparedIndexDataUpdate::Filler | PreparedIndexDataUpdate::Missing => {
+                    PreparedIndexDataUpdate::Real(guard) => (guard.old_entry(), Some(guard)),
+                    PreparedIndexDataUpdate::Filler => {
+                        return Err(TmslError::NotFound(format!(
+                            "latest index entry at timestamp {} is deleted",
+                            timestamp
+                        )));
+                    }
+                    PreparedIndexDataUpdate::Missing => {
                         return Err(TmslError::NotFound(format!(
                             "no index entry for append timestamp {}",
                             timestamp
@@ -1565,10 +1564,22 @@ impl DataSetInner {
                     }
                 }
             }
-            _ => None,
+            _ => {
+                let entry = self.time_index.find_entry(timestamp)?.ok_or_else(|| {
+                    TmslError::NotFound(format!(
+                        "no index entry for append timestamp {}",
+                        timestamp
+                    ))
+                })?;
+                if entry.block_offset == BLOCK_OFFSET_FILLER {
+                    return Err(TmslError::NotFound(format!(
+                        "latest index entry at timestamp {} is deleted",
+                        timestamp
+                    )));
+                }
+                (entry, None)
+            }
         };
-
-        let data_len = data_len_u32(data.len())?;
 
         let actual_offset =
             self.segments
@@ -1676,49 +1687,69 @@ impl DataSetInner {
         index_data: Option<&[u8]>,
         cache: Option<&BlockCache>,
     ) -> Result<WriteOutcome> {
-        match self.time_index.find_entry(timestamp)? {
-            Some(entry) => {
-                // Prepare the custom-region replacement before payload mutation.
-                // Only explicit callers touch the index here; ordinary writes
-                // keep the existing bytes and skip the preparation cost.
-                let prepared = match index_data {
-                    Some(bytes) if !bytes.is_empty() => Some(
-                        self.time_index
-                            .prepare_index_data_update(timestamp, Some(bytes))?,
+        // Explicit nonempty custom bytes use one slot lookup: the prepared
+        // guard carries the real old entry, so a preceding `find_entry` would
+        // repeat the search. Plain/zero-sized paths keep the ordinary lookup.
+        let (entry, prepared) = match index_data {
+            Some(bytes) if !bytes.is_empty() => {
+                match self
+                    .time_index
+                    .prepare_index_data_update(timestamp, Some(bytes))?
+                {
+                    PreparedIndexDataUpdate::Real(guard) => (
+                        guard.old_entry(),
+                        Some(PreparedIndexDataUpdate::Real(guard)),
                     ),
-                    _ => None,
-                };
-                match self.segments.overwrite_in_last_block(
-                    entry.block_offset,
-                    entry.in_block_offset,
-                    timestamp,
-                    data,
-                ) {
-                    Ok(()) => {
-                        if let Some(PreparedIndexDataUpdate::Real(guard)) = prepared {
-                            guard.commit();
-                        }
-                        // latest_written_timestamp unchanged.
-                        self.invalidate_cache_for_entry(&entry, cache);
-                        self.last_used_at = Instant::now();
-                        Ok(WriteOutcome {
-                            index_entry: entry,
-                            branch: WriteBranch::Correction,
-                        })
+                    PreparedIndexDataUpdate::Filler => {
+                        // A deleted slot has no in-place record; the correction
+                        // falls back to the out-of-order path.
+                        return self.out_of_order_write_with_index_data(
+                            timestamp, data, index_data, cache,
+                        );
                     }
-                    Err(_) => {
-                        // Target block cannot be modified in place (sealed/compressed or
-                        // not the last block/record); drop the prepared guard before the
-                        // out-of-order fallback, which updates the index itself.
-                        drop(prepared);
-                        self.out_of_order_write_with_index_data(timestamp, data, index_data, cache)
+                    PreparedIndexDataUpdate::Missing => {
+                        return Err(TmslError::NotFound(format!(
+                            "no index entry for correction timestamp {}",
+                            timestamp
+                        )));
                     }
                 }
             }
-            None => Err(TmslError::NotFound(format!(
-                "no index entry for correction timestamp {}",
-                timestamp
-            ))),
+            _ => {
+                let entry = self.time_index.find_entry(timestamp)?.ok_or_else(|| {
+                    TmslError::NotFound(format!(
+                        "no index entry for correction timestamp {}",
+                        timestamp
+                    ))
+                })?;
+                (entry, None)
+            }
+        };
+
+        match self.segments.overwrite_in_last_block(
+            entry.block_offset,
+            entry.in_block_offset,
+            timestamp,
+            data,
+        ) {
+            Ok(()) => {
+                if let Some(PreparedIndexDataUpdate::Real(guard)) = prepared {
+                    guard.commit();
+                }
+                // latest_written_timestamp unchanged.
+                self.invalidate_cache_for_entry(&entry, cache);
+                self.last_used_at = Instant::now();
+                Ok(WriteOutcome {
+                    index_entry: entry,
+                    branch: WriteBranch::Correction,
+                })
+            }
+            Err(_) => {
+                // Target block cannot be modified in place (sealed/compressed or
+                // not the last block/record). The prepared guard borrow ends here
+                // (non-Drop), so the out-of-order fallback can update the index.
+                self.out_of_order_write_with_index_data(timestamp, data, index_data, cache)
+            }
         }
     }
 
@@ -1824,14 +1855,14 @@ impl DataSetInner {
             block_offset: entry.block_offset,
             in_block_offset: entry.in_block_offset,
         };
+        // `read_at_index` validates the record timestamp against `entry`.
         let (ts, data) = self.segments.read_at_index(&re, cache)?;
-        Self::ensure_entry_record_timestamp(&entry, ts)?;
         self.last_used_at = Instant::now();
         Ok(Some((ts, data)))
     }
 
-    /// Guard every read path: the record header timestamp must match the index
-    /// entry used to locate it.
+    /// Guard hot-cache read paths: the record header timestamp must match the
+    /// index entry used to locate it.
     fn ensure_entry_record_timestamp(entry: &IndexEntry, timestamp: i64) -> Result<()> {
         if entry.timestamp != timestamp {
             return Err(TmslError::InvalidData(format!(
@@ -1864,20 +1895,19 @@ impl DataSetInner {
         if self.is_timestamp_expired(timestamp)? {
             return Ok(None);
         }
-        let Some((entry, index_data)) = self.time_index.find_entry_with_index_data(timestamp)?
+        let Some((entry, index_data)) = self
+            .time_index
+            .find_visible_entry_with_index_data(timestamp)?
         else {
             return Ok(None);
         };
-        if entry.block_offset == BLOCK_OFFSET_FILLER {
-            return Ok(None);
-        }
         let re = ReadIndexEntry {
             timestamp: entry.timestamp,
             block_offset: entry.block_offset,
             in_block_offset: entry.in_block_offset,
         };
+        // `read_at_index` validates the record timestamp against `entry`.
         let (ts, data) = self.segments.read_at_index(&re, cache.as_deref())?;
-        Self::ensure_entry_record_timestamp(&entry, ts)?;
         self.last_used_at = Instant::now();
         Ok(Some((ts, data, index_data)))
     }
@@ -1950,8 +1980,8 @@ impl DataSetInner {
             in_block_offset: entry.in_block_offset,
         };
         let cache = self.scoped_block_cache();
+        // `read_at_index` validates the record timestamp against `entry`.
         let (ts, data) = self.segments.read_at_index(&re, cache.as_deref())?;
-        Self::ensure_entry_record_timestamp(&entry, ts)?;
         self.last_used_at = Instant::now();
         Ok(Some((ts, data)))
     }
@@ -2656,8 +2686,8 @@ impl DataSetInner {
             block_offset: entry.block_offset,
             in_block_offset: entry.in_block_offset,
         };
+        // `read_at_index` validates the record timestamp against `entry`.
         let (timestamp, data) = self.segments.read_at_index(&re, cache)?;
-        Self::ensure_entry_record_timestamp(entry, timestamp)?;
         Ok((timestamp, data))
     }
 
@@ -6337,6 +6367,32 @@ mod tests {
         let (_, data, custom) = ds.read_with_index_data(200).unwrap().unwrap();
         assert_eq!(data, b"reinserted");
         assert_eq!(custom, vec![3, 3, 3]);
+    }
+
+    #[test]
+    fn test_point_reads_reject_record_timestamp_mismatch() {
+        let (_id, _dir, mut ds) = create_with_index_data_size("point_read_ts_mismatch", 3, 0);
+        ds.write_with_index_data(100, b"payload", &[1, 2, 3])
+            .unwrap();
+        let entry = ds.time_index.find_entry(100).unwrap().unwrap();
+
+        // Forge a visible index entry that resolves to the ts=100 record while
+        // claiming timestamp 101. `record_at` must reject the mismatch on every
+        // point-read path, including the index-data lookup.
+        ds.time_index
+            .add_entry(101, entry.block_offset, entry.in_block_offset)
+            .unwrap();
+
+        assert!(ds.read(100).unwrap().is_some());
+        assert!(matches!(ds.read(101), Err(TmslError::InvalidData(_))));
+        assert!(matches!(
+            ds.read_with_index_data(101),
+            Err(TmslError::InvalidData(_))
+        ));
+        assert!(matches!(
+            ds.read_length(101),
+            Err(TmslError::InvalidData(_))
+        ));
     }
 
     #[test]

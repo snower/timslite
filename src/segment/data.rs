@@ -669,12 +669,16 @@ impl DataSegment {
         let payload_start = hdr_pos + crate::block::BLOCK_HEADER_SIZE as usize;
         let payload_len = self.pending_wrote_position as usize;
 
-        let raw = {
-            let mmap = self.mmap.as_mut().unwrap();
-            mmap[payload_start..payload_start + payload_len].to_vec()
+        // Compress straight from the mmap. The borrow must end before
+        // `ensure_data_capacity`, which may unmap and remap the file.
+        let compressed = {
+            let mmap = self.mmap.as_ref().unwrap();
+            compress(
+                &mmap[payload_start..payload_start + payload_len],
+                compress_level,
+                self.compress_type,
+            )?
         };
-
-        let compressed = compress(&raw, compress_level, self.compress_type)?;
         let compressed_len = u32::try_from(compressed.len())
             .map_err(|_| TmslError::InvalidData("compressed block exceeds u32".into()))?;
         let new_wrote_position =
@@ -1801,6 +1805,64 @@ mod tests {
         };
         let (ts, recovered) = seg.read_at_index(1, &entry, None).unwrap();
         assert_eq!(ts, 6002);
+        assert_eq!(recovered, data);
+    }
+
+    #[test]
+    fn test_seal_expands_when_compressed_output_exceeds_raw_capacity() {
+        let dir = temp_dir();
+        let path = dir.join("seal_compressed_growth");
+        let _ = fs::remove_file(&path);
+
+        // 8 incompressible bytes pad to a 20-byte record span, while the zstd
+        // frame is 21 bytes. Sealing thus needs more data capacity than the
+        // pending raw block occupied and must resize/remap before writing.
+        let data = [0xDEu8, 0xAD, 0xBE, 0xEF, 0x01, 0x23, 0x45, 0x67];
+        let record_span =
+            ((RECORD_HEADER_SIZE + data.len() + crate::block::RECORD_OFFSET_UNIT_BYTES - 1)
+                / crate::block::RECORD_OFFSET_UNIT_BYTES
+                * crate::block::RECORD_OFFSET_UNIT_BYTES) as u64;
+        let initial_size = DATA_HEADER_SIZE + crate::block::BLOCK_HEADER_SIZE + record_span;
+        let mut seg = DataSegment::create(&path, 0, initial_size, 1024 * 1024).unwrap();
+
+        let (block_off, in_block_off) = seg.append_record(7777, &data, 6).unwrap();
+        assert_eq!(seg.pending_wrote_position, record_span);
+        assert_eq!(
+            seg.file_size, initial_size,
+            "raw pending block must fit exactly before sealing"
+        );
+
+        seg.seal_pending_block(6).unwrap();
+        seg.clear_pending();
+
+        assert!(
+            seg.file_size > initial_size,
+            "compressed output larger than the raw span must trigger expansion"
+        );
+        assert_eq!(
+            block_flags(&seg, block_off),
+            BLOCK_FLAG_SEALED | BLOCK_FLAG_COMPRESSED
+        );
+        let mmap = seg.mmap.as_ref().unwrap();
+        let hdr = BlockHeader::read_from(mmap, (seg.header_size + block_off) as usize);
+        assert_eq!(hdr.record_count, 1);
+        assert_eq!(hdr.uncompressed_size as u64, record_span);
+        assert!(
+            hdr.payload_size as u64 > record_span,
+            "test requires compressed payload larger than the raw span"
+        );
+        assert_eq!(
+            seg.data_wrote_position,
+            crate::block::BLOCK_HEADER_SIZE + hdr.payload_size as u64
+        );
+
+        let entry = ReadIndexEntry {
+            timestamp: 7777,
+            block_offset: block_off,
+            in_block_offset: in_block_off,
+        };
+        let (ts, recovered) = seg.read_at_index(1, &entry, None).unwrap();
+        assert_eq!(ts, 7777);
         assert_eq!(recovered, data);
     }
 

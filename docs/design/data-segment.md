@@ -165,7 +165,7 @@ impl DataSegment {
         self.create_pending_and_append(timestamp, data)
     }
 
-    /// 密封 pending block: 使用 selected algorithm 压缩+写回
+    /// 密封 pending block: 压缩时直接借用 mmap payload，结束借用后才扩容或写回
     fn seal_pending_block(&mut self, block_segment_offset: u64, compress_level: u8) -> io::Result<()>;
     fn write_raw_record_to_pending(&mut self, timestamp: i64, data: &[u8]) -> io::Result<()>;
     fn create_pending_and_append(&mut self, timestamp: i64, data: &[u8]) -> io::Result<(u64, u16)>;

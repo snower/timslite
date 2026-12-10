@@ -1242,7 +1242,7 @@ impl IndexSegment {
         index_continuous: bool,
         wrote_count: Option<usize>,
     ) -> Option<(usize, IndexEntry)> {
-        self.find_entry_index_and_custom_cs(target_ts, index_continuous, wrote_count, false)
+        self.find_entry_index_and_custom_cs(target_ts, index_continuous, wrote_count, false, false)
             .map(|(entry_index, entry, _)| (entry_index, entry))
     }
 
@@ -1256,6 +1256,7 @@ impl IndexSegment {
         index_continuous: bool,
         wrote_count: Option<usize>,
         capture_custom: bool,
+        visible_only: bool,
     ) -> Option<(usize, IndexEntry, Option<Vec<u8>>)> {
         let mmap = self.mmap.as_ref()?;
         let (entry_index, pos) = if index_continuous {
@@ -1303,14 +1304,22 @@ impl IndexSegment {
         if pos + self.entry_stride > mmap.len() {
             return None;
         }
+        // A visible-only lookup decodes the slot once without allocating the
+        // custom region, then copies it only for a real entry.
         let (entry, custom) = IndexEntry::decode_slot(
             &mmap[pos..pos + self.entry_stride],
             self.base_block_offset,
             self.entry_stride,
             self.index_data_size,
-            capture_custom,
+            capture_custom && !visible_only,
         )
         .ok()?;
+        let custom = if capture_custom && visible_only && !entry.is_filler() {
+            let start = pos + CUSTOM_OFFSET;
+            Some(mmap[start..start + self.index_data_size as usize].to_vec())
+        } else {
+            custom
+        };
         Some((entry_index, entry, custom))
     }
 
@@ -1320,8 +1329,22 @@ impl IndexSegment {
         target_ts: i64,
         index_continuous: bool,
     ) -> Option<(IndexEntry, Vec<u8>)> {
-        self.find_entry_index_and_custom_cs(target_ts, index_continuous, None, true)
+        self.find_entry_index_and_custom_cs(target_ts, index_continuous, None, true, false)
             .map(|(_, entry, custom)| (entry, custom.unwrap_or_default()))
+    }
+
+    /// Find one exact visible (non-filler) slot and copy its custom region.
+    ///
+    /// Filler slots are skipped without allocating their custom bytes.
+    pub(crate) fn find_visible_entry_with_index_data_cs(
+        &self,
+        target_ts: i64,
+        index_continuous: bool,
+    ) -> Option<(IndexEntry, Vec<u8>)> {
+        self.find_entry_index_and_custom_cs(target_ts, index_continuous, None, true, true)
+            .and_then(|(_, entry, custom)| {
+                (!entry.is_filler()).then(|| (entry, custom.unwrap_or_default()))
+            })
     }
 
     /// Overwrite an entry at the given index. Only valid for open segments.
@@ -1420,19 +1443,28 @@ impl IndexSegment {
 
     /// Prepare an in-place custom-region update for an existing real slot.
     ///
-    /// Validates the target slot, timestamp, and optional input length before
-    /// touching the mmap. The returned guard holds the exclusive segment borrow
-    /// so no remap can occur before [`IndexDataUpdateGuard::commit`].
-    pub(crate) fn prepare_index_data_update(
-        &mut self,
+    /// `old_entry` must be the already-decoded entry for `entry_index`; the
+    /// caller's exact lookup has validated the slot, so this does not re-decode
+    /// it. The optional input length is validated before touching the mmap.
+    /// The returned guard holds the exclusive segment borrow so no remap can
+    /// occur before [`IndexDataUpdateGuard::commit`]. It borrows the input
+    /// custom bytes instead of copying them; `commit` writes them later.
+    pub(crate) fn prepare_index_data_update<'a>(
+        &'a mut self,
         entry_index: usize,
-        expected_timestamp: i64,
-        index_data: Option<&[u8]>,
-    ) -> Result<IndexDataUpdateGuard<'_>> {
+        old_entry: IndexEntry,
+        index_data: Option<&'a [u8]>,
+    ) -> Result<IndexDataUpdateGuard<'a>> {
         if entry_index >= self.wrote_count {
             return Err(TmslError::InvalidData(format!(
                 "entry index {} out of range [0, {})",
                 entry_index, self.wrote_count
+            )));
+        }
+        if old_entry.is_filler() {
+            return Err(TmslError::InvalidData(format!(
+                "index entry {entry_index} at timestamp {} is a filler",
+                old_entry.timestamp
             )));
         }
         if let Some(bytes) = index_data {
@@ -1454,29 +1486,9 @@ impl IndexSegment {
                 "index entry {entry_index} at {pos} is beyond file bounds"
             )));
         }
-        let (old_entry, _) = IndexEntry::decode_slot(
-            &mmap[pos..pos + self.entry_stride],
-            self.base_block_offset,
-            self.entry_stride,
-            self.index_data_size,
-            false,
-        )?;
-        if old_entry.timestamp != expected_timestamp {
-            return Err(TmslError::InvalidData(format!(
-                "index entry {entry_index} timestamp {} does not match target {}",
-                old_entry.timestamp, expected_timestamp
-            )));
-        }
-        if old_entry.is_filler() {
-            return Err(TmslError::InvalidData(format!(
-                "index entry {entry_index} at timestamp {expected_timestamp} is a filler"
-            )));
-        }
         // `None` prepares a no-change guard; an empty explicit region has
-        // nothing to write either, so never allocate or mark dirty for it.
-        let custom = index_data
-            .filter(|bytes| !bytes.is_empty())
-            .map(|bytes| bytes.to_vec());
+        // nothing to write either, so never mark dirty for it.
+        let custom = index_data.filter(|bytes| !bytes.is_empty());
         Ok(IndexDataUpdateGuard {
             segment: self,
             entry_index,
@@ -1662,7 +1674,7 @@ impl IndexSegment {
 pub(crate) struct IndexDataUpdateGuard<'a> {
     segment: &'a mut IndexSegment,
     entry_index: usize,
-    custom: Option<Vec<u8>>,
+    custom: Option<&'a [u8]>,
     old_entry: IndexEntry,
 }
 
@@ -1687,7 +1699,7 @@ impl<'a> IndexDataUpdateGuard<'a> {
             .mmap
             .as_mut()
             .expect("prepared index segment must stay mapped");
-        mmap[pos..pos + custom.len()].copy_from_slice(&custom);
+        mmap[pos..pos + custom.len()].copy_from_slice(custom);
         self.segment.last_accessed_at = Instant::now();
         self.segment.mark_dirty();
     }
@@ -2629,16 +2641,24 @@ mod tests {
         seg.sync().unwrap();
         assert!(seg.is_flushed);
 
-        // Wrong explicit length and wrong timestamp fail before writing.
-        assert!(seg.prepare_index_data_update(0, 10, Some(&[7, 7])).is_err());
-        assert!(seg.prepare_index_data_update(0, 11, None).is_err());
+        // Wrong explicit length, out-of-range slot, and filler entries fail
+        // before writing.
+        let too_short = [7u8, 7];
+        assert!(seg
+            .prepare_index_data_update(0, entry, Some(&too_short))
+            .is_err());
+        assert!(seg.prepare_index_data_update(1, entry, None).is_err());
+        assert!(seg
+            .prepare_index_data_update(0, IndexEntry::new(10, u64::MAX, u16::MAX), None)
+            .is_err());
         assert_eq!(
             seg.find_entry_with_index_data_cs(10, false).unwrap().1,
             vec![1, 2, 3]
         );
 
+        let replacement = [9u8, 8, 7];
         let guard = seg
-            .prepare_index_data_update(0, 10, Some(&[9, 8, 7]))
+            .prepare_index_data_update(0, entry, Some(&replacement))
             .unwrap();
         assert_eq!(guard.old_entry(), entry);
         guard.commit();
@@ -2652,7 +2672,7 @@ mod tests {
         // `None` is a no-change guard: preserves bytes, no allocation, no dirtying.
         seg.sync().unwrap();
         assert!(seg.is_flushed);
-        let guard = seg.prepare_index_data_update(0, 10, None).unwrap();
+        let guard = seg.prepare_index_data_update(0, entry, None).unwrap();
         guard.commit();
         assert_eq!(
             seg.find_entry_with_index_data_cs(10, false).unwrap().1,
@@ -2677,8 +2697,9 @@ mod tests {
         seg.sync().unwrap();
         assert!(seg.is_flushed);
 
-        for index_data in [Some(&[][..]), None] {
-            let guard = seg.prepare_index_data_update(0, 10, index_data).unwrap();
+        let empty: [u8; 0] = [];
+        for index_data in [Some(empty.as_slice()), None] {
+            let guard = seg.prepare_index_data_update(0, entry, index_data).unwrap();
             assert_eq!(guard.old_entry(), entry);
             guard.commit();
             assert!(

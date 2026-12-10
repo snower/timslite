@@ -745,15 +745,43 @@ impl TimeIndex {
         Ok(seg.find_entry_with_index_data_cs(timestamp, ic))
     }
 
+    /// Find an exact visible (non-filler) entry and copy its custom index
+    /// region. Filler slots are skipped without copying their custom bytes.
+    pub(crate) fn find_visible_entry_with_index_data(
+        &mut self,
+        timestamp: i64,
+    ) -> Result<Option<(IndexEntry, Vec<u8>)>> {
+        let ic = self.index_continuous;
+
+        let segment_start = if ic {
+            match self.segment_start_for(timestamp) {
+                Ok(start) => Some(start),
+                Err(TmslError::NotFound(_)) => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            self.segment_start_candidate_for_ts(timestamp)
+        };
+        let Some(segment_start) = segment_start else {
+            return Ok(None);
+        };
+        let seg = match self.open_index_segment(segment_start) {
+            Ok(seg) => seg,
+            Err(TmslError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(seg.find_visible_entry_with_index_data_cs(timestamp, ic))
+    }
+
     /// Prepare an in-place custom-region update for an existing real slot.
     ///
     /// `validate_index_data` and the target checks run before the caller
     /// mutates the payload. `Filler` and `Missing` are non-error outcomes.
-    pub(crate) fn prepare_index_data_update(
-        &mut self,
+    pub(crate) fn prepare_index_data_update<'a>(
+        &'a mut self,
         timestamp: i64,
-        index_data: Option<&[u8]>,
-    ) -> Result<PreparedIndexDataUpdate<'_>> {
+        index_data: Option<&'a [u8]>,
+    ) -> Result<PreparedIndexDataUpdate<'a>> {
         validate_index_data(index_data, self.index_data_size)?;
         let ic = self.index_continuous;
         let segment_start = if ic {
@@ -780,7 +808,9 @@ impl TimeIndex {
         if old_entry.is_filler() {
             return Ok(PreparedIndexDataUpdate::Filler);
         }
-        let guard = seg.prepare_index_data_update(entry_index, timestamp, index_data)?;
+        // Reuse the slot decoded by the exact lookup; the guard borrows the
+        // caller's custom bytes until `commit`.
+        let guard = seg.prepare_index_data_update(entry_index, old_entry, index_data)?;
         Ok(PreparedIndexDataUpdate::Real(guard))
     }
 
@@ -3922,8 +3952,9 @@ mod tests {
             PreparedIndexDataUpdate::Filler
         ));
 
+        let replacement = [7u8, 8, 9];
         let guard = match idx
-            .prepare_index_data_update(100, Some(&[7, 8, 9]))
+            .prepare_index_data_update(100, Some(&replacement))
             .unwrap()
         {
             PreparedIndexDataUpdate::Real(guard) => guard,
