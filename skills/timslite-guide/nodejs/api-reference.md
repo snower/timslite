@@ -263,6 +263,17 @@ Returns whether the dataset handle has been closed.
 
 ### Compiled Index Filters
 
+| `Dataset` method | Returns |
+|---|---|
+| `readWithIndexFilter(timestamp, indexFilter)` | `[bigint, Buffer] \| null` |
+| `readLatestWithIndexFilter(indexFilter)` | `[bigint, Buffer] \| null` |
+| `readExistWithIndexFilter(timestamp, indexFilter)` | `boolean` |
+| `readLengthWithIndexFilter(timestamp, indexFilter)` | `number \| null` |
+| `count(startTs, endTs)` | `number` |
+| `countWithIndexFilter(startTs, endTs, indexFilter)` | `number` |
+
+Pass a `CompiledIndexFilter`. Prefer `bigint` timestamps to preserve the full signed 64-bit range. Counts are inclusive and index-only; they throw `TMSL_INVALID_DATA` above `Number.MAX_SAFE_INTEGER` instead of rounding. Filtered latest does not fall back.
+
 `dataset.compileIndexFilter(indexFilter: IndexFilter): CompiledIndexFilter` accepts a plain object with nested objects, arrays, and `number` or `bigint` operands. See [syntax and examples](../index-filter-query.md).
 
 `dataset.compileIndexStruct(format: string): CompiledIndexStruct` compiles a reusable layout. `encode(values)` accepts a numeric array and returns a `Buffer`; `decode(indexData)` returns a native array with `bigint` for `q/Q` and `number` for other fields. See [Compiled Index Layouts](../index-struct.md).

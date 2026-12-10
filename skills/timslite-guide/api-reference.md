@@ -254,6 +254,8 @@ Lazy iterator over `(timestamp, data_length)` pairs. Memory-efficient for large 
 
 ### Compiled Index Filters
 
+The same compiled filter works with `read_with_index_filter`, `read_latest_with_index_filter`, `read_exist_with_index_filter`, `read_length_with_index_filter`, and `count_with_index_filter`. Use `count` for unfiltered totals. See the [Rust signatures](rust/api-reference.md#compiled-index-filters) and [point-read and count semantics](index-filter-query.md#point-reads-and-counts).
+
 Compile once with `ds.compile_index_filter(&IndexFilter) -> Result<CompiledIndexFilter>`. Pass the compiled value by reference as the third argument to `query_with_index_filter`, `query_exist_with_index_filter`, `query_length_with_index_filter`, `query_iter_with_index_filter`, or `query_length_iter_with_index_filter`. Each keeps the return type of its unfiltered counterpart. See the [Rust signatures](rust/api-reference.md#compiled-index-filters) and the [filter syntax and examples](index-filter-query.md).
 
 ### 2.3 State & Info
@@ -643,6 +645,19 @@ Each filtered query starts with `(dataset, start_ts, end_ts, index_filter)` and 
 | `tmsl_dataset_query_length_iter_with_index_filter` | — | Length iterator or `NULL` on error |
 
 Free successful bitmap and length-array allocations with `tmsl_data_free`; the length-array count is in elements, not bytes. Close iterators with `tmsl_iter_close` or `tmsl_length_iter_close`, respectively.
+
+For these point reads and counts, append `char* err_buf, size_t err_buf_len` after the arguments listed below. `dataset` and `filter` are `void*`; timestamps and range bounds are `int64_t`.
+
+| Function and arguments before the error buffer | Status |
+|---|---|
+| `tmsl_dataset_read_with_index_filter(dataset, timestamp, filter, out_ts, out_data, out_data_len)` | `0` found, `1` miss, `-1` error |
+| `tmsl_dataset_read_latest_with_index_filter(dataset, filter, out_ts, out_data, out_data_len)` | `0` found, `1` miss, `-1` error |
+| `tmsl_dataset_read_exist_with_index_filter(dataset, timestamp, filter)` | `1` exists and matches, `0` otherwise, `-1` error |
+| `tmsl_dataset_read_length_with_index_filter(dataset, timestamp, filter, out_len)` | `0` found, `1` miss, `-1` error |
+| `tmsl_dataset_count(dataset, start_ts, end_ts, out_count)` | `0` success, `-1` error |
+| `tmsl_dataset_count_with_index_filter(dataset, start_ts, end_ts, filter, out_count)` | `0` success, `-1` error |
+
+Use `int64_t* out_ts`, `unsigned char** out_data`, `size_t* out_data_len`, and `uint32_t* out_len`. Free a returned non-null data buffer with `tmsl_data_free`. Filtered latest never falls back. Counts use a required `size_t* out_count`, written only on success; zero matches is success with `*out_count == 0`.
 
 ### C ABI Dataset Dictionaries
 

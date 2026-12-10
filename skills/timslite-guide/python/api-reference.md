@@ -279,6 +279,17 @@ Returns `DataSetInspectResult` with dataset metadata and runtime statistics.
 
 ### Compiled Index Filters
 
+| `Dataset` method | Returns |
+|---|---|
+| `read_with_index_filter(timestamp, index_filter)` | `Optional[tuple[int, bytes]]` |
+| `read_latest_with_index_filter(index_filter)` | `Optional[tuple[int, bytes]]` |
+| `read_exist_with_index_filter(timestamp, index_filter)` | `bool` |
+| `read_length_with_index_filter(timestamp, index_filter)` | `Optional[int]` |
+| `count(start_ts, end_ts)` | `int` |
+| `count_with_index_filter(start_ts, end_ts, index_filter)` | `int` |
+
+Pass a `CompiledIndexFilter`; timestamps are exact `int` values. Counts are inclusive and index-only; filtered latest does not fall back.
+
 `ds.compile_index_filter(index_filter: dict) -> CompiledIndexFilter` accepts a dict with string keys and nested dicts, lists, and numeric operands. Reuse the returned object across queries. See [syntax and examples](../index-filter-query.md).
 
 `ds.compile_index_struct(format: str) -> CompiledIndexStruct` compiles a reusable layout. `encode(values)` accepts a list or tuple of `int` and `float` and returns `bytes`; `decode(index_data)` returns a list of native numbers. See [Compiled Index Layouts](../index-struct.md).

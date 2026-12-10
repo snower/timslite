@@ -393,6 +393,17 @@ Returns a lazy iterator for query lengths.
 
 ### Compiled Index Filters
 
+| `Dataset` method | Returns |
+|---|---|
+| `ReadWithIndexFilter(long timestamp, CompiledIndexFilter indexFilter)` | `Record?` |
+| `ReadLatestWithIndexFilter(CompiledIndexFilter indexFilter)` | `Record?` |
+| `ReadExistWithIndexFilter(long timestamp, CompiledIndexFilter indexFilter)` | `bool` |
+| `ReadLengthWithIndexFilter(long timestamp, CompiledIndexFilter indexFilter)` | `uint?` |
+| `Count(long startTs, long endTs)` | `ulong` |
+| `CountWithIndexFilter(long startTs, long endTs, CompiledIndexFilter indexFilter)` | `ulong` |
+
+Counts are inclusive and index-only. Filtered latest does not fall back.
+
 `Dataset.CompileIndexFilter(IReadOnlyDictionary<string, object?> indexFilter) -> CompiledIndexFilter` accepts a dictionary with nested dictionaries, sequences, and numeric operands. The filter is `IDisposable`; use `using` or call `Dispose()`. See [syntax and examples](../index-filter-query.md).
 
 `Dataset.CompileIndexStruct(string format)` returns an `IDisposable` codec. `Encode(IReadOnlyList<object>)` takes boxed CLR numeric primitives and returns `byte[]`; `Decode(byte[])` returns `object[]`. See [Compiled Index Layouts](../index-struct.md).

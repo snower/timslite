@@ -4,6 +4,12 @@ Index filters select records in a timestamp range by numeric fields in their fix
 
 **API reference:** [Rust](rust/api-reference.md#compiled-index-filters) · [Python](python/api-reference.md#compiled-index-filters) · [Node.js](nodejs/api-reference.md#compiled-index-filters) · [Java](java/api-reference.md#compiled-index-filters) · [.NET](dotnet/api-reference.md#compiled-index-filters) · [C ABI](api-reference.md#c-abi-compiled-index-filters)
 
+## Point reads and counts
+
+Reuse the compiled filter with `read_with_index_filter`, `read_latest_with_index_filter`, `read_exist_with_index_filter`, or `read_length_with_index_filter` (see the language references for naming). A point timestamp is exact: `-1` does not mean latest. Filtered latest checks only the latest written timestamp; it does not fall back when that record is deleted, expired, or does not match. A stored empty record can match: existence is true and length is zero. A filter compiled for a different index width is an error even if no candidate exists.
+
+Use `count(start, end)` or `count_with_index_filter(start, end, filter)` for a total, not `query(...).len()` or a bitmap. Counts scan visible index entries in the **inclusive** range, excluding missing, deleted, expired, or nonmatching records. Empty or reversed ranges return zero; invalid filter widths still error. Counts neither materialize results nor read, decompress, or validate the data segment. Node.js returns a `number` and rejects counts above `Number.MAX_SAFE_INTEGER`; timestamp precision is unchanged.
+
 ## Field keys
 
 ### Custom index fields
@@ -99,6 +105,10 @@ with tempfile.TemporaryDirectory() as directory:
         assert list(ds.query_with_index_filter(100, 101, compiled)) == [(100, b"alarm")]
         assert ds.query_length_all_with_index_filter(100, 101, compiled) == [(100, 5)]
         assert bytes(ds.query_exist_with_index_filter(100, 101, compiled)) == b"\x01"
+        assert ds.read_with_index_filter(100, compiled) == (100, b"alarm")
+        assert ds.read_latest_with_index_filter(compiled) is None  # 101 does not match
+        assert ds.count(100, 101) == 2
+        assert ds.count_with_index_filter(100, 101, compiled) == 1
     finally:
         store.close()
 ```

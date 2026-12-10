@@ -317,6 +317,17 @@ Returns whether this dataset has been closed.
 
 ### Compiled Index Filters
 
+| `Dataset` method | Returns |
+|---|---|
+| `readWithIndexFilter(long timestamp, CompiledIndexFilter filter)` | `Record` or `null` |
+| `readLatestWithIndexFilter(CompiledIndexFilter filter)` | `Record` or `null` |
+| `readExistWithIndexFilter(long timestamp, CompiledIndexFilter filter)` | `boolean` |
+| `readLengthWithIndexFilter(long timestamp, CompiledIndexFilter filter)` | `Integer` or `null` |
+| `count(long startTs, long endTs)` | `long` |
+| `countWithIndexFilter(long startTs, long endTs, CompiledIndexFilter filter)` | `long` |
+
+Counts are inclusive and index-only and reject results above `Long.MAX_VALUE`. Filtered latest does not fall back. Check the boxed length for `null` before unboxing; `0` is a valid length.
+
 `dataset.compileIndexFilter(Map<String, ?> indexFilter) -> CompiledIndexFilter` accepts a map with nested maps, collections or arrays, and numeric operands. The compiled filter is `AutoCloseable`; use try-with-resources or call `close()`. See [syntax and examples](../index-filter-query.md).
 
 `dataset.compileIndexStruct(String format)` returns an `AutoCloseable` codec. `encode(List<? extends Number>)` returns `byte[]`; `decode(byte[])` returns `List<Number>`. See [Compiled Index Layouts](../index-struct.md).

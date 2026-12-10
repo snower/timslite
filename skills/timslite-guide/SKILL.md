@@ -141,7 +141,7 @@ Build the `timslitecffi` shared library with `cargo build --manifest-path wrappe
 
 ## Fixed-Length Index Data
 
-To select records by numeric fields in `index_data`, compile a filter and pass it to a filtered range query. See [Index Filter Queries](index-filter-query.md) for syntax, examples, and language-specific APIs.
+Compile an index filter once and reuse it for point reads, latest reads, range queries, and range counts. Use `count` or its filtered variant when you only need a total, without reading records. See [Index Filter Queries](index-filter-query.md) for syntax, examples, and language-specific APIs.
 
 To build or read `index_data` from native numeric values, see [Compiled Index Layouts](index-struct.md).
 

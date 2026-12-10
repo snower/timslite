@@ -399,6 +399,17 @@ Returns the highest written timestamp (`None` if empty). Not the latest valid re
 
 ### Compiled Index Filters
 
+| `DataSet` method (`&self`) | Returns |
+|---|---|
+| `read_with_index_filter(timestamp: i64, filter: &CompiledIndexFilter)` | `Result<Option<(i64, Vec<u8>)>>` |
+| `read_latest_with_index_filter(filter: &CompiledIndexFilter)` | `Result<Option<(i64, Vec<u8>)>>` |
+| `read_exist_with_index_filter(timestamp: i64, filter: &CompiledIndexFilter)` | `Result<bool>` |
+| `read_length_with_index_filter(timestamp: i64, filter: &CompiledIndexFilter)` | `Result<Option<u32>>` |
+| `count(start_ts: i64, end_ts: i64)` | `Result<usize>` |
+| `count_with_index_filter(start_ts: i64, end_ts: i64, filter: &CompiledIndexFilter)` | `Result<usize>` |
+
+Filtered latest does not search backward. Counts use inclusive bounds and only scan the index. See [point reads and counts](../index-filter-query.md#point-reads-and-counts).
+
 `DataSet::compile_index_filter(&self, index_filter: &IndexFilter) -> Result<CompiledIndexFilter>` compiles a document for the dataset's index width. `IndexFilter` is `Vec<(String, IndexFilterValue)>`; value variants are `Object(IndexFilter)`, `Array(Vec<IndexFilterValue>)`, `I64(i64)`, `U64(u64)`, and `F64(f64)`. `CompiledIndexFilter` is opaque and cloneable. All three types are exported by `timslite`. See [syntax and examples](../index-filter-query.md).
 
 Each method below takes `(&self, start_ts: i64, end_ts: i64, index_filter: &CompiledIndexFilter)`.
