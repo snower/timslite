@@ -79,6 +79,8 @@ impl TimeIndex {
 
 自定义数据可通过 Rust `DataSet` 的 `*_with_index_data` API 读写。显式写入恰好 `N` 字节；普通写入新建 entry 时填零，更新已有真实 entry 时保留扩展区。filler 和 delete 清零，删除后重写按新建处理。稀疏索引移动必须保留其他有效 slot 的扩展区；对齐 padding 始终为零。启用这些 API 不改变现有索引格式版本。
 
+索引新增和覆盖先验证编码条件，在栈上构建 16 字节前缀，再写入 mmap 槽位，不分配临时完整槽位。新增先校验 header 写入位置字段，再写槽位并发布位置；覆盖仍先校验旧槽位。真实条目更新且未传扩展数据时，保留原位字节，不读出再写回。稀疏插入移动的路径不变。
+
 本次为不兼容格式调整：索引版本升级，旧版本拒绝打开，不提供迁移、兼容读取或自动升级。新 dataset meta 必须包含 index_data_size；segment meta 的该值必须与 dataset 一致。JournalIndexInfo 保持独立 18 字节绝对定位编码，不记录扩展数据。
 
 索引编码与边界校验必须在写 mmap 前完成。若 data 已追加但 index 范围校验失败，可留下不可见孤儿 payload；不得发布新索引、标记旧数据失效、发送成功通知或写成功 journal。此边界不是事务或 WAL。

@@ -193,6 +193,8 @@ impl DataSegment {
 }
 ```
 
+当单条记录的对齐跨度大于 `BLOCK_MAX_SIZE`，允许扩容的追加路径先密封旧 pending block，再生成一次独占块的压缩 payload。同一数据段如果需要多次倍增容量，复用该 payload，直到写入成功或返回原有容量／I/O 错误。换段仍由 `DataSegmentSet` 处理；不支持自动扩容的低层写入路径仍不扩容。
+
 **append 发布顺序约束**:
 
 `DataSegment::append_record` 返回的 `(block_segment_offset, in_block_offset)` 会被 `DataSet` 与当前 `segment.file_offset` 合成为 `block_offset`, 再写入 `TimeIndex`。因此 data segment 侧必须先完成 record payload 和 block/header state 更新, 再让上层发布 index entry。对于新 pending block、追加 pending block、exclusive/single-record block 三类路径, 设计上的可见性顺序都是:

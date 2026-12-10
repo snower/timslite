@@ -73,6 +73,25 @@ pub struct DataSegment {
     pub pending_wrote_position: u64,
     pub pending_record_count: u64,
     pub invalid_record_count: u64,
+
+    /// Test-only counter of single-record payload compressions, used to assert
+    /// that capacity growth reuses one prepared payload. Not compiled outside
+    /// `cfg(test)`.
+    #[cfg(test)]
+    pub(crate) single_record_compressions: std::sync::atomic::AtomicUsize,
+}
+
+/// Owned, already-compressed payload for an exclusive single-record block.
+struct PreparedSingleRecord {
+    timestamp: i64,
+    /// Logical record size: `12 + data.len()` before block alignment.
+    rec_size: usize,
+    /// Stored record span after 4-byte alignment.
+    rec_span: usize,
+    /// Compressed payload length, validated to fit `u32`.
+    payload_len: u32,
+    /// Compressed block payload.
+    payload: Vec<u8>,
 }
 
 // ─── Construction ────────────────────────────────────────────────────────────
@@ -157,6 +176,8 @@ impl DataSegment {
             pending_wrote_position: 0,
             pending_record_count: 0,
             invalid_record_count: 0,
+            #[cfg(test)]
+            single_record_compressions: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -208,6 +229,8 @@ impl DataSegment {
             pending_wrote_position: 0,
             pending_record_count: 0,
             invalid_record_count: metadata.invalid_record_count,
+            #[cfg(test)]
+            single_record_compressions: std::sync::atomic::AtomicUsize::new(0),
         };
 
         // Pending recovery
@@ -484,6 +507,18 @@ impl DataSegment {
         compress_level: u8,
     ) -> Result<(u64, u16)> {
         let record_size = record_stored_span(data.len())?;
+        self.append_record_with_span(timestamp, data, compress_level, record_size)
+    }
+
+    /// Append with an already validated stored span so expanding callers can
+    /// classify once and avoid a second `record_stored_span` pass.
+    fn append_record_with_span(
+        &mut self,
+        timestamp: i64,
+        data: &[u8],
+        compress_level: u8,
+        record_size: usize,
+    ) -> Result<(u64, u16)> {
         let total_needed = crate::block::BLOCK_HEADER_SIZE + record_size as u64;
 
         // Case 1: single record exceeds the fixed block payload limit.
@@ -509,7 +544,7 @@ impl DataSegment {
                 {
                     return Err(TmslError::SegmentFull);
                 }
-                return self.create_pending_and_append(timestamp, data);
+                return self.create_pending_and_append(timestamp, data, record_size);
             }
 
             if self.file_size.saturating_sub(self.header_size)
@@ -521,7 +556,7 @@ impl DataSegment {
             // Append to pending (raw, no compression). Position is reported in
             // 4-byte units to match the index-entry on-disk semantics.
             let in_block_offset = in_block_bytes_to_units(self.pending_wrote_position)?;
-            self.write_raw_record_to_pending(timestamp, data)?;
+            self.write_raw_record_to_pending(timestamp, data, record_size)?;
             self.last_accessed_at = Instant::now();
             return Ok((self.pending_block_offset.unwrap(), in_block_offset));
         }
@@ -531,7 +566,7 @@ impl DataSegment {
         {
             return Err(TmslError::SegmentFull);
         }
-        self.create_pending_and_append(timestamp, data)
+        self.create_pending_and_append(timestamp, data, record_size)
     }
 
     /// Append a record, expanding the segment file as needed before retrying.
@@ -544,8 +579,27 @@ impl DataSegment {
         data: &[u8],
         compress_level: u8,
     ) -> Result<(u64, u16)> {
+        // Classify once so an oversized record can seal, prepare (compress) and
+        // then grow to capacity without re-encoding on every doubling.
+        let record_size = record_stored_span(data.len())?;
+        if record_size > crate::block::BLOCK_MAX_SIZE as usize {
+            // Seal any existing pending block before preparing the record.
+            // `seal_pending_block` already grows via `ensure_data_capacity`, so
+            // a `SegmentFull` here means growth cannot make progress.
+            if self.pending_block_offset.is_some() {
+                self.seal_pending_block(compress_level)?;
+                self.clear_pending();
+            }
+            let prepared = self.prepare_single_record(timestamp, data, compress_level)?;
+            let required = self.data_wrote_position
+                + crate::block::BLOCK_HEADER_SIZE
+                + prepared.payload_len as u64;
+            self.ensure_data_capacity(required)?;
+            return self.write_prepared_single_record_block(prepared);
+        }
+
         loop {
-            match self.append_record(timestamp, data, compress_level) {
+            match self.append_record_with_span(timestamp, data, compress_level, record_size) {
                 Ok(result) => return Ok(result),
                 Err(TmslError::SegmentFull) => {
                     if self.file_size >= self.max_file_size {
@@ -563,7 +617,12 @@ impl DataSegment {
     }
 
     /// Write a raw record into the current pending block.
-    fn write_raw_record_to_pending(&mut self, timestamp: i64, data: &[u8]) -> Result<()> {
+    fn write_raw_record_to_pending(
+        &mut self,
+        timestamp: i64,
+        data: &[u8],
+        record_size: usize,
+    ) -> Result<()> {
         let base = (self.header_size
             + self.pending_block_offset.unwrap()
             + crate::block::BLOCK_HEADER_SIZE
@@ -572,7 +631,7 @@ impl DataSegment {
         let mmap = self.mmap.as_mut().unwrap();
         let data_len = u32::try_from(data.len())
             .map_err(|_| TmslError::InvalidData("record data_len exceeds u32".into()))?;
-        let record_size = record_stored_span(data.len())? as u64;
+        let record_size = record_size as u64;
         let logical_size = RECORD_OVERHEAD + data.len() as u64;
         let new_pending_wrote_position = self.pending_wrote_position + record_size;
         let new_pending_record_count = self.pending_record_count + 1;
@@ -615,9 +674,14 @@ impl DataSegment {
     }
 
     /// Create a new pending block and write the first record.
-    fn create_pending_and_append(&mut self, timestamp: i64, data: &[u8]) -> Result<(u64, u16)> {
+    fn create_pending_and_append(
+        &mut self,
+        timestamp: i64,
+        data: &[u8],
+        record_size: usize,
+    ) -> Result<(u64, u16)> {
         let block_pos = self.header_size + self.data_wrote_position;
-        let rec_size = record_stored_span(data.len())? as u64;
+        let rec_size = record_size as u64;
         let logical_size = RECORD_OVERHEAD + data.len() as u64;
 
         // Write BlockHeader (flags=0, not sealed)
@@ -705,16 +769,29 @@ impl DataSegment {
 
     /// Create an exclusive block for a single record.
     ///
-    /// Used for records larger than an aggregated block.
+    /// Used for records larger than an aggregated block. This path does not
+    /// expand the segment; callers that may grow use `append_record_expanding`.
     pub(crate) fn create_single_record_block(
         &mut self,
         timestamp: i64,
         data: &[u8],
         compress_level: u8,
     ) -> Result<(u64, u16)> {
+        let prepared = self.prepare_single_record(timestamp, data, compress_level)?;
+        self.write_prepared_single_record_block(prepared)
+    }
+
+    /// Owned, already-compressed single-record payload that can be written after
+    /// the segment has grown to fit it. Keeping the encoding here avoids
+    /// re-serializing and re-compressing when capacity has to double repeatedly.
+    fn prepare_single_record(
+        &self,
+        timestamp: i64,
+        data: &[u8],
+        compress_level: u8,
+    ) -> Result<PreparedSingleRecord> {
         let rec_size = checked_record_size(data.len())?;
         let rec_span = record_stored_span(data.len())?;
-        let block_pos = self.header_size + self.data_wrote_position;
 
         // Build record payload: [data_len:4][ts:8][data][zero padding]
         let mut raw = Vec::with_capacity(rec_span);
@@ -730,7 +807,28 @@ impl DataSegment {
         let payload = compress(&raw, compress_level, self.compress_type)?;
         let payload_len = u32::try_from(payload.len())
             .map_err(|_| TmslError::InvalidData("compressed block exceeds u32".into()))?;
-        let total_needed = crate::block::BLOCK_HEADER_SIZE + payload.len() as u64;
+        #[cfg(test)]
+        self.single_record_compressions
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        Ok(PreparedSingleRecord {
+            timestamp,
+            rec_size,
+            rec_span,
+            payload_len,
+            payload,
+        })
+    }
+
+    /// Write a prepared single-record block at the current tail. Returns
+    /// `SegmentFull` when the segment cannot hold it without expanding.
+    fn write_prepared_single_record_block(
+        &mut self,
+        prepared: PreparedSingleRecord,
+    ) -> Result<(u64, u16)> {
+        let block_pos = self.header_size + self.data_wrote_position;
+        let payload_len = prepared.payload_len;
+        let total_needed = crate::block::BLOCK_HEADER_SIZE + payload_len as u64;
         if self.file_size.saturating_sub(self.header_size) < self.data_wrote_position + total_needed
         {
             return Err(TmslError::SegmentFull);
@@ -742,24 +840,24 @@ impl DataSegment {
             payload_len,
             BLOCK_FLAG_SEALED | BLOCK_FLAG_COMPRESSED | BLOCK_FLAG_SINGLE_RECORD,
             1,
-            rec_span as u32,
+            prepared.rec_span as u32,
         );
         header.write_to(mmap, hdr_pos);
 
         let data_pos = hdr_pos + crate::block::BLOCK_HEADER_SIZE as usize;
-        mmap[data_pos..data_pos + payload.len()].copy_from_slice(&payload);
+        mmap[data_pos..data_pos + prepared.payload.len()].copy_from_slice(&prepared.payload);
 
-        self.data_wrote_position += crate::block::BLOCK_HEADER_SIZE + payload.len() as u64;
+        self.data_wrote_position += crate::block::BLOCK_HEADER_SIZE + payload_len as u64;
         self.record_count += 1;
-        self.total_uncompressed_size += rec_size as u64;
+        self.total_uncompressed_size += prepared.rec_size as u64;
         self.last_accessed_at = Instant::now();
 
         // Update timestamp range
-        if timestamp < self.min_timestamp {
-            self.min_timestamp = timestamp;
+        if prepared.timestamp < self.min_timestamp {
+            self.min_timestamp = prepared.timestamp;
         }
-        if timestamp > self.max_timestamp {
-            self.max_timestamp = timestamp;
+        if prepared.timestamp > self.max_timestamp {
+            self.max_timestamp = prepared.timestamp;
         }
 
         self.update_file_wrote_position()?;
@@ -1806,6 +1904,161 @@ mod tests {
         let (ts, recovered) = seg.read_at_index(1, &entry, None).unwrap();
         assert_eq!(ts, 6002);
         assert_eq!(recovered, data);
+    }
+
+    /// Deterministic pseudo-random bytes that zstd will not shrink.
+    fn incompressible_bytes(len: usize) -> Vec<u8> {
+        let mut state = 0x9E37_79B9u32;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect()
+    }
+
+    fn single_record_compressions(seg: &DataSegment) -> usize {
+        seg.single_record_compressions
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[test]
+    fn test_oversized_append_expanding_reuses_one_compression_across_doublings() {
+        let dir = temp_dir();
+        let path = dir.join("oversized_expand_multi_doubling");
+        let _ = fs::remove_file(&path);
+
+        // Start tiny so the oversized record needs several doublings, but keep
+        // the max high enough to fit it.
+        let initial_size = DATA_HEADER_SIZE + 256;
+        let max_size = 8 * 1024 * 1024;
+        let mut seg = DataSegment::create(&path, 0, initial_size, max_size).unwrap();
+        let data = incompressible_bytes(700 * 1024);
+
+        let (off, ib) = seg.append_record_expanding(100, &data, 6).unwrap();
+        assert_eq!(ib, 0);
+        assert!(
+            seg.file_size > initial_size,
+            "segment must have grown across multiple doublings"
+        );
+        assert_eq!(
+            single_record_compressions(&seg),
+            1,
+            "prepared payload must be compressed exactly once across all growth steps"
+        );
+        assert_eq!(
+            block_flags(&seg, off),
+            BLOCK_FLAG_SEALED | BLOCK_FLAG_COMPRESSED | BLOCK_FLAG_SINGLE_RECORD
+        );
+        assert!(seg.pending_block_offset.is_none());
+
+        // Geometry must match repeated doubling of the initial size.
+        let mut expected_size = initial_size;
+        let required_size = seg.header_size + seg.data_wrote_position;
+        while expected_size < required_size {
+            expected_size = (expected_size * 2).min(max_size);
+        }
+        assert_eq!(seg.file_size, expected_size);
+
+        let entry = ReadIndexEntry {
+            timestamp: 100,
+            block_offset: off,
+            in_block_offset: ib,
+        };
+        let (ts, read) = seg.read_at_index(1, &entry, None).unwrap();
+        assert_eq!(ts, 100);
+        assert_eq!(read, data);
+
+        // Persisted read-back after reopen.
+        drop(seg);
+        let reopened = DataSegment::open(&path, 0, max_size).unwrap();
+        assert_eq!(
+            reopened.read_at_index(1, &entry, None).unwrap(),
+            (100, data)
+        );
+        assert_eq!(
+            block_flags(&reopened, off),
+            BLOCK_FLAG_SEALED | BLOCK_FLAG_COMPRESSED | BLOCK_FLAG_SINGLE_RECORD
+        );
+    }
+
+    #[test]
+    fn test_oversized_append_expanding_grows_to_max_then_segment_full() {
+        let dir = temp_dir();
+        let path = dir.join("oversized_expand_hits_max");
+        let _ = fs::remove_file(&path);
+
+        let initial_size = DATA_HEADER_SIZE + 256;
+        let max_size = 512 * 1024;
+        let mut seg = DataSegment::create(&path, 0, initial_size, max_size).unwrap();
+        let data = incompressible_bytes(700 * 1024);
+
+        let err = seg
+            .append_record_expanding(100, &data, 6)
+            .expect_err("record cannot fit even at max size");
+        assert!(matches!(err, TmslError::SegmentFull), "got {err:?}");
+        assert_eq!(
+            seg.file_size, max_size,
+            "growth must reach max instead of being pre-rejected"
+        );
+        assert_eq!(
+            single_record_compressions(&seg),
+            1,
+            "payload must be compressed once before capacity growth fails"
+        );
+        assert_eq!(seg.record_count, 0);
+        assert_eq!(seg.data_wrote_position, 0);
+        assert!(seg.pending_block_offset.is_none());
+        assert_eq!(seg.min_timestamp, i64::MAX);
+        assert_eq!(seg.max_timestamp, i64::MIN);
+    }
+
+    #[test]
+    fn test_oversized_append_expanding_seals_pending_before_write() {
+        let dir = temp_dir();
+        let path = dir.join("oversized_expand_seals_pending");
+        let _ = fs::remove_file(&path);
+
+        let mut seg = DataSegment::create(&path, 0, 4 * 1024 * 1024, 4 * 1024 * 1024).unwrap();
+        let (pending_off, _) = seg.append_record(50, b"small", 6).unwrap();
+        assert!(seg.pending_block_offset.is_some());
+
+        let data = incompressible_bytes(300 * 1024);
+        let (off, ib) = seg.append_record_expanding(100, &data, 6).unwrap();
+        assert_eq!(ib, 0);
+        assert!(seg.pending_block_offset.is_none());
+        assert_eq!(
+            block_flags(&seg, pending_off),
+            BLOCK_FLAG_SEALED | BLOCK_FLAG_COMPRESSED,
+            "pending ordinary block must be sealed before the single-record block"
+        );
+        assert!(
+            off > pending_off,
+            "single record block follows sealed block"
+        );
+        assert_eq!(
+            single_record_compressions(&seg),
+            1,
+            "sealing the pending block must not count as single-record preparation"
+        );
+
+        let first = ReadIndexEntry {
+            timestamp: 50,
+            block_offset: pending_off,
+            in_block_offset: 0,
+        };
+        let second = ReadIndexEntry {
+            timestamp: 100,
+            block_offset: off,
+            in_block_offset: ib,
+        };
+        assert_eq!(
+            seg.read_at_index(1, &first, None).unwrap(),
+            (50, b"small".to_vec())
+        );
+        assert_eq!(seg.read_at_index(1, &second, None).unwrap(), (100, data));
     }
 
     #[test]

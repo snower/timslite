@@ -182,10 +182,37 @@ pub fn write_data_invalid_record_count_to_mmap(
     Ok(())
 }
 
-pub fn write_index_wrote_position_to_mmap(mmap: &mut [u8], wrote_position: u64) -> Result<()> {
+/// Locate the index segment `wrote_position` state field without writing it.
+///
+/// The field must stay inside the 128-byte reserved header area. This keeps a
+/// corrupted `meta_length`/`state_length` from addressing a byte range that
+/// overlaps the index entry/slot area, which starts at `INDEX_HEADER_SIZE`.
+pub(crate) fn index_wrote_position_offset(mmap: &[u8]) -> Result<usize> {
     let state_start = validate_state_field(mmap, FILE_TYPE_INDEX, IS_WROTE_POSITION)?;
-    let off = state_start + IS_WROTE_POSITION;
-    mmap[off..off + 8].copy_from_slice(&wrote_position.to_le_bytes());
+    let field_start = state_start + IS_WROTE_POSITION;
+    let field_end = field_start + 8;
+    if field_end > INDEX_HEADER_SIZE as usize {
+        return Err(TmslError::InvalidData(format!(
+            "index wrote_position field {}..{} overlaps entry area starting at {}",
+            field_start, field_end, INDEX_HEADER_SIZE
+        )));
+    }
+    Ok(field_start)
+}
+
+/// Write an already located index `wrote_position` field. Infallible because
+/// `index_wrote_position_offset` validated the offset and width.
+pub(crate) fn write_index_wrote_position_at(
+    mmap: &mut [u8],
+    field_offset: usize,
+    wrote_position: u64,
+) {
+    mmap[field_offset..field_offset + 8].copy_from_slice(&wrote_position.to_le_bytes());
+}
+
+pub fn write_index_wrote_position_to_mmap(mmap: &mut [u8], wrote_position: u64) -> Result<()> {
+    let field_offset = index_wrote_position_offset(mmap)?;
+    write_index_wrote_position_at(mmap, field_offset, wrote_position);
     Ok(())
 }
 

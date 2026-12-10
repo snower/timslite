@@ -13,7 +13,10 @@ use std::time::Instant;
 use crate::bg::{SegmentDirtySink, SegmentFlushTarget};
 use crate::config::index_entry_stride;
 use crate::error::{Result, TmslError};
-use crate::header::{write_index_wrote_position_to_mmap, IndexFileMetadata, FIXED_PREFIX_SIZE};
+use crate::header::{
+    index_wrote_position_offset, write_index_wrote_position_at, write_index_wrote_position_to_mmap,
+    IndexFileMetadata, FIXED_PREFIX_SIZE,
+};
 use crate::CompiledIndexFilter;
 
 // ─── IndexEntry ──────────────────────────────────────────────────────────────
@@ -49,6 +52,39 @@ fn write_u48_le(buf: &mut [u8], value: u64) {
     buf[..DELTA_LEN].copy_from_slice(&raw[..DELTA_LEN]);
 }
 
+/// How the custom region of a slot should be updated by a direct mmap write.
+enum CustomWrite<'a> {
+    /// Leave existing custom bytes untouched (real -> real without explicit data).
+    Preserve,
+    /// Zero custom bytes (new entries, filler/delete, resurrection).
+    Zero,
+    /// Replace custom bytes with an explicit payload.
+    Explicit(&'a [u8]),
+}
+
+/// Write a prepared prefix plus custom/padding into one slot.
+fn write_slot(
+    slot: &mut [u8],
+    prefix: &[u8; INDEX_ENTRY_SIZE],
+    custom: CustomWrite<'_>,
+    index_data_size: usize,
+) {
+    slot[..INDEX_ENTRY_SIZE].copy_from_slice(prefix);
+    match custom {
+        CustomWrite::Preserve => {
+            slot[CUSTOM_OFFSET + index_data_size..].fill(0);
+        }
+        CustomWrite::Zero => {
+            slot[CUSTOM_OFFSET..].fill(0);
+        }
+        CustomWrite::Explicit(bytes) => {
+            debug_assert_eq!(bytes.len(), index_data_size);
+            slot[CUSTOM_OFFSET..CUSTOM_OFFSET + index_data_size].copy_from_slice(bytes);
+            slot[CUSTOM_OFFSET + index_data_size..].fill(0);
+        }
+    }
+}
+
 /// A single index entry in memory with an absolute logical block offset.
 ///
 /// On disk the block offset is stored relative to the segment's immutable
@@ -61,44 +97,21 @@ pub struct IndexEntry {
 }
 
 impl IndexEntry {
-    /// Serialize an entry into its runtime-stride on-disk representation.
-    ///
-    /// `custom_bytes` must be exactly `index_data_size` long. Filler entries
-    /// always write a zero custom region.
-    pub fn to_bytes_for_disk(
-        &self,
-        base_block_offset: u64,
-        entry_stride: usize,
-        index_data_size: u32,
-        custom_bytes: &[u8],
-    ) -> Result<Vec<u8>> {
-        let expected_stride = index_entry_stride(index_data_size)?;
-        if entry_stride != expected_stride {
-            return Err(TmslError::InvalidData(format!(
-                "index entry stride {} does not match index_data_size {} (expected {})",
-                entry_stride, index_data_size, expected_stride
-            )));
-        }
-        if custom_bytes.len() != index_data_size as usize {
-            return Err(TmslError::InvalidData(format!(
-                "index custom bytes length {} does not match index_data_size {}",
-                custom_bytes.len(),
-                index_data_size
-            )));
-        }
-
-        let mut buf = vec![0u8; entry_stride];
-        buf[..TIMESTAMP_LEN].copy_from_slice(&self.timestamp.to_le_bytes());
+    /// Validate and encode the fixed 16-byte prefix shared by every disk
+    /// representation. The result lives on the stack so write paths can copy
+    /// it directly into mmap without a temporary slot allocation.
+    fn encode_prefix(&self, base_block_offset: u64) -> Result<[u8; INDEX_ENTRY_SIZE]> {
+        let mut prefix = [0u8; INDEX_ENTRY_SIZE];
+        prefix[..TIMESTAMP_LEN].copy_from_slice(&self.timestamp.to_le_bytes());
 
         if self.is_filler() {
             write_u48_le(
-                &mut buf[DELTA_OFFSET..DELTA_OFFSET + DELTA_LEN],
+                &mut prefix[DELTA_OFFSET..DELTA_OFFSET + DELTA_LEN],
                 BLOCK_OFFSET_DELTA_SENTINEL,
             );
-            buf[UNITS_OFFSET..UNITS_OFFSET + UNITS_LEN]
+            prefix[UNITS_OFFSET..UNITS_OFFSET + UNITS_LEN]
                 .copy_from_slice(&IN_BLOCK_OFFSET_FILLER.to_le_bytes());
-            // Custom region and padding stay zero for fillers/deletes.
-            return Ok(buf);
+            return Ok(prefix);
         }
 
         if self.in_block_offset == IN_BLOCK_OFFSET_FILLER {
@@ -129,9 +142,45 @@ impl IndexEntry {
             )));
         }
 
-        write_u48_le(&mut buf[DELTA_OFFSET..DELTA_OFFSET + DELTA_LEN], delta);
-        buf[UNITS_OFFSET..UNITS_OFFSET + UNITS_LEN]
+        write_u48_le(&mut prefix[DELTA_OFFSET..DELTA_OFFSET + DELTA_LEN], delta);
+        prefix[UNITS_OFFSET..UNITS_OFFSET + UNITS_LEN]
             .copy_from_slice(&self.in_block_offset.to_le_bytes());
+        Ok(prefix)
+    }
+
+    /// Serialize an entry into its runtime-stride on-disk representation.
+    ///
+    /// `custom_bytes` must be exactly `index_data_size` long. Filler entries
+    /// always write a zero custom region.
+    pub fn to_bytes_for_disk(
+        &self,
+        base_block_offset: u64,
+        entry_stride: usize,
+        index_data_size: u32,
+        custom_bytes: &[u8],
+    ) -> Result<Vec<u8>> {
+        let expected_stride = index_entry_stride(index_data_size)?;
+        if entry_stride != expected_stride {
+            return Err(TmslError::InvalidData(format!(
+                "index entry stride {} does not match index_data_size {} (expected {})",
+                entry_stride, index_data_size, expected_stride
+            )));
+        }
+        if custom_bytes.len() != index_data_size as usize {
+            return Err(TmslError::InvalidData(format!(
+                "index custom bytes length {} does not match index_data_size {}",
+                custom_bytes.len(),
+                index_data_size
+            )));
+        }
+
+        let prefix = self.encode_prefix(base_block_offset)?;
+        let mut buf = vec![0u8; entry_stride];
+        buf[..INDEX_ENTRY_SIZE].copy_from_slice(&prefix);
+        if self.is_filler() {
+            // Custom region and padding stay zero for fillers/deletes.
+            return Ok(buf);
+        }
         buf[CUSTOM_OFFSET..CUSTOM_OFFSET + index_data_size as usize].copy_from_slice(custom_bytes);
         Ok(buf)
     }
@@ -688,42 +737,25 @@ impl IndexSegment {
             self.sealed = true;
             return Err(TmslError::SegmentFull);
         }
-        let custom_storage;
-        let custom: &[u8] = match index_data {
-            Some(bytes) => {
-                if bytes.len() != self.index_data_size as usize {
-                    return Err(TmslError::InvalidData(format!(
-                        "index custom bytes length {} does not match index_data_size {}",
-                        bytes.len(),
-                        self.index_data_size
-                    )));
-                }
-                if entry.is_filler() {
-                    if self.index_data_size == 0 {
-                        &[]
-                    } else {
-                        custom_storage = vec![0u8; self.index_data_size as usize];
-                        &custom_storage
-                    }
-                } else {
-                    bytes
-                }
+        if let Some(bytes) = index_data {
+            if bytes.len() != self.index_data_size as usize {
+                return Err(TmslError::InvalidData(format!(
+                    "index custom bytes length {} does not match index_data_size {}",
+                    bytes.len(),
+                    self.index_data_size
+                )));
             }
-            None => {
-                if self.index_data_size == 0 {
-                    &[]
-                } else {
-                    custom_storage = vec![0u8; self.index_data_size as usize];
-                    &custom_storage
-                }
-            }
+        }
+        // Validate and encode before obtaining mmap so invalid entries fail
+        // without touching the slot or wrote_count, even when the segment is closed.
+        let prefix = entry.encode_prefix(self.base_block_offset)?;
+        let custom = if entry.is_filler() {
+            CustomWrite::Zero
+        } else if let Some(bytes) = index_data {
+            CustomWrite::Explicit(bytes)
+        } else {
+            CustomWrite::Zero
         };
-        let bytes = entry.to_bytes_for_disk(
-            self.base_block_offset,
-            self.entry_stride,
-            self.index_data_size,
-            custom,
-        )?;
         let mmap = self
             .mmap
             .as_mut()
@@ -731,11 +763,28 @@ impl IndexSegment {
 
         let pos = self.header_size as usize + self.wrote_count * self.entry_stride;
         let end = pos + self.entry_stride;
-        mmap[pos..end].copy_from_slice(&bytes);
+        if end > mmap.len() {
+            return Err(TmslError::InvalidData(format!(
+                "index entry position {}..{} exceeds file length {}",
+                pos,
+                end,
+                mmap.len()
+            )));
+        }
+        // Validate the header state field before publishing the slot. The
+        // locator rejects fields outside the reserved header area, so corrupted
+        // metadata cannot make the field overlap the slot we are about to write.
+        let wrote_position_offset = index_wrote_position_offset(&*mmap)?;
+        write_slot(
+            &mut mmap[pos..end],
+            &prefix,
+            custom,
+            self.index_data_size as usize,
+        );
         self.wrote_count += 1;
 
         let abs_pos = self.header_size + self.wrote_count as u64 * self.entry_stride as u64;
-        write_index_wrote_position_to_mmap(mmap, abs_pos)?;
+        write_index_wrote_position_at(mmap, wrote_position_offset, abs_pos);
 
         self.last_accessed_at = Instant::now();
         self.mark_dirty();
@@ -1401,40 +1450,30 @@ impl IndexSegment {
             self.index_data_size,
             false,
         )?;
-        let custom_storage;
-        let custom_out: &[u8] = if new_entry.is_filler() {
-            if self.index_data_size == 0 {
-                &[]
-            } else {
-                custom_storage = vec![0u8; self.index_data_size as usize];
-                &custom_storage
-            }
+        let custom = if new_entry.is_filler() {
+            CustomWrite::Zero
         } else if let Some(bytes) = index_data {
-            bytes
+            CustomWrite::Explicit(bytes)
         } else if old_entry.is_filler() {
-            if self.index_data_size == 0 {
-                &[]
-            } else {
-                custom_storage = vec![0u8; self.index_data_size as usize];
-                &custom_storage
-            }
+            CustomWrite::Zero
         } else {
-            // Preserve the existing region without copying it out of the mmap.
-            let custom_start = pos + CUSTOM_OFFSET;
-            &mmap[custom_start..custom_start + self.index_data_size as usize]
+            // Preserve the existing region in place without copying it out.
+            CustomWrite::Preserve
         };
-        let bytes = new_entry.to_bytes_for_disk(
-            self.base_block_offset,
-            self.entry_stride,
-            self.index_data_size,
-            custom_out,
-        )?;
+        // Validate and encode before taking the mutable mmap so invalid entries
+        // leave the complete slot untouched.
+        let prefix = new_entry.encode_prefix(self.base_block_offset)?;
 
         let mmap = self
             .mmap
             .as_mut()
             .ok_or_else(|| TmslError::MmapError("index segment closed".into()))?;
-        mmap[pos..pos + self.entry_stride].copy_from_slice(&bytes);
+        write_slot(
+            &mut mmap[pos..pos + self.entry_stride],
+            &prefix,
+            custom,
+            self.index_data_size as usize,
+        );
         // No header update needed — record_count stays the same
         self.last_accessed_at = Instant::now();
         self.mark_dirty();
@@ -1943,6 +1982,38 @@ mod tests {
     }
 
     #[test]
+    fn test_slot_bytes_layout_pins_real_and_filler_with_custom_region() {
+        let base = 0x1234_5678_9ABCu64;
+        let index_data_size = 3u32;
+        let stride = index_entry_stride(index_data_size).unwrap();
+        assert_eq!(stride, 24);
+
+        let entry = IndexEntry::new(0x0102_0304_0506_0708, base + 0x0102_0304_0506, 0xBEEF);
+        let bytes = entry
+            .to_bytes_for_disk(base, stride, index_data_size, &[0xAA, 0xBB, 0xCC])
+            .unwrap();
+        let mut expected = vec![0u8; stride];
+        expected[..8].copy_from_slice(&0x0102_0304_0506_0708i64.to_le_bytes());
+        write_u48_le(&mut expected[8..14], 0x0102_0304_0506);
+        expected[14..16].copy_from_slice(&0xBEEFu16.to_le_bytes());
+        expected[16..19].copy_from_slice(&[0xAA, 0xBB, 0xCC]);
+        assert_eq!(bytes, expected);
+        assert!(bytes[19..].iter().all(|byte| *byte == 0));
+
+        // Filler entries pin the sentinels and always zero custom/padding, even
+        // when the caller supplies bytes.
+        let filler = IndexEntry::new(-7, BLOCK_OFFSET_FILLER, IN_BLOCK_OFFSET_FILLER);
+        let bytes = filler
+            .to_bytes_for_disk(base, stride, index_data_size, &[0x11, 0x22, 0x33])
+            .unwrap();
+        let mut expected = vec![0u8; stride];
+        expected[..8].copy_from_slice(&(-7i64).to_le_bytes());
+        write_u48_le(&mut expected[8..14], BLOCK_OFFSET_DELTA_SENTINEL);
+        expected[14..16].copy_from_slice(&IN_BLOCK_OFFSET_FILLER.to_le_bytes());
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
     fn test_entry_delta_bounds_and_sentinels() {
         let base = 1_000u64;
         let max = MAX_REAL_BLOCK_OFFSET_DELTA;
@@ -2026,9 +2097,11 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
 
         let mut seg = IndexSegment::create(&sub, 0, 4096, 4096, 1_000, 3).unwrap();
-        seg.append_entry(&IndexEntry::new(10, 1_010, 1)).unwrap();
+        seg.append_entry_with_index_data(&IndexEntry::new(10, 1_010, 1), Some(&[0xAA, 0xBB, 0xCC]))
+            .unwrap();
         let pos = seg.header_size as usize;
         let before = seg.mmap.as_ref().unwrap()[pos..pos + seg.entry_stride].to_vec();
+        assert_eq!(&before[16..19], &[0xAA, 0xBB, 0xCC]);
 
         // Below base (negative delta) fails before touching mmap.
         assert!(seg
@@ -2041,10 +2114,133 @@ mod tests {
                 &IndexEntry::new(10, 1_000 + MAX_REAL_BLOCK_OFFSET_DELTA + 1, 2,),
             )
             .is_err());
+        // Partial sentinel encoding also fails before touching mmap.
+        assert!(seg
+            .overwrite_entry(0, &IndexEntry::new(10, 1_010, IN_BLOCK_OFFSET_FILLER))
+            .is_err());
 
         let after = &seg.mmap.as_ref().unwrap()[pos..pos + seg.entry_stride];
         assert_eq!(before, after);
+        assert_eq!(&after[16..19], &[0xAA, 0xBB, 0xCC]);
         assert_eq!(seg.find_exact(10).unwrap(), IndexEntry::new(10, 1_010, 1));
+    }
+
+    #[test]
+    fn test_append_closed_segment_keeps_encoding_error_priority() {
+        let dir = temp_dir();
+        let sub = dir.join("closed_segment_encoding_priority");
+        let _ = std::fs::remove_dir_all(&sub);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut seg = IndexSegment::create(&sub, 0, 4096, 4096, 1_000, 3).unwrap();
+        seg.append_entry_with_index_data(&IndexEntry::new(10, 1_010, 1), Some(&[1, 2, 3]))
+            .unwrap();
+        seg.idle_close().unwrap();
+
+        // Invalid encoding is diagnosed before the closed-map error and leaves
+        // the closed state/count untouched.
+        assert!(matches!(
+            seg.append_entry_with_index_data(
+                &IndexEntry::new(11, 1_010, IN_BLOCK_OFFSET_FILLER),
+                Some(&[1, 2, 3]),
+            ),
+            Err(TmslError::InvalidData(_))
+        ));
+        assert_eq!(seg.wrote_count, 1);
+        assert!(seg.mmap.is_none());
+
+        // A valid entry on a closed segment still reports the closed map.
+        assert!(matches!(
+            seg.append_entry_with_index_data(&IndexEntry::new(11, 1_020, 2), Some(&[1, 2, 3])),
+            Err(TmslError::MmapError(_))
+        ));
+        assert_eq!(seg.wrote_count, 1);
+    }
+
+    #[test]
+    fn test_append_header_validation_failure_does_not_publish_slot() {
+        let dir = temp_dir();
+        let sub = dir.join("append_header_validation_atomic");
+        let _ = std::fs::remove_dir_all(&sub);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut seg = IndexSegment::create(&sub, 0, 4096, 4096, 1_000, 3).unwrap();
+        seg.append_entry_with_index_data(&IndexEntry::new(10, 1_010, 1), Some(&[0x11, 0x22, 0x33]))
+            .unwrap();
+        assert_eq!(seg.wrote_count, 1);
+
+        let stride = seg.entry_stride;
+        let next_pos = seg.header_size as usize + seg.wrote_count * stride;
+        let slot_before = seg.mmap.as_ref().unwrap()[next_pos..next_pos + stride].to_vec();
+
+        // Corrupt the in-memory file_type (fixed prefix offset 6) so wrote_position
+        // validation fails after the entry has otherwise been fully prepared.
+        seg.mmap.as_mut().unwrap()[6] = 0xFF;
+        let header_before = seg.mmap.as_ref().unwrap()[..seg.header_size as usize].to_vec();
+
+        let result = seg.append_entry_with_index_data(
+            &IndexEntry::new(11, 1_020, 2),
+            Some(&[0x44, 0x55, 0x66]),
+        );
+        assert!(matches!(result, Err(TmslError::InvalidData(_))));
+
+        // Neither the slot nor wrote_count nor any header byte may be published.
+        assert_eq!(seg.wrote_count, 1);
+        assert_eq!(
+            &seg.mmap.as_ref().unwrap()[next_pos..next_pos + stride],
+            &slot_before[..]
+        );
+        assert_eq!(
+            &seg.mmap.as_ref().unwrap()[..seg.header_size as usize],
+            &header_before[..]
+        );
+    }
+
+    #[test]
+    fn test_append_rejects_wrote_position_field_overlapping_slot() {
+        let dir = temp_dir();
+        let sub = dir.join("append_wrote_position_overlap");
+        let _ = std::fs::remove_dir_all(&sub);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut seg = IndexSegment::create(&sub, 0, 4096, 4096, 1_000, 3).unwrap();
+        seg.append_entry_with_index_data(&IndexEntry::new(10, 1_010, 1), Some(&[0x11, 0x22, 0x33]))
+            .unwrap();
+
+        let stride = seg.entry_stride;
+        let next_pos = seg.header_size as usize + seg.wrote_count * stride;
+        let slot_before = seg.mmap.as_ref().unwrap()[next_pos..next_pos + stride].to_vec();
+
+        // Repoint meta_length/state_length so the wrote_position field address
+        // is exactly the next slot (state_start == next_pos). The locator must
+        // reject this instead of letting header publication clobber the slot.
+        let meta_length = (next_pos - 11) as u16;
+        let state_len_off = 9 + meta_length as usize;
+        assert_eq!(state_len_off + 2, next_pos);
+        {
+            let mmap = seg.mmap.as_mut().unwrap();
+            mmap[7..9].copy_from_slice(&meta_length.to_le_bytes());
+            mmap[state_len_off..state_len_off + 2].copy_from_slice(&8u16.to_le_bytes());
+        }
+        let header_before = seg.mmap.as_ref().unwrap()[..seg.header_size as usize].to_vec();
+
+        let result = seg.append_entry_with_index_data(
+            &IndexEntry::new(11, 1_020, 2),
+            Some(&[0x44, 0x55, 0x66]),
+        );
+        assert!(matches!(
+            result,
+            Err(TmslError::InvalidData(msg)) if msg.contains("overlaps entry area")
+        ));
+        assert_eq!(seg.wrote_count, 1);
+        assert_eq!(
+            &seg.mmap.as_ref().unwrap()[next_pos..next_pos + stride],
+            &slot_before[..]
+        );
+        assert_eq!(
+            &seg.mmap.as_ref().unwrap()[..seg.header_size as usize],
+            &header_before[..]
+        );
     }
 
     #[test]
