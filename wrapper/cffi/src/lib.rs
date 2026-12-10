@@ -534,6 +534,31 @@ fn write_alloc_bytes(
     Ok(())
 }
 
+/// Validate point-read output slots and publish timestamp, data pointer, and
+/// length only after allocation succeeds. No output is modified on failure.
+fn write_point_read_outputs(
+    ts: i64,
+    data: &[u8],
+    out_ts: *mut c_longlong,
+    out_data: *mut *mut c_uchar,
+    out_data_len: *mut usize,
+) -> timslite::Result<()> {
+    validate_output_slot(out_ts, "out_ts")?;
+    validate_output_slot(out_data, "out_data")?;
+    validate_output_slot(out_data_len, "out_data_len")?;
+    validate_output_slot_pair(out_ts, "out_ts", out_data, "out_data")?;
+    validate_output_slot_pair(out_ts, "out_ts", out_data_len, "out_data_len")?;
+    validate_output_slot_pair(out_data, "out_data", out_data_len, "out_data_len")?;
+
+    let allocated = alloc_bytes(data)?;
+    unsafe {
+        *out_ts = ts;
+        *out_data = allocated;
+        *out_data_len = data.len();
+    }
+    Ok(())
+}
+
 /// Allocate a caller-owned array of length-delimited dictionary keys.
 ///
 /// The array is only published once every element has been allocated, so a
@@ -1883,6 +1908,107 @@ pub extern "C" fn tmsl_dataset_read_latest_with_index_data(
 }
 
 #[no_mangle]
+pub extern "C" fn tmsl_dataset_read_with_index_filter(
+    dataset: *mut c_void,
+    timestamp: c_longlong,
+    index_filter: *mut c_void,
+    out_ts: *mut c_longlong,
+    out_data: *mut *mut c_uchar,
+    out_data_len: *mut usize,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> c_int {
+    run_int(err_buf, err_buf_len, || {
+        if out_ts.is_null() {
+            return Err(invalid_data("out_ts is null"));
+        }
+        with_compiled_index_filter(index_filter, |index_filter| {
+            with_dataset(dataset, |dataset| {
+                match dataset.read_with_index_filter(timestamp, index_filter)? {
+                    Some((ts, data)) => {
+                        write_point_read_outputs(ts, &data, out_ts, out_data, out_data_len)?;
+                        Ok(0)
+                    }
+                    None => Ok(1),
+                }
+            })
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_read_latest_with_index_filter(
+    dataset: *mut c_void,
+    index_filter: *mut c_void,
+    out_ts: *mut c_longlong,
+    out_data: *mut *mut c_uchar,
+    out_data_len: *mut usize,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> c_int {
+    run_int(err_buf, err_buf_len, || {
+        if out_ts.is_null() {
+            return Err(invalid_data("out_ts is null"));
+        }
+        with_compiled_index_filter(index_filter, |index_filter| {
+            with_dataset(dataset, |dataset| {
+                match dataset.read_latest_with_index_filter(index_filter)? {
+                    Some((ts, data)) => {
+                        write_point_read_outputs(ts, &data, out_ts, out_data, out_data_len)?;
+                        Ok(0)
+                    }
+                    None => Ok(1),
+                }
+            })
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_read_exist_with_index_filter(
+    dataset: *mut c_void,
+    timestamp: c_longlong,
+    index_filter: *mut c_void,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> c_int {
+    run_int(err_buf, err_buf_len, || {
+        with_compiled_index_filter(index_filter, |index_filter| {
+            with_dataset(dataset, |dataset| {
+                Ok(dataset.read_exist_with_index_filter(timestamp, index_filter)? as c_int)
+            })
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_read_length_with_index_filter(
+    dataset: *mut c_void,
+    timestamp: c_longlong,
+    index_filter: *mut c_void,
+    out_len: *mut u32,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> c_int {
+    run_int(err_buf, err_buf_len, || {
+        validate_output_slot(out_len, "out_len")?;
+        with_compiled_index_filter(index_filter, |index_filter| {
+            with_dataset(dataset, |dataset| {
+                match dataset.read_length_with_index_filter(timestamp, index_filter)? {
+                    Some(len) => {
+                        unsafe {
+                            *out_len = len;
+                        }
+                        Ok(0)
+                    }
+                    None => Ok(1),
+                }
+            })
+        })
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn tmsl_dataset_compile_index_filter(
     dataset: *mut c_void,
     json: *const c_char,
@@ -2332,6 +2458,51 @@ pub extern "C" fn tmsl_dataset_query_length_with_index_filter(
                 let rows =
                     dataset.query_length_with_index_filter(start_ts, end_ts, index_filter)?;
                 write_length_entries(rows, out_array, out_array_len)?;
+                Ok(0)
+            })
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_count(
+    dataset: *mut c_void,
+    start_ts: c_longlong,
+    end_ts: c_longlong,
+    out_count: *mut usize,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> c_int {
+    run_int(err_buf, err_buf_len, || {
+        validate_output_slot(out_count, "out_count")?;
+        with_dataset(dataset, |dataset| {
+            let count = dataset.count(start_ts, end_ts)?;
+            unsafe {
+                *out_count = count;
+            }
+            Ok(0)
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_count_with_index_filter(
+    dataset: *mut c_void,
+    start_ts: c_longlong,
+    end_ts: c_longlong,
+    index_filter: *mut c_void,
+    out_count: *mut usize,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> c_int {
+    run_int(err_buf, err_buf_len, || {
+        validate_output_slot(out_count, "out_count")?;
+        with_compiled_index_filter(index_filter, |index_filter| {
+            with_dataset(dataset, |dataset| {
+                let count = dataset.count_with_index_filter(start_ts, end_ts, index_filter)?;
+                unsafe {
+                    *out_count = count;
+                }
                 Ok(0)
             })
         })

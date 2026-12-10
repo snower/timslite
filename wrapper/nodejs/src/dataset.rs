@@ -166,6 +166,55 @@ impl Dataset {
     }
 
     #[napi]
+    pub fn read_with_index_filter(
+        &self,
+        timestamp: BigInt,
+        index_filter: &filter::CompiledIndexFilter,
+    ) -> napi::Result<Option<(BigInt, Buffer)>> {
+        let ts = types::bigint_to_i64(&timestamp)?;
+        let result = errors::wrap(self.inner.read_with_index_filter(ts, &index_filter.inner))?;
+        Ok(result.map(|(ts, data)| (types::i64_to_bigint(ts), types::vec_to_buffer(data))))
+    }
+
+    #[napi]
+    pub fn read_latest_with_index_filter(
+        &self,
+        index_filter: &filter::CompiledIndexFilter,
+    ) -> napi::Result<Option<(BigInt, Buffer)>> {
+        let result = errors::wrap(
+            self.inner
+                .read_latest_with_index_filter(&index_filter.inner),
+        )?;
+        Ok(result.map(|(ts, data)| (types::i64_to_bigint(ts), types::vec_to_buffer(data))))
+    }
+
+    #[napi]
+    pub fn read_exist_with_index_filter(
+        &self,
+        timestamp: BigInt,
+        index_filter: &filter::CompiledIndexFilter,
+    ) -> napi::Result<bool> {
+        let ts = types::bigint_to_i64(&timestamp)?;
+        errors::wrap(
+            self.inner
+                .read_exist_with_index_filter(ts, &index_filter.inner),
+        )
+    }
+
+    #[napi]
+    pub fn read_length_with_index_filter(
+        &self,
+        timestamp: BigInt,
+        index_filter: &filter::CompiledIndexFilter,
+    ) -> napi::Result<Option<u32>> {
+        let ts = types::bigint_to_i64(&timestamp)?;
+        errors::wrap(
+            self.inner
+                .read_length_with_index_filter(ts, &index_filter.inner),
+        )
+    }
+
+    #[napi]
     pub fn query(
         &self,
         start_ts: BigInt,
@@ -337,6 +386,29 @@ impl Dataset {
             .collect())
     }
 
+    #[napi]
+    pub fn count(&self, start_ts: BigInt, end_ts: BigInt) -> napi::Result<f64> {
+        let s = types::bigint_to_i64(&start_ts)?;
+        let e = types::bigint_to_i64(&end_ts)?;
+        count_to_number(errors::wrap(self.inner.count(s, e))?)
+    }
+
+    #[napi]
+    pub fn count_with_index_filter(
+        &self,
+        start_ts: BigInt,
+        end_ts: BigInt,
+        index_filter: &filter::CompiledIndexFilter,
+    ) -> napi::Result<f64> {
+        let s = types::bigint_to_i64(&start_ts)?;
+        let e = types::bigint_to_i64(&end_ts)?;
+        count_to_number(errors::wrap(self.inner.count_with_index_filter(
+            s,
+            e,
+            &index_filter.inner,
+        ))?)
+    }
+
     /// Open (or reuse) a named dictionary owned by this dataset.
     #[napi]
     pub fn open_dictionary(
@@ -392,4 +464,10 @@ impl Dataset {
     pub fn closed(&self) -> bool {
         false
     }
+}
+
+fn count_to_number(count: usize) -> napi::Result<f64> {
+    types::count_to_number(count).ok_or_else(|| {
+        errors::invalid_data("count exceeds Number.MAX_SAFE_INTEGER (9007199254740991)")
+    })
 }

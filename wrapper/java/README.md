@@ -202,6 +202,8 @@ bound to the index width; reusing it on a dataset with a different
 `indexDataSize` is rejected. Iterators keep their filter after the
 `CompiledIndexFilter` handle is closed.
 
+The compiled filter also works with `readWithIndexFilter`, `readLatestWithIndexFilter`, `readExistWithIndexFilter`, and `readLengthWithIndexFilter`; the latest read does not fall back to an earlier match. `count` and `countWithIndexFilter` return a `long` for an inclusive range without reading record data.
+
 ### Encoding and Decoding Index Data Structs
 
 A compiled index struct binds an optional byte-order prefix plus fixed-width

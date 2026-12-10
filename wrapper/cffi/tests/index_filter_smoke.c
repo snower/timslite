@@ -72,6 +72,119 @@ int main(void) {
     void* filter = tmsl_dataset_compile_index_filter(dataset, json, strlen(json), err, sizeof err);
     check(filter != NULL, "tmsl_dataset_compile_index_filter");
 
+    /* Filtered point reads: matched value, miss without output mutation. */
+    int64_t point_ts = -7;
+    unsigned char* point_data = NULL;
+    size_t point_len = 99;
+    check(tmsl_dataset_read_with_index_filter(dataset, 100, filter, &point_ts, &point_data,
+                                              &point_len, err, sizeof err) == 0,
+          "tmsl_dataset_read_with_index_filter hit");
+    check(point_ts == 100 && point_len == 1 && point_data[0] == 'a', "filtered read value");
+    tmsl_data_free(point_data);
+
+    point_ts = -7;
+    point_data = NULL;
+    point_len = 99;
+    check(tmsl_dataset_read_with_index_filter(dataset, 101, filter, &point_ts, &point_data,
+                                              &point_len, err, sizeof err) == 1,
+          "tmsl_dataset_read_with_index_filter miss");
+    check(point_ts == -7 && point_data == NULL && point_len == 99, "filtered read miss outputs");
+
+    /* Latest only checks the latest written timestamp (101, non-matching). */
+    point_ts = -7;
+    point_data = NULL;
+    point_len = 99;
+    check(tmsl_dataset_read_latest_with_index_filter(dataset, filter, &point_ts, &point_data,
+                                                     &point_len, err, sizeof err) == 1,
+          "tmsl_dataset_read_latest_with_index_filter no fallback");
+    check(point_ts == -7 && point_data == NULL && point_len == 99,
+          "filtered latest miss outputs");
+
+    /* On a hit, a missing data output must not publish the timestamp or data. */
+    point_ts = -7;
+    point_len = 99;
+    check(tmsl_dataset_read_with_index_filter(dataset, 100, filter, &point_ts, NULL, &point_len,
+                                              err, sizeof err) == -1,
+          "filtered read null data rejected");
+    check(point_ts == -7 && point_len == 99, "filtered read null data preserves outputs");
+
+    point_ts = -7;
+    point_data = NULL;
+    point_len = 99;
+    check(tmsl_dataset_read_with_index_filter(dataset, 100, filter, &point_ts, &point_data, NULL,
+                                              err, sizeof err) == -1,
+          "filtered read null length rejected");
+    check(point_ts == -7 && point_data == NULL, "filtered read null length preserves outputs");
+
+    check(tmsl_dataset_read_exist_with_index_filter(dataset, 100, filter, err, sizeof err) == 1,
+          "filtered exist hit");
+    check(tmsl_dataset_read_exist_with_index_filter(dataset, 101, filter, err, sizeof err) == 0,
+          "filtered exist mismatch");
+    check(tmsl_dataset_read_exist_with_index_filter(dataset, 102, filter, err, sizeof err) == 0,
+          "filtered exist absent");
+
+    uint32_t point_data_len = 123;
+    check(tmsl_dataset_read_length_with_index_filter(dataset, 100, filter, &point_data_len, err,
+                                                     sizeof err) == 0,
+          "filtered length hit");
+    check(point_data_len == 1, "filtered length value");
+    point_data_len = 123;
+    check(tmsl_dataset_read_length_with_index_filter(dataset, 101, filter, &point_data_len, err,
+                                                     sizeof err) == 1,
+          "filtered length miss");
+    check(point_data_len == 123, "filtered length miss output");
+
+    /* Inclusive counts; zero matches and reversed ranges are not errors. */
+    size_t range_count = 99;
+    check(tmsl_dataset_count(dataset, 100, 101, &range_count, err, sizeof err) == 0,
+          "tmsl_dataset_count");
+    check(range_count == 2, "unfiltered count value");
+    range_count = 99;
+    check(tmsl_dataset_count_with_index_filter(dataset, 100, 101, filter, &range_count, err,
+                                               sizeof err) == 0,
+          "tmsl_dataset_count_with_index_filter");
+    check(range_count == 1, "filtered count value");
+    range_count = 99;
+    check(tmsl_dataset_count_with_index_filter(dataset, 101, 101, filter, &range_count, err,
+                                               sizeof err) == 0,
+          "filtered zero count");
+    check(range_count == 0, "filtered zero count value");
+    range_count = 99;
+    check(tmsl_dataset_count_with_index_filter(dataset, 101, 100, filter, &range_count, err,
+                                               sizeof err) == 0,
+          "filtered reversed count");
+    check(range_count == 0, "filtered reversed count value");
+
+    range_count = 77;
+    check(tmsl_dataset_count(dataset, 100, 101, NULL, err, sizeof err) == -1,
+          "count requires out_count");
+    check(range_count == 77, "count null output untouched");
+
+    /* Wrong-width filters are errors even when no row matches. */
+    TmslDatasetConfigFFI narrow_config = config;
+    narrow_config.index_data_size = 4;
+    void* narrow_dataset =
+        tmsl_dataset_create_with_config(store, "smoke-narrow", "kind", &narrow_config, err,
+                                        sizeof err);
+    check(narrow_dataset != NULL, "create narrow dataset");
+
+    point_ts = -7;
+    point_data = NULL;
+    point_len = 99;
+    check(tmsl_dataset_read_with_index_filter(narrow_dataset, 100, filter, &point_ts, &point_data,
+                                              &point_len, err, sizeof err) == -1,
+          "filtered read width mismatch");
+    check(point_ts == -7 && point_data == NULL && point_len == 99,
+          "filtered read width mismatch outputs");
+
+    range_count = 55;
+    check(tmsl_dataset_count_with_index_filter(narrow_dataset, 100, 101, filter, &range_count, err,
+                                               sizeof err) == -1,
+          "filtered count width mismatch");
+    check(range_count == 55, "filtered count width mismatch output");
+
+    check(tmsl_dataset_close(narrow_dataset, err, sizeof err) == 0, "close narrow dataset");
+
     unsigned char* bitmap = NULL;
     size_t bitmap_len = 0;
     check(tmsl_dataset_query_exist_with_index_filter(dataset, 100, 103, filter, &bitmap,
@@ -116,6 +229,29 @@ int main(void) {
     check(tmsl_length_iter_next(length_iter, &ts, &data_len, err, sizeof err) == 1,
           "length iter exhausted");
     tmsl_length_iter_close(length_iter);
+
+    /* Latest output-preservation on a matching record. */
+    check(tmsl_dataset_write_with_index_data(dataset, 104, (const unsigned char*)"c", 1,
+                                             max_index, sizeof max_index, err, sizeof err) == 0,
+          "write latest matching ts 104");
+    filter = tmsl_dataset_compile_index_filter(dataset, json, strlen(json), err, sizeof err);
+    check(filter != NULL, "recompile filter");
+
+    point_ts = -7;
+    point_len = 99;
+    check(tmsl_dataset_read_latest_with_index_filter(dataset, filter, &point_ts, NULL, &point_len,
+                                                     err, sizeof err) == -1,
+          "filtered latest null data rejected");
+    check(point_ts == -7 && point_len == 99, "filtered latest null data preserves outputs");
+
+    point_ts = -7;
+    point_data = NULL;
+    point_len = 99;
+    check(tmsl_dataset_read_latest_with_index_filter(dataset, filter, &point_ts, &point_data, NULL,
+                                                     err, sizeof err) == -1,
+          "filtered latest null length rejected");
+    check(point_ts == -7 && point_data == NULL, "filtered latest null length preserves outputs");
+    tmsl_compiled_index_filter_free(filter);
 
     check(tmsl_dataset_close(dataset, err, sizeof err) == 0, "tmsl_dataset_close");
     check(tmsl_store_close(store, err, sizeof err) == 0, "tmsl_store_close");

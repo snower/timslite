@@ -262,6 +262,131 @@ describe("index filter", () => {
     });
   });
 
+  it("reads points only when the index filter matches", () => {
+    withStore((store) => {
+      const ds = seed(store);
+      const filter = ds.compileIndexFilter({ "<Q0": U64_MAX });
+
+      const hit = ds.readWithIndexFilter(1n, filter);
+      assert(hit !== null);
+      assert.equal(typeof hit[0], "bigint");
+      assert.equal(hit[0], 1n);
+      assert.deepEqual(Buffer.from(hit[1]), Buffer.from("max"));
+
+      assert.equal(ds.readWithIndexFilter(2n, filter), null);
+      assert.equal(ds.readWithIndexFilter(99n, filter), null);
+
+      assert.equal(ds.readExistWithIndexFilter(1n, filter), true);
+      assert.equal(ds.readExistWithIndexFilter(2n, filter), false);
+      assert.equal(ds.readExistWithIndexFilter(99n, filter), false);
+
+      assert.equal(ds.readLengthWithIndexFilter(1n, filter), 3);
+      assert.equal(ds.readLengthWithIndexFilter(2n, filter), null);
+      assert.equal(ds.readLengthWithIndexFilter(99n, filter), null);
+
+      ds.close();
+    });
+  });
+
+  it("returns length zero and existence for a stored empty record", () => {
+    withStore((store) => {
+      store.createDataset("empty", "data", { indexDataSize: 8 });
+      const ds = store.openDataset("empty", "data");
+      ds.writeWithIndexData(1n, Buffer.alloc(0), u64Le(7n));
+      const filter = ds.compileIndexFilter({ "<Q0": 7n });
+
+      assert.equal(ds.readExistWithIndexFilter(1n, filter), true);
+      assert.equal(ds.readLengthWithIndexFilter(1n, filter), 0);
+      const record = ds.readWithIndexFilter(1n, filter);
+      assert(record !== null);
+      assert.equal(record[1].length, 0);
+
+      ds.close();
+    });
+  });
+
+  it("never falls back from the latest written timestamp", () => {
+    withStore((store) => {
+      const ds = seed(store);
+
+      const maxFilter = ds.compileIndexFilter({ "<Q0": U64_MAX });
+      assert.equal(ds.readLatestWithIndexFilter(maxFilter), null);
+
+      const oneFilter = ds.compileIndexFilter({ "<Q0": 1n });
+      const latest = ds.readLatestWithIndexFilter(oneFilter);
+      assert(latest !== null);
+      assert.equal(latest[0], 4n);
+      assert.deepEqual(Buffer.from(latest[1]), Buffer.from("one"));
+
+      ds.close();
+    });
+  });
+
+  it("counts the inclusive range as an ordinary number", () => {
+    withStore((store) => {
+      const ds = seed(store);
+      assert.equal(typeof ds.count(1n, 4n), "number");
+      assert.equal(ds.count(1n, 4n), 4);
+      assert.equal(ds.count(2n, 3n), 2);
+      assert.equal(ds.count(4n, 1n), 0);
+      assert.equal(ds.count(10n, 20n), 0);
+
+      const filter = ds.compileIndexFilter({ "<Q0": U64_MAX });
+      assert.equal(ds.countWithIndexFilter(1n, 4n, filter), 1);
+      assert.equal(ds.countWithIndexFilter(2n, 4n, filter), 0);
+      assert.equal(ds.countWithIndexFilter(4n, 1n, filter), 0);
+
+      store.createDataset("negative", "data");
+      const negative = store.openDataset("negative", "data");
+      negative.write(-2n, Buffer.from("minus-two"));
+      negative.write(-1n, Buffer.from("minus-one"));
+      assert.equal(negative.count(-2n, -1n), 2);
+      assert.equal(negative.count(-1n, -2n), 0);
+      assert.equal(negative.count(-3n, -3n), 0);
+
+      negative.close();
+      ds.close();
+    });
+  });
+
+  it("rejects cross-width reuse on absent points, latest and counts", () => {
+    withStore((store) => {
+      store.createDataset("rf-w8", "data", { indexDataSize: 8 });
+      store.createDataset("rf-w4", "data", { indexDataSize: 4 });
+      const ds8 = store.openDataset("rf-w8", "data");
+      const ds4 = store.openDataset("rf-w4", "data");
+      const filter = ds8.compileIndexFilter({ "<Q0": 1n });
+
+      assert.throws(
+        () => ds4.readWithIndexFilter(99n, filter),
+        /TMSL_INVALID_DATA/,
+      );
+      assert.throws(
+        () => ds4.readLatestWithIndexFilter(filter),
+        /TMSL_INVALID_DATA/,
+      );
+      assert.throws(
+        () => ds4.readExistWithIndexFilter(99n, filter),
+        /TMSL_INVALID_DATA/,
+      );
+      assert.throws(
+        () => ds4.readLengthWithIndexFilter(99n, filter),
+        /TMSL_INVALID_DATA/,
+      );
+      assert.throws(
+        () => ds4.countWithIndexFilter(10n, 10n, filter),
+        /TMSL_INVALID_DATA/,
+      );
+      assert.throws(
+        () => ds4.countWithIndexFilter(10n, 1n, filter),
+        /TMSL_INVALID_DATA/,
+      );
+
+      ds8.close();
+      ds4.close();
+    });
+  });
+
   it("rejects pathological negative bigints and huge arrays without aborting the harness", () => {
     const indexPath = join(fileURLToPath(new URL(".", import.meta.url)), "..", "index.js");
     const childScript = `

@@ -1955,6 +1955,782 @@ fn cffi_compiled_index_filter_rejects_invalid_input_and_width_mismatch() {
     assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
 }
 
+#[test]
+fn cffi_index_filter_point_reads_and_counts() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let config = index_filter_config(8);
+    let dataset = create_dataset(
+        store,
+        &kind,
+        "index-filter-points",
+        &config,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+
+    write_indexed(dataset, -1, b"neg", &u64::MAX.to_le_bytes(), &mut err);
+    write_indexed(dataset, 100, b"a", &u64::MAX.to_le_bytes(), &mut err);
+    write_indexed(dataset, 101, b"bb", &1u64.to_le_bytes(), &mut err);
+    write_indexed(dataset, 102, b"", &u64::MAX.to_le_bytes(), &mut err);
+    write_indexed(dataset, 103, b"dddd", &1u64.to_le_bytes(), &mut err);
+
+    let filter = unsafe { compile_json(dataset, br#"{"<Q0":18446744073709551615}"#, &mut err) };
+    assert!(!filter.is_null(), "compile failed: {}", error_text(&err));
+
+    let mut ts = 0i64;
+    let mut data: *mut c_uchar = ptr::null_mut();
+    let mut data_len = 0usize;
+    assert_eq!(
+        tmsl_dataset_read_with_index_filter(
+            dataset,
+            100,
+            filter,
+            &mut ts,
+            &mut data,
+            &mut data_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "filtered read failed: {}",
+        error_text(&err)
+    );
+    assert_eq!(ts, 100);
+    assert_eq!(unsafe { std::slice::from_raw_parts(data, data_len) }, b"a");
+    tmsl_data_free(data.cast::<c_void>());
+
+    // A same-timestamp record with non-matching index data is a miss.
+    ts = -7;
+    data = ptr::null_mut();
+    data_len = 99;
+    assert_eq!(
+        tmsl_dataset_read_with_index_filter(
+            dataset,
+            101,
+            filter,
+            &mut ts,
+            &mut data,
+            &mut data_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        1
+    );
+    assert_eq!(ts, -7);
+    assert!(data.is_null());
+    assert_eq!(data_len, 99);
+
+    // A stored empty record is a hit with zero length.
+    ts = -7;
+    data = ptr::null_mut();
+    data_len = 99;
+    assert_eq!(
+        tmsl_dataset_read_with_index_filter(
+            dataset,
+            102,
+            filter,
+            &mut ts,
+            &mut data,
+            &mut data_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "empty filtered read failed: {}",
+        error_text(&err)
+    );
+    assert_eq!(ts, 102);
+    assert!(data.is_null());
+    assert_eq!(data_len, 0);
+
+    // Negative timestamps remain exact.
+    ts = 0;
+    data = ptr::null_mut();
+    data_len = 0;
+    assert_eq!(
+        tmsl_dataset_read_with_index_filter(
+            dataset,
+            -1,
+            filter,
+            &mut ts,
+            &mut data,
+            &mut data_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "negative filtered read failed: {}",
+        error_text(&err)
+    );
+    assert_eq!(ts, -1);
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(data, data_len) },
+        b"neg"
+    );
+    tmsl_data_free(data.cast::<c_void>());
+
+    // Latest only checks the latest written timestamp; it must not fall back
+    // to older matching records (102 or 100).
+    ts = -7;
+    data = ptr::null_mut();
+    data_len = 99;
+    assert_eq!(
+        tmsl_dataset_read_latest_with_index_filter(
+            dataset,
+            filter,
+            &mut ts,
+            &mut data,
+            &mut data_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        1
+    );
+    assert_eq!(ts, -7);
+    assert!(data.is_null());
+    assert_eq!(data_len, 99);
+
+    // After a matching latest write the same call succeeds.
+    write_indexed(dataset, 104, b"eeeee", &u64::MAX.to_le_bytes(), &mut err);
+    ts = -7;
+    data = ptr::null_mut();
+    data_len = 0;
+    assert_eq!(
+        tmsl_dataset_read_latest_with_index_filter(
+            dataset,
+            filter,
+            &mut ts,
+            &mut data,
+            &mut data_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "latest filtered read failed: {}",
+        error_text(&err)
+    );
+    assert_eq!(ts, 104);
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(data, data_len) },
+        b"eeeee"
+    );
+    tmsl_data_free(data.cast::<c_void>());
+
+    // Existence follows the same matched-index semantics, including empty data.
+    assert_eq!(
+        tmsl_dataset_read_exist_with_index_filter(dataset, -1, filter, err.as_mut_ptr(), err.len()),
+        1
+    );
+    assert_eq!(
+        tmsl_dataset_read_exist_with_index_filter(
+            dataset,
+            100,
+            filter,
+            err.as_mut_ptr(),
+            err.len()
+        ),
+        1
+    );
+    assert_eq!(
+        tmsl_dataset_read_exist_with_index_filter(
+            dataset,
+            101,
+            filter,
+            err.as_mut_ptr(),
+            err.len()
+        ),
+        0
+    );
+    assert_eq!(
+        tmsl_dataset_read_exist_with_index_filter(
+            dataset,
+            102,
+            filter,
+            err.as_mut_ptr(),
+            err.len()
+        ),
+        1
+    );
+    assert_eq!(
+        tmsl_dataset_read_exist_with_index_filter(
+            dataset,
+            105,
+            filter,
+            err.as_mut_ptr(),
+            err.len()
+        ),
+        0
+    );
+
+    let mut out_len = 123u32;
+    assert_eq!(
+        tmsl_dataset_read_length_with_index_filter(
+            dataset,
+            -1,
+            filter,
+            &mut out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0
+    );
+    assert_eq!(out_len, 3);
+    out_len = 123;
+    assert_eq!(
+        tmsl_dataset_read_length_with_index_filter(
+            dataset,
+            100,
+            filter,
+            &mut out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0
+    );
+    assert_eq!(out_len, 1);
+    out_len = 123;
+    assert_eq!(
+        tmsl_dataset_read_length_with_index_filter(
+            dataset,
+            101,
+            filter,
+            &mut out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        1
+    );
+    assert_eq!(out_len, 123);
+    out_len = 123;
+    assert_eq!(
+        tmsl_dataset_read_length_with_index_filter(
+            dataset,
+            102,
+            filter,
+            &mut out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0
+    );
+    assert_eq!(out_len, 0);
+    out_len = 123;
+    assert_eq!(
+        tmsl_dataset_read_length_with_index_filter(
+            dataset,
+            103,
+            filter,
+            &mut out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        1
+    );
+    assert_eq!(out_len, 123);
+
+    // Unfiltered and filtered counts cover the inclusive range.
+    let mut count = usize::MAX;
+    assert_eq!(
+        tmsl_dataset_count(dataset, -1, 104, &mut count, err.as_mut_ptr(), err.len()),
+        0,
+        "count failed: {}",
+        error_text(&err)
+    );
+    assert_eq!(count, 6);
+    count = usize::MAX;
+    assert_eq!(
+        tmsl_dataset_count_with_index_filter(
+            dataset,
+            -1,
+            104,
+            filter,
+            &mut count,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "filtered count failed: {}",
+        error_text(&err)
+    );
+    assert_eq!(count, 4);
+    count = usize::MAX;
+    assert_eq!(
+        tmsl_dataset_count_with_index_filter(
+            dataset,
+            102,
+            102,
+            filter,
+            &mut count,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0
+    );
+    assert_eq!(count, 1);
+
+    // Reversed ranges and empty ranges are zero, not errors.
+    count = usize::MAX;
+    assert_eq!(
+        tmsl_dataset_count_with_index_filter(
+            dataset,
+            104,
+            -1,
+            filter,
+            &mut count,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0
+    );
+    assert_eq!(count, 0);
+    count = usize::MAX;
+    assert_eq!(
+        tmsl_dataset_count(dataset, 104, -1, &mut count, err.as_mut_ptr(), err.len()),
+        0
+    );
+    assert_eq!(count, 0);
+    count = usize::MAX;
+    assert_eq!(
+        tmsl_dataset_count_with_index_filter(
+            dataset,
+            200,
+            300,
+            filter,
+            &mut count,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0
+    );
+    assert_eq!(count, 0);
+
+    // Zero matches are distinguishable from an error.
+    let zero_filter = unsafe { compile_json(dataset, br#"{"<Q0":2}"#, &mut err) };
+    assert!(
+        !zero_filter.is_null(),
+        "zero filter compile failed: {}",
+        error_text(&err)
+    );
+    count = usize::MAX;
+    assert_eq!(
+        tmsl_dataset_count_with_index_filter(
+            dataset,
+            -1,
+            104,
+            zero_filter,
+            &mut count,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0
+    );
+    assert_eq!(count, 0);
+    ts = -7;
+    data = ptr::null_mut();
+    data_len = 99;
+    assert_eq!(
+        tmsl_dataset_read_with_index_filter(
+            dataset,
+            100,
+            zero_filter,
+            &mut ts,
+            &mut data,
+            &mut data_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        1
+    );
+    assert_eq!(ts, -7);
+    assert!(data.is_null());
+    assert_eq!(data_len, 99);
+
+    tmsl_compiled_index_filter_free(zero_filter);
+    tmsl_compiled_index_filter_free(filter);
+    close_dataset(dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}
+
+#[test]
+fn cffi_index_filter_point_reads_and_counts_failures() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let wide = index_filter_config(8);
+    let wide_dataset = create_dataset(
+        store,
+        &kind,
+        "index-filter-failures-wide",
+        &wide,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(
+        !wide_dataset.is_null(),
+        "create failed: {}",
+        error_text(&err)
+    );
+    write_indexed(wide_dataset, 10, b"x", &u64::MAX.to_le_bytes(), &mut err);
+    let filter = unsafe { compile_json(wide_dataset, br#"{"<Q0":1}"#, &mut err) };
+    assert!(!filter.is_null(), "compile failed: {}", error_text(&err));
+
+    let narrow = index_filter_config(4);
+    let narrow_dataset = create_dataset(
+        store,
+        &kind,
+        "index-filter-failures-narrow",
+        &narrow,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(
+        !narrow_dataset.is_null(),
+        "create failed: {}",
+        error_text(&err)
+    );
+
+    let sentinel_ts = -1234i64;
+    let sentinel_data = 0xdead_beef as *mut c_uchar;
+    let sentinel_len = 77usize;
+
+    // Wrong-width filters fail point reads without publishing outputs.
+    let mut ts = sentinel_ts;
+    let mut data = sentinel_data;
+    let mut data_len = sentinel_len;
+    assert_eq!(
+        tmsl_dataset_read_with_index_filter(
+            narrow_dataset,
+            10,
+            filter,
+            &mut ts,
+            &mut data,
+            &mut data_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(ts, sentinel_ts);
+    assert_eq!(data, sentinel_data);
+    assert_eq!(data_len, sentinel_len);
+    assert!(error_text(&err).contains("does not match"));
+
+    ts = sentinel_ts;
+    data = sentinel_data;
+    data_len = sentinel_len;
+    assert_eq!(
+        tmsl_dataset_read_latest_with_index_filter(
+            narrow_dataset,
+            filter,
+            &mut ts,
+            &mut data,
+            &mut data_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(ts, sentinel_ts);
+    assert_eq!(data, sentinel_data);
+    assert_eq!(data_len, sentinel_len);
+
+    let mut out_len = 0xabcdu32;
+    assert_eq!(
+        tmsl_dataset_read_length_with_index_filter(
+            narrow_dataset,
+            10,
+            filter,
+            &mut out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(out_len, 0xabcdu32);
+
+    assert_eq!(
+        tmsl_dataset_read_exist_with_index_filter(
+            narrow_dataset,
+            10,
+            filter,
+            err.as_mut_ptr(),
+            err.len()
+        ),
+        -1
+    );
+
+    // Wrong-width counts fail without touching the required count output.
+    let mut count = 55usize;
+    assert_eq!(
+        tmsl_dataset_count_with_index_filter(
+            narrow_dataset,
+            0,
+            100,
+            filter,
+            &mut count,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(count, 55);
+    assert!(error_text(&err).contains("does not match"));
+
+    // A missing required count output is rejected.
+    assert_eq!(
+        tmsl_dataset_count(
+            wide_dataset,
+            0,
+            100,
+            ptr::null_mut(),
+            err.as_mut_ptr(),
+            err.len()
+        ),
+        -1
+    );
+    assert!(error_text(&err).contains("out_count is null"));
+    assert_eq!(
+        tmsl_dataset_count_with_index_filter(
+            wide_dataset,
+            0,
+            100,
+            filter,
+            ptr::null_mut(),
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+
+    // A misaligned count output slot is rejected before writing.
+    let mut storage = [0usize; 2];
+    let misaligned = unsafe { storage.as_mut_ptr().cast::<u8>().add(1) }.cast::<usize>();
+    assert_eq!(
+        tmsl_dataset_count(
+            wide_dataset,
+            0,
+            100,
+            misaligned,
+            err.as_mut_ptr(),
+            err.len()
+        ),
+        -1
+    );
+    assert!(error_text(&err).contains("misaligned"));
+
+    // Null filters fail and leave outputs untouched.
+    ts = sentinel_ts;
+    data = sentinel_data;
+    data_len = sentinel_len;
+    assert_eq!(
+        tmsl_dataset_read_with_index_filter(
+            wide_dataset,
+            10,
+            ptr::null_mut(),
+            &mut ts,
+            &mut data,
+            &mut data_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(ts, sentinel_ts);
+    assert_eq!(data, sentinel_data);
+    assert_eq!(data_len, sentinel_len);
+    assert!(error_text(&err).contains("compiled index filter is null"));
+
+    count = 55;
+    assert_eq!(
+        tmsl_dataset_count_with_index_filter(
+            wide_dataset,
+            0,
+            100,
+            ptr::null_mut(),
+            &mut count,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(count, 55);
+
+    tmsl_compiled_index_filter_free(filter);
+    close_dataset(narrow_dataset, &mut err);
+    close_dataset(wide_dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}
+
+#[test]
+fn cffi_index_filter_point_reads_preserve_outputs_on_hit_errors() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let config = index_filter_config(8);
+    let dataset = create_dataset(
+        store,
+        &kind,
+        "index-filter-hit-errors",
+        &config,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+    write_indexed(dataset, 10, b"payload", &u64::MAX.to_le_bytes(), &mut err);
+
+    let filter = unsafe { compile_json(dataset, br#"{"<Q0":18446744073709551615}"#, &mut err) };
+    assert!(!filter.is_null(), "compile failed: {}", error_text(&err));
+
+    let sentinel_ts = -4321i64;
+    let sentinel_data = 0xdead_beef as *mut c_uchar;
+    let sentinel_len = 123usize;
+
+    // A matching read with a null data output must not publish the timestamp.
+    let mut ts = sentinel_ts;
+    let mut out_data = sentinel_data;
+    let mut out_len = sentinel_len;
+    assert_eq!(
+        tmsl_dataset_read_with_index_filter(
+            dataset,
+            10,
+            filter,
+            &mut ts,
+            ptr::null_mut(),
+            &mut out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(ts, sentinel_ts);
+    assert_eq!(out_len, sentinel_len);
+
+    // A matching read with a null length output must not publish data or
+    // timestamp either.
+    ts = sentinel_ts;
+    out_data = sentinel_data;
+    out_len = sentinel_len;
+    assert_eq!(
+        tmsl_dataset_read_with_index_filter(
+            dataset,
+            10,
+            filter,
+            &mut ts,
+            &mut out_data,
+            ptr::null_mut(),
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(ts, sentinel_ts);
+    assert_eq!(out_data, sentinel_data);
+
+    // The latest variant follows the same publish-after-validate contract.
+    ts = sentinel_ts;
+    out_data = sentinel_data;
+    out_len = sentinel_len;
+    assert_eq!(
+        tmsl_dataset_read_latest_with_index_filter(
+            dataset,
+            filter,
+            &mut ts,
+            ptr::null_mut(),
+            &mut out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(ts, sentinel_ts);
+    assert_eq!(out_len, sentinel_len);
+
+    ts = sentinel_ts;
+    out_data = sentinel_data;
+    out_len = sentinel_len;
+    assert_eq!(
+        tmsl_dataset_read_latest_with_index_filter(
+            dataset,
+            filter,
+            &mut ts,
+            &mut out_data,
+            ptr::null_mut(),
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(ts, sentinel_ts);
+    assert_eq!(out_data, sentinel_data);
+    assert_eq!(out_len, sentinel_len);
+
+    // A valid call still publishes all outputs after those failures.
+    ts = 0;
+    out_data = ptr::null_mut();
+    out_len = 0;
+    assert_eq!(
+        tmsl_dataset_read_with_index_filter(
+            dataset,
+            10,
+            filter,
+            &mut ts,
+            &mut out_data,
+            &mut out_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "valid filtered read failed: {}",
+        error_text(&err)
+    );
+    assert_eq!(ts, 10);
+    assert_eq!(out_len, b"payload".len());
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(out_data, out_len) },
+        b"payload"
+    );
+    tmsl_data_free(out_data.cast::<c_void>());
+
+    tmsl_compiled_index_filter_free(filter);
+    close_dataset(dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}
+
+#[test]
+fn cffi_index_filter_read_length_rejects_misaligned_output() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let config = index_filter_config(8);
+    let dataset = create_dataset(
+        store,
+        &kind,
+        "index-filter-length-align",
+        &config,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+    write_indexed(dataset, 10, b"payload", &u64::MAX.to_le_bytes(), &mut err);
+    let filter = unsafe { compile_json(dataset, br#"{"<Q0":18446744073709551615}"#, &mut err) };
+    assert!(!filter.is_null(), "compile failed: {}", error_text(&err));
+
+    let mut storage = [0u32; 2];
+    let misaligned = unsafe { storage.as_mut_ptr().cast::<u8>().add(1) }.cast::<u32>();
+    assert_eq!(
+        tmsl_dataset_read_length_with_index_filter(
+            dataset,
+            10,
+            filter,
+            misaligned,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(storage, [0u32, 0u32]);
+    assert!(error_text(&err).contains("misaligned"));
+
+    tmsl_compiled_index_filter_free(filter);
+    close_dataset(dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}
+
 fn dictionary_key_identifier(
     dictionary: *mut c_void,
     key: &[u8],

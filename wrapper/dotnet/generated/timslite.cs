@@ -923,6 +923,18 @@ static class _UniFFILib {
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
     static _UniFFILib() {
         _UniFFILib.uniffiCheckContractApiVersion();
         _UniFFILib.uniffiCheckApiChecksums();
@@ -1081,6 +1093,28 @@ static class _UniFFILib {
     public static extern
 #endif
      ulong uniffi_timslite_dotnet_fn_method_datasetbridge_compile_index_struct(ulong @ptr,RustBuffer @format,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     ulong uniffi_timslite_dotnet_fn_method_datasetbridge_count(ulong @ptr,long @startTs,long @endTs,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     ulong uniffi_timslite_dotnet_fn_method_datasetbridge_count_with_index_filter(ulong @ptr,long @startTs,long @endTs,ulong @indexFilter,ref UniffiRustCallStatus _uniffi_out_err
     );
 
     #if NET8_0_OR_GREATER
@@ -1278,6 +1312,17 @@ static class _UniFFILib {
     [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     sbyte uniffi_timslite_dotnet_fn_method_datasetbridge_read_exist_with_index_filter(ulong @ptr,long @timestamp,ulong @indexFilter,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      RustBuffer uniffi_timslite_dotnet_fn_method_datasetbridge_read_latest(ulong @ptr,ref UniffiRustCallStatus _uniffi_out_err
     );
 
@@ -1300,6 +1345,17 @@ static class _UniFFILib {
     [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     RustBuffer uniffi_timslite_dotnet_fn_method_datasetbridge_read_latest_with_index_filter(ulong @ptr,ulong @indexFilter,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      RustBuffer uniffi_timslite_dotnet_fn_method_datasetbridge_read_length(ulong @ptr,long @timestamp,ref UniffiRustCallStatus _uniffi_out_err
     );
 
@@ -1311,7 +1367,29 @@ static class _UniFFILib {
     [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     RustBuffer uniffi_timslite_dotnet_fn_method_datasetbridge_read_length_with_index_filter(ulong @ptr,long @timestamp,ulong @indexFilter,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      RustBuffer uniffi_timslite_dotnet_fn_method_datasetbridge_read_with_index_data(ulong @ptr,long @timestamp,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     RustBuffer uniffi_timslite_dotnet_fn_method_datasetbridge_read_with_index_filter(ulong @ptr,long @timestamp,ulong @indexFilter,ref UniffiRustCallStatus _uniffi_out_err
     );
 
     #if NET8_0_OR_GREATER
@@ -2730,6 +2808,28 @@ static class _UniFFILib {
     [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_count(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_count_with_index_filter(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_delete(
     );
 
@@ -2917,6 +3017,17 @@ static class _UniFFILib {
     [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_read_exist_with_index_filter(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_read_latest(
     );
 
@@ -2939,6 +3050,17 @@ static class _UniFFILib {
     [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_read_latest_with_index_filter(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_read_length(
     );
 
@@ -2950,7 +3072,29 @@ static class _UniFFILib {
     [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_read_length_with_index_filter(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_read_with_index_data(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_read_with_index_filter(
     );
 
     #if NET8_0_OR_GREATER
@@ -3578,6 +3722,18 @@ static class _UniFFILib {
             }
         }
         {
+            var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_count();
+            if (checksum != 56153) {
+                throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_count` checksum `56153`, library returned `{checksum}`");
+            }
+        }
+        {
+            var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_count_with_index_filter();
+            if (checksum != 11856) {
+                throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_count_with_index_filter` checksum `11856`, library returned `{checksum}`");
+            }
+        }
+        {
             var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_delete();
             if (checksum != 37882) {
                 throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_delete` checksum `37882`, library returned `{checksum}`");
@@ -3680,6 +3836,12 @@ static class _UniFFILib {
             }
         }
         {
+            var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_read_exist_with_index_filter();
+            if (checksum != 6837) {
+                throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_read_exist_with_index_filter` checksum `6837`, library returned `{checksum}`");
+            }
+        }
+        {
             var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_read_latest();
             if (checksum != 21931) {
                 throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_read_latest` checksum `21931`, library returned `{checksum}`");
@@ -3692,15 +3854,33 @@ static class _UniFFILib {
             }
         }
         {
+            var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_read_latest_with_index_filter();
+            if (checksum != 49959) {
+                throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_read_latest_with_index_filter` checksum `49959`, library returned `{checksum}`");
+            }
+        }
+        {
             var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_read_length();
             if (checksum != 4360) {
                 throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_read_length` checksum `4360`, library returned `{checksum}`");
             }
         }
         {
+            var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_read_length_with_index_filter();
+            if (checksum != 24944) {
+                throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_read_length_with_index_filter` checksum `24944`, library returned `{checksum}`");
+            }
+        }
+        {
             var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_read_with_index_data();
             if (checksum != 35190) {
                 throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_read_with_index_data` checksum `35190`, library returned `{checksum}`");
+            }
+        }
+        {
+            var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_read_with_index_filter();
+            if (checksum != 30454) {
+                throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_read_with_index_filter` checksum `30454`, library returned `{checksum}`");
             }
         }
         {
@@ -4572,6 +4752,10 @@ internal interface IDatasetBridge {
     /// <exception cref="TmslException"></exception>
     CompiledIndexStructBridge CompileIndexStruct(string @format);
     /// <exception cref="TmslException"></exception>
+    ulong Count(long @startTs, long @endTs);
+    /// <exception cref="TmslException"></exception>
+    ulong CountWithIndexFilter(long @startTs, long @endTs, CompiledIndexFilterBridge @indexFilter);
+    /// <exception cref="TmslException"></exception>
     void Delete(long @timestamp);
     /// <exception cref="TmslException"></exception>
     void Flush();
@@ -4604,13 +4788,21 @@ internal interface IDatasetBridge {
     /// <exception cref="TmslException"></exception>
     bool ReadExist(long @timestamp);
     /// <exception cref="TmslException"></exception>
+    bool ReadExistWithIndexFilter(long @timestamp, CompiledIndexFilterBridge @indexFilter);
+    /// <exception cref="TmslException"></exception>
     Record? ReadLatest();
     /// <exception cref="TmslException"></exception>
     RecordWithIndexData? ReadLatestWithIndexData();
     /// <exception cref="TmslException"></exception>
+    Record? ReadLatestWithIndexFilter(CompiledIndexFilterBridge @indexFilter);
+    /// <exception cref="TmslException"></exception>
     uint? ReadLength(long @timestamp);
     /// <exception cref="TmslException"></exception>
+    uint? ReadLengthWithIndexFilter(long @timestamp, CompiledIndexFilterBridge @indexFilter);
+    /// <exception cref="TmslException"></exception>
     RecordWithIndexData? ReadWithIndexData(long @timestamp);
+    /// <exception cref="TmslException"></exception>
+    Record? ReadWithIndexFilter(long @timestamp, CompiledIndexFilterBridge @indexFilter);
     /// <exception cref="TmslException"></exception>
     void Write(long @timestamp, byte[] @data);
     /// <exception cref="TmslException"></exception>
@@ -4763,6 +4955,24 @@ internal class DatasetBridge : IDatasetBridge, IDisposable {
         return CallWithPointer(thisPtr => FfiConverterTypeCompiledIndexStructBridge.INSTANCE.Lift(
     _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
     _UniFFILib.uniffi_timslite_dotnet_fn_method_datasetbridge_compile_index_struct(thisPtr, FfiConverterString.INSTANCE.Lower(@format), ref _status)
+)));
+    }
+
+
+    /// <exception cref="TmslException"></exception>
+    public ulong Count(long @startTs, long @endTs) {
+        return CallWithPointer(thisPtr => FfiConverterUInt64.INSTANCE.Lift(
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_timslite_dotnet_fn_method_datasetbridge_count(thisPtr, FfiConverterInt64.INSTANCE.Lower(@startTs), FfiConverterInt64.INSTANCE.Lower(@endTs), ref _status)
+)));
+    }
+
+
+    /// <exception cref="TmslException"></exception>
+    public ulong CountWithIndexFilter(long @startTs, long @endTs, CompiledIndexFilterBridge @indexFilter) {
+        return CallWithPointer(thisPtr => FfiConverterUInt64.INSTANCE.Lift(
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_timslite_dotnet_fn_method_datasetbridge_count_with_index_filter(thisPtr, FfiConverterInt64.INSTANCE.Lower(@startTs), FfiConverterInt64.INSTANCE.Lower(@endTs), FfiConverterTypeCompiledIndexFilterBridge.INSTANCE.Lower(@indexFilter), ref _status)
 )));
     }
 
@@ -4921,6 +5131,15 @@ internal class DatasetBridge : IDatasetBridge, IDisposable {
     
     
     /// <exception cref="TmslException"></exception>
+    public bool ReadExistWithIndexFilter(long @timestamp, CompiledIndexFilterBridge @indexFilter) {
+        return CallWithPointer(thisPtr => FfiConverterBoolean.INSTANCE.Lift(
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_timslite_dotnet_fn_method_datasetbridge_read_exist_with_index_filter(thisPtr, FfiConverterInt64.INSTANCE.Lower(@timestamp), FfiConverterTypeCompiledIndexFilterBridge.INSTANCE.Lower(@indexFilter), ref _status)
+)));
+    }
+
+
+    /// <exception cref="TmslException"></exception>
     public Record? ReadLatest() {
         return CallWithPointer(thisPtr => FfiConverterOptionalTypeRecord.INSTANCE.Lift(
     _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
@@ -4939,6 +5158,15 @@ internal class DatasetBridge : IDatasetBridge, IDisposable {
 
 
     /// <exception cref="TmslException"></exception>
+    public Record? ReadLatestWithIndexFilter(CompiledIndexFilterBridge @indexFilter) {
+        return CallWithPointer(thisPtr => FfiConverterOptionalTypeRecord.INSTANCE.Lift(
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_timslite_dotnet_fn_method_datasetbridge_read_latest_with_index_filter(thisPtr, FfiConverterTypeCompiledIndexFilterBridge.INSTANCE.Lower(@indexFilter), ref _status)
+)));
+    }
+
+
+    /// <exception cref="TmslException"></exception>
     public uint? ReadLength(long @timestamp) {
         return CallWithPointer(thisPtr => FfiConverterOptionalUInt32.INSTANCE.Lift(
     _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
@@ -4948,10 +5176,28 @@ internal class DatasetBridge : IDatasetBridge, IDisposable {
     
     
     /// <exception cref="TmslException"></exception>
+    public uint? ReadLengthWithIndexFilter(long @timestamp, CompiledIndexFilterBridge @indexFilter) {
+        return CallWithPointer(thisPtr => FfiConverterOptionalUInt32.INSTANCE.Lift(
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_timslite_dotnet_fn_method_datasetbridge_read_length_with_index_filter(thisPtr, FfiConverterInt64.INSTANCE.Lower(@timestamp), FfiConverterTypeCompiledIndexFilterBridge.INSTANCE.Lower(@indexFilter), ref _status)
+)));
+    }
+
+
+    /// <exception cref="TmslException"></exception>
     public RecordWithIndexData? ReadWithIndexData(long @timestamp) {
         return CallWithPointer(thisPtr => FfiConverterOptionalTypeRecordWithIndexData.INSTANCE.Lift(
     _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
     _UniFFILib.uniffi_timslite_dotnet_fn_method_datasetbridge_read_with_index_data(thisPtr, FfiConverterInt64.INSTANCE.Lower(@timestamp), ref _status)
+)));
+    }
+
+
+    /// <exception cref="TmslException"></exception>
+    public Record? ReadWithIndexFilter(long @timestamp, CompiledIndexFilterBridge @indexFilter) {
+        return CallWithPointer(thisPtr => FfiConverterOptionalTypeRecord.INSTANCE.Lift(
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_timslite_dotnet_fn_method_datasetbridge_read_with_index_filter(thisPtr, FfiConverterInt64.INSTANCE.Lower(@timestamp), FfiConverterTypeCompiledIndexFilterBridge.INSTANCE.Lower(@indexFilter), ref _status)
 )));
     }
 

@@ -654,6 +654,10 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_timslite_java_checksum_method_datasetbridge_compile_index_struct(
     ): Int
+    external fun uniffi_timslite_java_checksum_method_datasetbridge_count(
+    ): Int
+    external fun uniffi_timslite_java_checksum_method_datasetbridge_count_with_index_filter(
+    ): Int
     external fun uniffi_timslite_java_checksum_method_datasetbridge_delete(
     ): Int
     external fun uniffi_timslite_java_checksum_method_datasetbridge_flush(
@@ -686,13 +690,21 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_timslite_java_checksum_method_datasetbridge_read_exist(
     ): Int
+    external fun uniffi_timslite_java_checksum_method_datasetbridge_read_exist_with_index_filter(
+    ): Int
     external fun uniffi_timslite_java_checksum_method_datasetbridge_read_latest(
     ): Int
     external fun uniffi_timslite_java_checksum_method_datasetbridge_read_latest_with_index_data(
     ): Int
+    external fun uniffi_timslite_java_checksum_method_datasetbridge_read_latest_with_index_filter(
+    ): Int
     external fun uniffi_timslite_java_checksum_method_datasetbridge_read_length(
     ): Int
+    external fun uniffi_timslite_java_checksum_method_datasetbridge_read_length_with_index_filter(
+    ): Int
     external fun uniffi_timslite_java_checksum_method_datasetbridge_read_with_index_data(
+    ): Int
+    external fun uniffi_timslite_java_checksum_method_datasetbridge_read_with_index_filter(
     ): Int
     external fun uniffi_timslite_java_checksum_method_datasetbridge_write(
     ): Int
@@ -832,6 +844,10 @@ external fun uniffi_timslite_java_fn_method_datasetbridge_compile_index_filter(`
 ): Long
 external fun uniffi_timslite_java_fn_method_datasetbridge_compile_index_struct(`ptr`: Long,`format`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
 ): Long
+external fun uniffi_timslite_java_fn_method_datasetbridge_count(`ptr`: Long,`startTs`: Long,`endTs`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Long
+external fun uniffi_timslite_java_fn_method_datasetbridge_count_with_index_filter(`ptr`: Long,`startTs`: Long,`endTs`: Long,`indexFilter`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Long
 external fun uniffi_timslite_java_fn_method_datasetbridge_delete(`ptr`: Long,`timestamp`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
 external fun uniffi_timslite_java_fn_method_datasetbridge_flush(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -864,13 +880,21 @@ external fun uniffi_timslite_java_fn_method_datasetbridge_read(`ptr`: Long,`time
 ): RustBuffer.ByValue
 external fun uniffi_timslite_java_fn_method_datasetbridge_read_exist(`ptr`: Long,`timestamp`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): Byte
+external fun uniffi_timslite_java_fn_method_datasetbridge_read_exist_with_index_filter(`ptr`: Long,`timestamp`: Long,`indexFilter`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Byte
 external fun uniffi_timslite_java_fn_method_datasetbridge_read_latest(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
 external fun uniffi_timslite_java_fn_method_datasetbridge_read_latest_with_index_data(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
+external fun uniffi_timslite_java_fn_method_datasetbridge_read_latest_with_index_filter(`ptr`: Long,`indexFilter`: Long,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
 external fun uniffi_timslite_java_fn_method_datasetbridge_read_length(`ptr`: Long,`timestamp`: Long,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
+external fun uniffi_timslite_java_fn_method_datasetbridge_read_length_with_index_filter(`ptr`: Long,`timestamp`: Long,`indexFilter`: Long,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
 external fun uniffi_timslite_java_fn_method_datasetbridge_read_with_index_data(`ptr`: Long,`timestamp`: Long,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+external fun uniffi_timslite_java_fn_method_datasetbridge_read_with_index_filter(`ptr`: Long,`timestamp`: Long,`indexFilter`: Long,uniffi_out_err: UniffiRustCallStatus,
 ): RustBuffer.ByValue
 external fun uniffi_timslite_java_fn_method_datasetbridge_write(`ptr`: Long,`timestamp`: Long,`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): Unit
@@ -1144,6 +1168,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_timslite_java_checksum_method_datasetbridge_compile_index_struct() != 53478) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_timslite_java_checksum_method_datasetbridge_count() != 6238) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_timslite_java_checksum_method_datasetbridge_count_with_index_filter() != 56228) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_timslite_java_checksum_method_datasetbridge_delete() != 14529) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1192,16 +1222,28 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_timslite_java_checksum_method_datasetbridge_read_exist() != 19982) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_timslite_java_checksum_method_datasetbridge_read_exist_with_index_filter() != 60291) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_timslite_java_checksum_method_datasetbridge_read_latest() != 12209) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_timslite_java_checksum_method_datasetbridge_read_latest_with_index_data() != 6818) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_timslite_java_checksum_method_datasetbridge_read_latest_with_index_filter() != 7642) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_timslite_java_checksum_method_datasetbridge_read_length() != 38971) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_timslite_java_checksum_method_datasetbridge_read_length_with_index_filter() != 49395) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_timslite_java_checksum_method_datasetbridge_read_with_index_data() != 35247) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_timslite_java_checksum_method_datasetbridge_read_with_index_filter() != 37972) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_timslite_java_checksum_method_datasetbridge_write() != 7529) {
@@ -2356,6 +2398,10 @@ public interface DatasetBridgeInterface {
 
     fun `compileIndexStruct`(`format`: kotlin.String): CompiledIndexStructBridge
 
+    fun `count`(`startTs`: kotlin.Long, `endTs`: kotlin.Long): kotlin.Long
+
+    fun `countWithIndexFilter`(`startTs`: kotlin.Long, `endTs`: kotlin.Long, `indexFilter`: CompiledIndexFilterBridge): kotlin.Long
+
     fun `delete`(`timestamp`: kotlin.Long)
     
     fun `flush`()
@@ -2388,13 +2434,21 @@ public interface DatasetBridgeInterface {
     
     fun `readExist`(`timestamp`: kotlin.Long): kotlin.Boolean
     
+    fun `readExistWithIndexFilter`(`timestamp`: kotlin.Long, `indexFilter`: CompiledIndexFilterBridge): kotlin.Boolean
+
     fun `readLatest`(): Record?
     
     fun `readLatestWithIndexData`(): RecordWithIndexData?
 
+    fun `readLatestWithIndexFilter`(`indexFilter`: CompiledIndexFilterBridge): Record?
+
     fun `readLength`(`timestamp`: kotlin.Long): kotlin.UInt?
     
+    fun `readLengthWithIndexFilter`(`timestamp`: kotlin.Long, `indexFilter`: CompiledIndexFilterBridge): kotlin.UInt?
+
     fun `readWithIndexData`(`timestamp`: kotlin.Long): RecordWithIndexData?
+
+    fun `readWithIndexFilter`(`timestamp`: kotlin.Long, `indexFilter`: CompiledIndexFilterBridge): Record?
 
     fun `write`(`timestamp`: kotlin.Long, `data`: List<kotlin.UByte>)
     
@@ -2577,6 +2631,34 @@ open class DatasetBridge: Disposable, AutoCloseable, DatasetBridgeInterface
     UniffiLib.uniffi_timslite_java_fn_method_datasetbridge_compile_index_struct(
         it,
         FfiConverterString.lower(`format`),_status)
+}
+    }
+    )
+    }
+
+
+
+    @Throws(TmslException::class)override fun `count`(`startTs`: kotlin.Long, `endTs`: kotlin.Long): kotlin.Long {
+            return FfiConverterLong.lift(
+    callWithHandle {
+    uniffiRustCallWithError(TmslException) { _status ->
+    UniffiLib.uniffi_timslite_java_fn_method_datasetbridge_count(
+        it,
+        FfiConverterLong.lower(`startTs`),FfiConverterLong.lower(`endTs`),_status)
+}
+    }
+    )
+    }
+
+
+
+    @Throws(TmslException::class)override fun `countWithIndexFilter`(`startTs`: kotlin.Long, `endTs`: kotlin.Long, `indexFilter`: CompiledIndexFilterBridge): kotlin.Long {
+            return FfiConverterLong.lift(
+    callWithHandle {
+    uniffiRustCallWithError(TmslException) { _status ->
+    UniffiLib.uniffi_timslite_java_fn_method_datasetbridge_count_with_index_filter(
+        it,
+        FfiConverterLong.lower(`startTs`),FfiConverterLong.lower(`endTs`),FfiConverterTypeCompiledIndexFilterBridge.lower(`indexFilter`),_status)
 }
     }
     )
@@ -2805,6 +2887,20 @@ open class DatasetBridge: Disposable, AutoCloseable, DatasetBridgeInterface
     
 
     
+    @Throws(TmslException::class)override fun `readExistWithIndexFilter`(`timestamp`: kotlin.Long, `indexFilter`: CompiledIndexFilterBridge): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCallWithError(TmslException) { _status ->
+    UniffiLib.uniffi_timslite_java_fn_method_datasetbridge_read_exist_with_index_filter(
+        it,
+        FfiConverterLong.lower(`timestamp`),FfiConverterTypeCompiledIndexFilterBridge.lower(`indexFilter`),_status)
+}
+    }
+    )
+    }
+
+
+
     @Throws(TmslException::class)override fun `readLatest`(): Record? {
             return FfiConverterOptionalTypeRecord.lift(
     callWithHandle {
@@ -2833,6 +2929,20 @@ open class DatasetBridge: Disposable, AutoCloseable, DatasetBridgeInterface
 
 
 
+    @Throws(TmslException::class)override fun `readLatestWithIndexFilter`(`indexFilter`: CompiledIndexFilterBridge): Record? {
+            return FfiConverterOptionalTypeRecord.lift(
+    callWithHandle {
+    uniffiRustCallWithError(TmslException) { _status ->
+    UniffiLib.uniffi_timslite_java_fn_method_datasetbridge_read_latest_with_index_filter(
+        it,
+        FfiConverterTypeCompiledIndexFilterBridge.lower(`indexFilter`),_status)
+}
+    }
+    )
+    }
+
+
+
     @Throws(TmslException::class)override fun `readLength`(`timestamp`: kotlin.Long): kotlin.UInt? {
             return FfiConverterOptionalUInt.lift(
     callWithHandle {
@@ -2847,6 +2957,20 @@ open class DatasetBridge: Disposable, AutoCloseable, DatasetBridgeInterface
     
 
     
+    @Throws(TmslException::class)override fun `readLengthWithIndexFilter`(`timestamp`: kotlin.Long, `indexFilter`: CompiledIndexFilterBridge): kotlin.UInt? {
+            return FfiConverterOptionalUInt.lift(
+    callWithHandle {
+    uniffiRustCallWithError(TmslException) { _status ->
+    UniffiLib.uniffi_timslite_java_fn_method_datasetbridge_read_length_with_index_filter(
+        it,
+        FfiConverterLong.lower(`timestamp`),FfiConverterTypeCompiledIndexFilterBridge.lower(`indexFilter`),_status)
+}
+    }
+    )
+    }
+
+
+
     @Throws(TmslException::class)override fun `readWithIndexData`(`timestamp`: kotlin.Long): RecordWithIndexData? {
             return FfiConverterOptionalTypeRecordWithIndexData.lift(
     callWithHandle {
@@ -2854,6 +2978,20 @@ open class DatasetBridge: Disposable, AutoCloseable, DatasetBridgeInterface
     UniffiLib.uniffi_timslite_java_fn_method_datasetbridge_read_with_index_data(
         it,
         FfiConverterLong.lower(`timestamp`),_status)
+}
+    }
+    )
+    }
+
+
+
+    @Throws(TmslException::class)override fun `readWithIndexFilter`(`timestamp`: kotlin.Long, `indexFilter`: CompiledIndexFilterBridge): Record? {
+            return FfiConverterOptionalTypeRecord.lift(
+    callWithHandle {
+    uniffiRustCallWithError(TmslException) { _status ->
+    UniffiLib.uniffi_timslite_java_fn_method_datasetbridge_read_with_index_filter(
+        it,
+        FfiConverterLong.lower(`timestamp`),FfiConverterTypeCompiledIndexFilterBridge.lower(`indexFilter`),_status)
 }
     }
     )

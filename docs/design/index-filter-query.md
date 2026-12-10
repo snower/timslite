@@ -1,6 +1,6 @@
 # 索引过滤查询架构
 
-`DataSet` 的索引过滤在读取记录长度或正文之前筛选可见记录。自定义字段可省略字节序，谓词也可以直接检查索引时间戳的余数。不新增二级索引，不改变磁盘格式、已有查询或点读签名、Queue 或 Journal。新增点读和计数仅在 Rust 核心 API 暴露；各语言 wrapper 沿用已有接口。
+`DataSet` 的索引过滤在读取记录长度或正文之前筛选可见记录。自定义字段可省略字节序，谓词也可以直接检查索引时间戳的余数。不新增二级索引，不改变磁盘格式、已有查询或点读签名、Queue 或 Journal。C、Python、Node.js、Java 和 .NET wrapper 按各自惯例暴露过滤点读与计数，直接委托 Rust 核心；见 [wrapper 接口契约](../superpowers/specs/2026-12-10-wrapper-index-filter-read-count-design.md)。
 
 相关设计：[DataSet 操作](dataset-operations.md)、[读取操作](dataset-read-operations.md)、[时间索引](time-index.md)、[查询迭代器](query-iterator.md)。
 

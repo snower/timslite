@@ -298,6 +298,127 @@ public sealed class Dataset : IDisposable
         }
     }
 
+    /// <summary>Read an exact-timestamp record whose index data matches a compiled filter.</summary>
+    public Record? ReadWithIndexFilter(long timestamp, CompiledIndexFilter indexFilter)
+    {
+        CheckNotClosed();
+        if (indexFilter is null)
+        {
+            throw new ArgumentNullException(nameof(indexFilter));
+        }
+        try
+        {
+            var result = _bridge!.ReadWithIndexFilter(timestamp, indexFilter.Bridge);
+            return result is null ? null : ConvertRecord(result);
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
+    /// <summary>
+    /// Read the latest written record only when its index data matches; never falls back
+    /// to an older matching record.
+    /// </summary>
+    public Record? ReadLatestWithIndexFilter(CompiledIndexFilter indexFilter)
+    {
+        CheckNotClosed();
+        if (indexFilter is null)
+        {
+            throw new ArgumentNullException(nameof(indexFilter));
+        }
+        try
+        {
+            var result = _bridge!.ReadLatestWithIndexFilter(indexFilter.Bridge);
+            return result is null ? null : ConvertRecord(result);
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
+    /// <summary>Check whether an exact timestamp has visible data matching a compiled filter.</summary>
+    public bool ReadExistWithIndexFilter(long timestamp, CompiledIndexFilter indexFilter)
+    {
+        CheckNotClosed();
+        if (indexFilter is null)
+        {
+            throw new ArgumentNullException(nameof(indexFilter));
+        }
+        try
+        {
+            return _bridge!.ReadExistWithIndexFilter(timestamp, indexFilter.Bridge);
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
+    /// <summary>
+    /// Read the logical data length for an exact timestamp whose index data matches a
+    /// compiled filter.
+    /// </summary>
+    public uint? ReadLengthWithIndexFilter(long timestamp, CompiledIndexFilter indexFilter)
+    {
+        CheckNotClosed();
+        if (indexFilter is null)
+        {
+            throw new ArgumentNullException(nameof(indexFilter));
+        }
+        try
+        {
+            return _bridge!.ReadLengthWithIndexFilter(timestamp, indexFilter.Bridge);
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
+    /// <summary>
+    /// Count visible records in the inclusive range without reading data segments.
+    /// </summary>
+    public ulong Count(long startTs, long endTs)
+    {
+        CheckNotClosed();
+        try
+        {
+            return _bridge!.Count(startTs, endTs);
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
+    /// <summary>
+    /// Count visible records whose index data matches a compiled filter in the inclusive
+    /// range without reading data segments.
+    /// </summary>
+    public ulong CountWithIndexFilter(
+        long startTs,
+        long endTs,
+        CompiledIndexFilter indexFilter
+    )
+    {
+        CheckNotClosed();
+        if (indexFilter is null)
+        {
+            throw new ArgumentNullException(nameof(indexFilter));
+        }
+        try
+        {
+            return _bridge!.CountWithIndexFilter(startTs, endTs, indexFilter.Bridge);
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
     public IReadOnlyList<Record> Query(long startTs, long endTs)
     {
         CheckNotClosed();

@@ -70,7 +70,11 @@ const rows = indexed.queryAllWithIndexFilter(0n, 100n, filter);
 const bitmap = indexed.queryExistWithIndexFilter(0n, 100n, filter);
 const lengths = indexed.queryLengthAllWithIndexFilter(0n, 100n, filter);
 const iter = indexed.queryWithIndexFilter(0n, 100n, filter);
+const record = indexed.readWithIndexFilter(1n, filter);
+const matched = indexed.countWithIndexFilter(0n, 100n, filter);
 ```
+
+Filtered point reads also include `readLatestWithIndexFilter`, `readExistWithIndexFilter`, and `readLengthWithIndexFilter`. The latest read does not fall back to an earlier match. `count` and `countWithIndexFilter` cover inclusive ranges without reading record data and return a `number`; values above `Number.MAX_SAFE_INTEGER` throw instead of rounding. Timestamps remain `bigint`.
 
 Filters use a plain object/array document. Integral `number`s must stay within `Number.MAX_SAFE_INTEGER`; use `bigint` for the full `i64`/`u64` range. Fractional finite numbers are treated as floats. Invalid values, array holes, cycles, and cross-width reuse throw `TMSL_INVALID_DATA`.
 

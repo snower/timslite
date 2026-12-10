@@ -200,6 +200,108 @@ impl PyDataset {
         wrap(self.inner.read_latest())
     }
 
+    /// Read a record at an exact timestamp only when its index data matches.
+    ///
+    /// Args:
+    ///     timestamp: Exact signed business timestamp. Negative values are valid.
+    ///     index_filter: Filter compiled against this dataset's index width.
+    ///
+    /// Returns:
+    ///     Optional[tuple[int, bytes]]: (timestamp, data) if found and matched,
+    ///         or None for a miss, absence, deletion, expiry, or non-match.
+    ///
+    /// Raises:
+    ///     TmslInvalidDataError: index filter width does not match the dataset.
+    fn read_with_index_filter(
+        &mut self,
+        timestamp: i64,
+        index_filter: PyRef<'_, PyCompiledIndexFilter>,
+    ) -> PyResult<Option<(i64, Vec<u8>)>> {
+        wrap(
+            self.inner
+                .read_with_index_filter(timestamp, &index_filter.inner),
+        )
+    }
+
+    /// Read the latest written timestamp's record only when its index data
+    /// matches; never falls back to an older matching record.
+    ///
+    /// Raises:
+    ///     TmslInvalidDataError: index filter width does not match the dataset.
+    fn read_latest_with_index_filter(
+        &mut self,
+        index_filter: PyRef<'_, PyCompiledIndexFilter>,
+    ) -> PyResult<Option<(i64, Vec<u8>)>> {
+        wrap(
+            self.inner
+                .read_latest_with_index_filter(&index_filter.inner),
+        )
+    }
+
+    /// Check whether an exact timestamp has visible data matching the filter.
+    ///
+    /// Raises:
+    ///     TmslInvalidDataError: index filter width does not match the dataset.
+    fn read_exist_with_index_filter(
+        &mut self,
+        timestamp: i64,
+        index_filter: PyRef<'_, PyCompiledIndexFilter>,
+    ) -> PyResult<bool> {
+        wrap(
+            self.inner
+                .read_exist_with_index_filter(timestamp, &index_filter.inner),
+        )
+    }
+
+    /// Read the logical data length for an exact timestamp when its index data
+    /// matches.
+    ///
+    /// Returns:
+    ///     Optional[int]: Data length (0 is a valid stored length) if found and
+    ///         matched, or None for a miss, absence, deletion, expiry, or
+    ///         non-match.
+    ///
+    /// Raises:
+    ///     TmslInvalidDataError: index filter width does not match the dataset.
+    fn read_length_with_index_filter(
+        &mut self,
+        timestamp: i64,
+        index_filter: PyRef<'_, PyCompiledIndexFilter>,
+    ) -> PyResult<Option<u32>> {
+        wrap(
+            self.inner
+                .read_length_with_index_filter(timestamp, &index_filter.inner),
+        )
+    }
+
+    /// Count visible records in [start_ts, end_ts] without reading data segments.
+    ///
+    /// Returns:
+    ///     int: Inclusive count; zero for an empty or reversed range.
+    fn count(&mut self, start_ts: i64, end_ts: i64) -> PyResult<usize> {
+        wrap(self.inner.count(start_ts, end_ts))
+    }
+
+    /// Count visible records matching the filter in [start_ts, end_ts] without
+    /// reading data segments.
+    ///
+    /// Returns:
+    ///     int: Inclusive count; zero for an empty or reversed range.
+    ///
+    /// Raises:
+    ///     TmslInvalidDataError: index filter width does not match the dataset.
+    fn count_with_index_filter(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: PyRef<'_, PyCompiledIndexFilter>,
+    ) -> PyResult<usize> {
+        wrap(
+            self.inner
+                .count_with_index_filter(start_ts, end_ts, &index_filter.inner),
+        )
+    }
+
     /// Read a record and its fixed-length index data by timestamp.
     ///
     /// Returns:

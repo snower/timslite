@@ -150,6 +150,35 @@ final class KotlinConversions {
         }
     }
 
+    static Integer readLengthWithIndexFilterValue(
+            Object bridge, long timestamp,
+            io.github.snower.timslite.uniffi.CompiledIndexFilterBridge indexFilter)
+            throws io.github.snower.timslite.uniffi.TmslException {
+        String key = "readLengthWithIndexFilter-uT2Fmlo#" + bridge.getClass().getName();
+        try {
+            Method m = METHOD_CACHE.get(key);
+            if (m == null) {
+                m = findInterfaceMethod(bridge.getClass(), "readLengthWithIndexFilter-uT2Fmlo",
+                        long.class,
+                        io.github.snower.timslite.uniffi.CompiledIndexFilterBridge.class);
+                METHOD_CACHE.put(key, m);
+            }
+            kotlin.UInt result = (kotlin.UInt) m.invoke(bridge, timestamp, indexFilter);
+            if (result == null) {
+                return null;
+            }
+            return (int) UINT_UNBOX.invoke(result);
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof io.github.snower.timslite.uniffi.TmslException) {
+                throw (io.github.snower.timslite.uniffi.TmslException) cause;
+            }
+            throw new RuntimeException(cause);
+        } catch (IllegalAccessException e) {
+            throw new RuntimeException(e);
+        }
+    }
+
     static io.github.snower.timslite.uniffi.DatasetBridge callOpenDatasetByIdentifier(
             Object bridge, long identifier)
             throws io.github.snower.timslite.uniffi.TmslException {

@@ -146,6 +146,8 @@ the native limit are rejected before compilation. A `CompiledIndexFilter` is
 bound to its dataset's `IndexDataSize`; reusing it against a dataset with a
 different width fails with `InvalidData`.
 
+The compiled filter also works with `ReadWithIndexFilter`, `ReadLatestWithIndexFilter`, `ReadExistWithIndexFilter`, and `ReadLengthWithIndexFilter`; the latest read does not fall back to an earlier match. `Count` and `CountWithIndexFilter` return a `ulong` for an inclusive range without reading record data.
+
 ## Index Struct Codec
 
 Compile a fixed-length index layout once, then encode native values into the

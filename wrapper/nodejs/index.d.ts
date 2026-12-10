@@ -173,6 +173,12 @@ export class Dataset {
   readLatestWithIndexData(): [bigint, Buffer, Buffer] | null
   readExist(timestamp: number | bigint): boolean
   readLength(timestamp: number | bigint): number | null
+  readWithIndexFilter(timestamp: number | bigint, indexFilter: CompiledIndexFilter): [bigint, Buffer] | null
+  readLatestWithIndexFilter(indexFilter: CompiledIndexFilter): [bigint, Buffer] | null
+  readExistWithIndexFilter(timestamp: number | bigint, indexFilter: CompiledIndexFilter): boolean
+  readLengthWithIndexFilter(timestamp: number | bigint, indexFilter: CompiledIndexFilter): number | null
+  count(startTs: number | bigint, endTs: number | bigint): number
+  countWithIndexFilter(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter): number
   query(startTs: number | bigint, endTs: number | bigint): QueryIterator
   queryAll(startTs: number | bigint, endTs: number | bigint): Array<[bigint, Buffer]>
   queryExist(startTs: number | bigint, endTs: number | bigint): Buffer

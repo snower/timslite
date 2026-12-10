@@ -114,7 +114,11 @@ for ts, data in ds.query_with_index_filter(100, 101, compiled):
 assert list(ds.query_length_with_index_filter(100, 101, compiled)) == [(100, 1)]
 assert ds.query_length_all_with_index_filter(100, 101, compiled) == [(100, 1)]
 assert ds.query_exist_with_index_filter(100, 101, compiled) == b"\x01"
+assert ds.read_with_index_filter(100, compiled) == (100, b"a")
+assert ds.count_with_index_filter(100, 101, compiled) == 1
 ```
+
+The other filtered point reads are `read_latest_with_index_filter`, `read_exist_with_index_filter`, and `read_length_with_index_filter`. The latest read checks only the latest written timestamp. Both `count` and `count_with_index_filter` return an `int` for an inclusive range without reading record data.
 
 Filters use native Python `dict`/`list` documents. Integers keep their exact
 `i64`/`u64` value (including `2**64 - 1`, which cannot be represented as a

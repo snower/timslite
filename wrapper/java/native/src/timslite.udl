@@ -267,6 +267,18 @@ interface DatasetBridge {
     [Throws=TmslError]
     u32? read_length(i64 timestamp);
     [Throws=TmslError]
+    Record? read_with_index_filter(i64 timestamp, CompiledIndexFilterBridge index_filter);
+    [Throws=TmslError]
+    Record? read_latest_with_index_filter(CompiledIndexFilterBridge index_filter);
+    [Throws=TmslError]
+    boolean read_exist_with_index_filter(i64 timestamp, CompiledIndexFilterBridge index_filter);
+    [Throws=TmslError]
+    u32? read_length_with_index_filter(i64 timestamp, CompiledIndexFilterBridge index_filter);
+    [Throws=TmslError]
+    i64 count(i64 start_ts, i64 end_ts);
+    [Throws=TmslError]
+    i64 count_with_index_filter(i64 start_ts, i64 end_ts, CompiledIndexFilterBridge index_filter);
+    [Throws=TmslError]
     sequence<Record> query(i64 start_ts, i64 end_ts);
     [Throws=TmslError]
     sequence<u8> query_exist(i64 start_ts, i64 end_ts);

@@ -710,6 +710,72 @@ impl DatasetBridge {
         Ok(self.inner.read_length(timestamp)?)
     }
 
+    pub fn read_with_index_filter(
+        &self,
+        timestamp: i64,
+        index_filter: Arc<CompiledIndexFilterBridge>,
+    ) -> Result<Option<Record>, TmslError> {
+        let result = self
+            .inner
+            .read_with_index_filter(timestamp, &index_filter.inner)?;
+        Ok(result.map(|(ts, data)| Record {
+            timestamp: ts,
+            data,
+        }))
+    }
+
+    pub fn read_latest_with_index_filter(
+        &self,
+        index_filter: Arc<CompiledIndexFilterBridge>,
+    ) -> Result<Option<Record>, TmslError> {
+        let result = self.inner.read_latest_with_index_filter(&index_filter.inner)?;
+        Ok(result.map(|(ts, data)| Record {
+            timestamp: ts,
+            data,
+        }))
+    }
+
+    pub fn read_exist_with_index_filter(
+        &self,
+        timestamp: i64,
+        index_filter: Arc<CompiledIndexFilterBridge>,
+    ) -> Result<bool, TmslError> {
+        Ok(self
+            .inner
+            .read_exist_with_index_filter(timestamp, &index_filter.inner)?)
+    }
+
+    pub fn read_length_with_index_filter(
+        &self,
+        timestamp: i64,
+        index_filter: Arc<CompiledIndexFilterBridge>,
+    ) -> Result<Option<u32>, TmslError> {
+        Ok(self
+            .inner
+            .read_length_with_index_filter(timestamp, &index_filter.inner)?)
+    }
+
+    pub fn count(&self, start_ts: i64, end_ts: i64) -> Result<i64, TmslError> {
+        let count = self.inner.count(start_ts, end_ts)?;
+        i64::try_from(count).map_err(|_| TmslError::InvalidData {
+            message: format!("record count {count} exceeds i64 range"),
+        })
+    }
+
+    pub fn count_with_index_filter(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: Arc<CompiledIndexFilterBridge>,
+    ) -> Result<i64, TmslError> {
+        let count = self
+            .inner
+            .count_with_index_filter(start_ts, end_ts, &index_filter.inner)?;
+        i64::try_from(count).map_err(|_| TmslError::InvalidData {
+            message: format!("record count {count} exceeds i64 range"),
+        })
+    }
+
     pub fn query(
         &self,
         start_ts: i64,

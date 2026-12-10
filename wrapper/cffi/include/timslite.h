@@ -692,6 +692,100 @@ int tmsl_dataset_read_latest_with_index_data(void* dataset,
                                              char* err_buf, size_t err_buf_len);
 
 /**
+ * Read a single record by exact timestamp only when its fixed-length index data
+ * matches a compiled filter.
+ *
+ * The timestamp is exact; negative values are valid business timestamps. A
+ * filter compiled for a different index_data_size is an error even when the
+ * timestamp is absent or expired. On success (record found and matched):
+ * allocates `out_data` via malloc, sets `out_ts` (the actual timestamp) and
+ * `out_data_len`. Caller must free `out_data` via `tmsl_data_free`. On a miss
+ * or error no ownership is transferred and all outputs are left unchanged.
+ *
+ * @param dataset      Opaque dataset pointer.
+ * @param timestamp    Exact timestamp to read.
+ * @param index_filter Opaque compiled filter from tmsl_dataset_compile_index_filter.
+ * @param out_ts       Output: actual timestamp of the record returned.
+ * @param out_data     Output: pointer to data (malloc'd, must be freed via tmsl_data_free).
+ * @param out_data_len Output: data length in bytes.
+ * @param err_buf      Buffer for error message.
+ * @param err_buf_len  Length of error buffer.
+ * @return 0 = success, 1 = not found/no match (or filler/deleted/expired), -1 = error.
+ */
+int tmsl_dataset_read_with_index_filter(void* dataset, int64_t timestamp,
+                                        void* index_filter,
+                                        int64_t* out_ts,
+                                        unsigned char** out_data, size_t* out_data_len,
+                                        char* err_buf, size_t err_buf_len);
+
+/**
+ * Read the record at the maximum written timestamp only when its index data
+ * matches a compiled filter.
+ *
+ * Only the latest written timestamp is checked. The call does not search
+ * backward to an earlier matching record, so a non-matching latest record
+ * returns 1. A filter compiled for a different index_data_size is an error even
+ * when the dataset is empty. On success the outputs follow
+ * tmsl_dataset_read_with_index_filter; on a miss or error they are left
+ * unchanged.
+ *
+ * @param dataset      Opaque dataset pointer.
+ * @param index_filter Opaque compiled filter from tmsl_dataset_compile_index_filter.
+ * @param out_ts       Output: actual timestamp of the record returned.
+ * @param out_data     Output: pointer to data (malloc'd, free via tmsl_data_free).
+ * @param out_data_len Output: data length in bytes.
+ * @param err_buf      Buffer for error message.
+ * @param err_buf_len  Length of error buffer.
+ * @return 0 = success, 1 = not found/no match/empty/deleted latest, -1 = error.
+ */
+int tmsl_dataset_read_latest_with_index_filter(void* dataset,
+                                               void* index_filter,
+                                               int64_t* out_ts,
+                                               unsigned char** out_data, size_t* out_data_len,
+                                               char* err_buf, size_t err_buf_len);
+
+/**
+ * Check whether an exact timestamp has visible data matching a compiled filter.
+ *
+ * The timestamp is exact; negative values are valid business timestamps.
+ * Expired timestamps, filler/deleted entries and non-matching index data return
+ * false. A filter compiled for a different index_data_size is an error even
+ * when the timestamp is absent or expired.
+ *
+ * @param dataset      Opaque dataset pointer.
+ * @param timestamp    Timestamp to check.
+ * @param index_filter Opaque compiled filter from tmsl_dataset_compile_index_filter.
+ * @param err_buf      Buffer for error message.
+ * @param err_buf_len  Length of error buffer.
+ * @return 0=false, 1=true, -1=error.
+ */
+int tmsl_dataset_read_exist_with_index_filter(void* dataset, int64_t timestamp,
+                                              void* index_filter,
+                                              char* err_buf, size_t err_buf_len);
+
+/**
+ * Read the logical data length for an exact timestamp whose index data matches
+ * a compiled filter.
+ *
+ * A stored empty record is a success with `*out_len == 0`. A non-matching
+ * filter or absent/expired timestamp returns 1. A filter compiled for a
+ * different index_data_size is an error; on a miss or error `out_len` is left
+ * unchanged.
+ *
+ * @param dataset      Opaque dataset pointer.
+ * @param timestamp    Exact timestamp to read.
+ * @param index_filter Opaque compiled filter from tmsl_dataset_compile_index_filter.
+ * @param out_len      Output: data length (valid when return=0).
+ * @param err_buf      Buffer for error message.
+ * @param err_buf_len  Length of error buffer.
+ * @return 0=success (out_len valid), 1=not found/no match, -1=error.
+ */
+int tmsl_dataset_read_length_with_index_filter(void* dataset, int64_t timestamp,
+                                               void* index_filter,
+                                               uint32_t* out_len,
+                                               char* err_buf, size_t err_buf_len);
+
+/**
  * Compile a UTF-8 JSON index filter against a dataset.
  *
  * The JSON document is the shared wrapper index-filter grammar. Compilation is
@@ -1008,6 +1102,52 @@ int tmsl_dataset_query_exist_with_index_filter(void* dataset, int64_t start_ts, 
 int tmsl_dataset_read_length(void* dataset, int64_t timestamp,
                              uint32_t* out_len,
                              char* err_buf, size_t err_buf_len);
+
+/**
+ * Count visible records in the inclusive timestamp range [start_ts, end_ts].
+ *
+ * Counts only visible index entries and does not read data segments. An empty,
+ * reversed or out-of-retention range succeeds with `*out_count == 0`; zero
+ * matches is not an error. `out_count` is required: it must be non-null and
+ * correctly aligned, and is written only on success. On failure it is left
+ * unchanged.
+ *
+ * @param dataset      Opaque dataset pointer.
+ * @param start_ts     Start timestamp (inclusive); negative values are exact.
+ * @param end_ts       End timestamp (inclusive).
+ * @param out_count    Required output: number of visible records.
+ * @param err_buf      Buffer for error message.
+ * @param err_buf_len  Length of error buffer.
+ * @return 0=success with out_count written, -1=error (out_count unchanged).
+ */
+int tmsl_dataset_count(void* dataset, int64_t start_ts, int64_t end_ts,
+                       size_t* out_count,
+                       char* err_buf, size_t err_buf_len);
+
+/**
+ * Count visible records in the inclusive timestamp range [start_ts, end_ts]
+ * whose index data matches a compiled filter.
+ *
+ * Counts only visible index entries and does not read data segments. An empty,
+ * reversed or out-of-retention range succeeds with `*out_count == 0`; zero
+ * matches is not an error. A filter compiled for a different index_data_size is
+ * an error even for an empty range. `out_count` is required: it must be
+ * non-null and correctly aligned, and is written only on success. On failure it
+ * is left unchanged.
+ *
+ * @param dataset      Opaque dataset pointer.
+ * @param start_ts     Start timestamp (inclusive); negative values are exact.
+ * @param end_ts       End timestamp (inclusive).
+ * @param index_filter Opaque compiled filter from tmsl_dataset_compile_index_filter.
+ * @param out_count    Required output: number of matching visible records.
+ * @param err_buf      Buffer for error message.
+ * @param err_buf_len  Length of error buffer.
+ * @return 0=success with out_count written, -1=error (out_count unchanged).
+ */
+int tmsl_dataset_count_with_index_filter(void* dataset, int64_t start_ts, int64_t end_ts,
+                                         void* index_filter,
+                                         size_t* out_count,
+                                         char* err_buf, size_t err_buf_len);
 
 /**
  * Query data lengths for timestamps in [start_ts, end_ts].

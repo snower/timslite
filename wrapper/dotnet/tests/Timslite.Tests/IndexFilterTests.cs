@@ -239,6 +239,114 @@ public class IndexFilterTests : IDisposable
         );
     }
 
+    [Fact]
+    public void FilteredPointReads_MatchMissAndKeepPointResultShapes()
+    {
+        WriteMaxRecords();
+        using var maxFilter = _dataset.CompileIndexFilter(U64Filter(ulong.MaxValue));
+        using var otherFilter = _dataset.CompileIndexFilter(U64Filter(7));
+
+        var record = _dataset.ReadWithIndexFilter(100, maxFilter);
+        Assert.NotNull(record);
+        Assert.Equal(100, record!.Timestamp);
+        Assert.Equal("a", Encoding.UTF8.GetString(record.Data));
+
+        Assert.Null(_dataset.ReadWithIndexFilter(200, maxFilter));
+        Assert.Null(_dataset.ReadWithIndexFilter(999, maxFilter));
+
+        Assert.True(_dataset.ReadExistWithIndexFilter(300, maxFilter));
+        Assert.False(_dataset.ReadExistWithIndexFilter(200, maxFilter));
+        Assert.False(_dataset.ReadExistWithIndexFilter(999, maxFilter));
+
+        Assert.Equal((uint?)1, _dataset.ReadLengthWithIndexFilter(100, maxFilter));
+        Assert.Null(_dataset.ReadLengthWithIndexFilter(200, maxFilter));
+        Assert.Null(_dataset.ReadLengthWithIndexFilter(999, maxFilter));
+
+        Assert.Equal(300, _dataset.ReadLatestWithIndexFilter(maxFilter)!.Timestamp);
+        Assert.Null(_dataset.ReadLatestWithIndexFilter(otherFilter));
+    }
+
+    [Fact]
+    public void FilteredPointReads_EmptyRecordIsVisibleWithZeroLength()
+    {
+        WriteMaxRecords();
+        _dataset.WriteWithIndexData(400, Array.Empty<byte>(), U64(ulong.MaxValue));
+        using var filter = _dataset.CompileIndexFilter(U64Filter(ulong.MaxValue));
+
+        Assert.True(_dataset.ReadExistWithIndexFilter(400, filter));
+        Assert.Equal((uint?)0, _dataset.ReadLengthWithIndexFilter(400, filter));
+        Assert.Empty(_dataset.ReadWithIndexFilter(400, filter)!.Data);
+    }
+
+    [Fact]
+    public void FilteredPointReads_WrongWidthIsAnErrorEvenWhenAbsent()
+    {
+        WriteMaxRecords();
+        using var filter = _dataset.CompileIndexFilter(U64Filter(ulong.MaxValue));
+
+        _store.CreateDataset(
+            "narrow",
+            "filter",
+            new CreateDatasetOptions { Config = new DatasetConfig { IndexDataSize = 4 } }
+        );
+        using var narrow = _store.OpenDataset("narrow", "filter");
+
+        Assert.Equal(
+            TmslErrorCode.InvalidData,
+            Assert.Throws<TmslException>(() => narrow.ReadWithIndexFilter(0, filter)).Code
+        );
+        Assert.Equal(
+            TmslErrorCode.InvalidData,
+            Assert.Throws<TmslException>(() => narrow.ReadLatestWithIndexFilter(filter)).Code
+        );
+        Assert.Equal(
+            TmslErrorCode.InvalidData,
+            Assert.Throws<TmslException>(() => narrow.ReadExistWithIndexFilter(0, filter)).Code
+        );
+        Assert.Equal(
+            TmslErrorCode.InvalidData,
+            Assert.Throws<TmslException>(() => narrow.ReadLengthWithIndexFilter(0, filter)).Code
+        );
+    }
+
+    [Fact]
+    public void Counts_AreInclusiveZeroForReversedRangesAndUlong()
+    {
+        WriteMaxRecords();
+        using var filter = _dataset.CompileIndexFilter(U64Filter(ulong.MaxValue));
+
+        ulong total = _dataset.Count(100, 300);
+        ulong filtered = _dataset.CountWithIndexFilter(100, 300, filter);
+
+        Assert.Equal(3UL, total);
+        Assert.Equal(2UL, filtered);
+        Assert.Equal(1UL, _dataset.Count(200, 200));
+        Assert.Equal(0UL, _dataset.CountWithIndexFilter(200, 200, filter));
+        Assert.Equal(1UL, _dataset.CountWithIndexFilter(300, 300, filter));
+        Assert.Equal(0UL, _dataset.Count(101, 199));
+        Assert.Equal(0UL, _dataset.CountWithIndexFilter(101, 199, filter));
+        Assert.Equal(0UL, _dataset.Count(300, 100));
+        Assert.Equal(0UL, _dataset.CountWithIndexFilter(300, 100, filter));
+    }
+
+    [Fact]
+    public void Counts_EmptyDatasetAndNegativeTimestampsAreExact()
+    {
+        using var filter = _dataset.CompileIndexFilter(U64Filter(ulong.MaxValue));
+
+        Assert.Equal(0UL, _dataset.Count(5, 5));
+        Assert.Equal(0UL, _dataset.CountWithIndexFilter(5, 5, filter));
+
+        _dataset.WriteWithIndexData(-1, Encoding.UTF8.GetBytes("neg"), U64(ulong.MaxValue));
+        _dataset.WriteWithIndexData(99, Encoding.UTF8.GetBytes("hit"), U64(ulong.MaxValue));
+
+        Assert.Equal(2UL, _dataset.Count(-1, 99));
+        Assert.Equal(1UL, _dataset.Count(-1, -1));
+        Assert.Equal(2UL, _dataset.CountWithIndexFilter(-1, 99, filter));
+        Assert.Equal(1UL, _dataset.CountWithIndexFilter(-1, -1, filter));
+        Assert.Equal(-1, _dataset.ReadWithIndexFilter(-1, filter)!.Timestamp);
+    }
+
     private static long[] Timestamps(IReadOnlyList<Record> records)
     {
         var timestamps = new long[records.Count];

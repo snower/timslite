@@ -273,3 +273,135 @@ class TestCompiledIndexFilter:
 
         assert CompiledIndexFilter is timslite.CompiledIndexFilter
         assert "CompiledIndexFilter" in timslite.__all__
+
+
+class TestFilteredPointReadsAndCounts:
+    def test_filtered_point_reads_keep_existing_return_types(self, tmpdir):
+        store, ds = _make_dataset(tmpdir)
+        try:
+            _populate(ds)
+            compiled = ds.compile_index_filter({"<Q0": U64_MAX})
+
+            body = ds.read_with_index_filter(100, compiled)
+            assert body == (100, b"a")
+            assert isinstance(body, tuple)
+            assert isinstance(body[0], int)
+            assert isinstance(body[1], bytes)
+
+            latest = ds.read_latest_with_index_filter(compiled)
+            assert latest == (102, b"ccc")
+            assert isinstance(latest[1], bytes)
+
+            assert ds.read_with_index_filter(101, compiled) is None
+            assert ds.read_with_index_filter(999, compiled) is None
+            # Latest is 102 (non-matching); do not fall back to 101.
+            assert ds.read_latest_with_index_filter(
+                ds.compile_index_filter({"<Q0": 1})
+            ) is None
+            assert ds.read_with_index_filter(
+                101, ds.compile_index_filter({"<Q0": 1})
+            ) == (101, b"bb")
+
+            assert ds.read_exist_with_index_filter(100, compiled) is True
+            assert ds.read_exist_with_index_filter(101, compiled) is False
+            assert ds.read_exist_with_index_filter(999, compiled) is False
+
+            assert ds.read_length_with_index_filter(100, compiled) == 1
+            assert ds.read_length_with_index_filter(102, compiled) == 3
+            assert ds.read_length_with_index_filter(101, compiled) is None
+            assert ds.read_length_with_index_filter(999, compiled) is None
+        finally:
+            store.close()
+
+    def test_filtered_latest_never_falls_back_to_earlier_match(self, tmpdir):
+        store, ds = _make_dataset(tmpdir)
+        try:
+            ds.write_with_index_data(100, b"old", _le64(7))
+            ds.write_with_index_data(101, b"latest", _le64(8))
+            compiled = ds.compile_index_filter({"<Q0": 7})
+
+            assert ds.read_with_index_filter(100, compiled) == (100, b"old")
+            assert ds.read_latest_with_index_filter(compiled) is None
+            assert ds.read_latest() == (101, b"latest")
+        finally:
+            store.close()
+
+    def test_stored_empty_record_is_present_with_zero_length(self, tmpdir):
+        store, ds = _make_dataset(tmpdir)
+        try:
+            ds.write_with_index_data(1, b"", _le64(7))
+            compiled = ds.compile_index_filter({"<Q0": 7})
+
+            assert ds.read_with_index_filter(1, compiled) == (1, b"")
+            assert ds.read_length_with_index_filter(1, compiled) == 0
+            assert ds.read_exist_with_index_filter(1, compiled) is True
+        finally:
+            store.close()
+
+    def test_width_mismatch_is_an_error_without_candidates(self, tmpdir):
+        store, wide = _make_dataset(tmpdir, "wide", 8)
+        try:
+            store.create_dataset("narrow", "data", index_data_size=4)
+            narrow = store.open_dataset("narrow", "data")
+            compiled = wide.compile_index_filter({"<Q0": 1})
+
+            with pytest.raises(timslite.TmslInvalidDataError):
+                narrow.read_with_index_filter(1, compiled)
+            with pytest.raises(timslite.TmslInvalidDataError):
+                narrow.read_latest_with_index_filter(compiled)
+            with pytest.raises(timslite.TmslInvalidDataError):
+                narrow.read_exist_with_index_filter(1, compiled)
+            with pytest.raises(timslite.TmslInvalidDataError):
+                narrow.read_length_with_index_filter(1, compiled)
+            with pytest.raises(timslite.TmslInvalidDataError):
+                narrow.count_with_index_filter(1, 1, compiled)
+            with pytest.raises(timslite.TmslInvalidDataError):
+                narrow.count_with_index_filter(2, 1, compiled)
+        finally:
+            store.close()
+
+    def test_counts_are_python_ints_with_inclusive_and_empty_ranges(self, tmpdir):
+        store, ds = _make_dataset(tmpdir)
+        try:
+            _populate(ds)
+            compiled = ds.compile_index_filter({"<Q0": U64_MAX})
+
+            unfiltered = ds.count(100, 102)
+            assert unfiltered == 3
+            assert isinstance(unfiltered, int)
+            assert ds.count(100, 100) == 1
+            assert ds.count(200, 300) == 0
+            assert ds.count(102, 100) == 0
+
+            filtered = ds.count_with_index_filter(100, 102, compiled)
+            assert filtered == 2
+            assert isinstance(filtered, int)
+            assert ds.count_with_index_filter(101, 101, compiled) == 0
+            assert ds.count_with_index_filter(200, 300, compiled) == 0
+            assert ds.count_with_index_filter(102, 100, compiled) == 0
+        finally:
+            store.close()
+
+    def test_count_matches_query_visibility_and_exact_negative_timestamps(self, tmpdir):
+        store, ds = _make_dataset(tmpdir)
+        try:
+            _populate(ds)
+            assert ds.count(100, 102) == len(ds.query_all(100, 102))
+
+            ds.delete(101)
+            assert ds.count(100, 102) == 2
+            assert ds.count(100, 102) == len(ds.query_all(100, 102))
+
+            store.create_dataset("negative", "data", index_data_size=8)
+            negative = store.open_dataset("negative", "data")
+            negative.write_with_index_data(-2, b"a", _le64(1))
+            negative.write_with_index_data(0, b"b", _le64(1))
+            negative.write_with_index_data(5, b"c", _le64(1))
+
+            assert negative.count(-2, 5) == 3
+            assert negative.count(-1, 5) == 2
+            assert negative.count(-2, -2) == 1
+            assert negative.count(-3, -3) == 0
+            assert negative.count(6, 5) == 0
+        finally:
+            store.close()

@@ -382,6 +382,94 @@ public final class Dataset implements AutoCloseable {
     }
 
     /**
+     * Reads the record at an exact timestamp when its fixed-length index data
+     * matches a compiled index filter.
+     *
+     * <p>The filter width must match this dataset's index width. Timestamps are
+     * exact; this method does not fall back to another record.</p>
+     *
+     * @param timestamp   signed 64-bit timestamp
+     * @param indexFilter compiled filter bound to this dataset's index width
+     * @return the record, or {@code null} if not found, deleted, expired, or
+     *         the index data does not match
+     * @throws TmslException if the read fails or the filter width differs
+     */
+    public Record readWithIndexFilter(long timestamp, CompiledIndexFilter indexFilter) {
+        checkNotClosed();
+        requireFilter(indexFilter);
+        try {
+            io.github.snower.timslite.uniffi.Record kotlinRecord =
+                    bridge.readWithIndexFilter(timestamp, indexFilter.bridge());
+            return kotlinRecord != null ? new Record(kotlinRecord) : null;
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
+     * Reads the record at the latest written timestamp only when its index data
+     * matches a compiled index filter.
+     *
+     * <p>The latest written timestamp is checked once; a predicate miss does not
+     * fall back to an earlier matching record.</p>
+     *
+     * @param indexFilter compiled filter bound to this dataset's index width
+     * @return the latest record when it matches, otherwise {@code null}
+     * @throws TmslException if the read fails or the filter width differs
+     */
+    public Record readLatestWithIndexFilter(CompiledIndexFilter indexFilter) {
+        checkNotClosed();
+        requireFilter(indexFilter);
+        try {
+            io.github.snower.timslite.uniffi.Record kotlinRecord =
+                    bridge.readLatestWithIndexFilter(indexFilter.bridge());
+            return kotlinRecord != null ? new Record(kotlinRecord) : null;
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
+     * Checks whether an exact timestamp has visible data matching a compiled
+     * index filter.
+     *
+     * @param timestamp   signed 64-bit timestamp
+     * @param indexFilter compiled filter bound to this dataset's index width
+     * @return {@code true} when a matching, visible record exists
+     * @throws TmslException if the check fails or the filter width differs
+     */
+    public boolean readExistWithIndexFilter(long timestamp, CompiledIndexFilter indexFilter) {
+        checkNotClosed();
+        requireFilter(indexFilter);
+        try {
+            return bridge.readExistWithIndexFilter(timestamp, indexFilter.bridge());
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
+     * Returns the byte length of the record at an exact timestamp when its index
+     * data matches a compiled index filter.
+     *
+     * @param timestamp   signed 64-bit timestamp
+     * @param indexFilter compiled filter bound to this dataset's index width
+     * @return record length in bytes, or {@code null} if not found, deleted,
+     *         expired, or not matching
+     * @throws TmslException if the read fails or the filter width differs
+     */
+    public Integer readLengthWithIndexFilter(long timestamp, CompiledIndexFilter indexFilter) {
+        checkNotClosed();
+        requireFilter(indexFilter);
+        try {
+            return KotlinConversions.readLengthWithIndexFilterValue(
+                    bridge, timestamp, indexFilter.bridge());
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
      * Queries records in the given timestamp range (inclusive).
      *
      * @param startTs start of range (inclusive)
@@ -398,6 +486,45 @@ public final class Dataset implements AutoCloseable {
                 result.add(new Record(kr));
             }
             return result;
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
+     * Counts visible records in the inclusive timestamp range without reading
+     * data segments.
+     *
+     * @param startTs start of range (inclusive)
+     * @param endTs   end of range (inclusive)
+     * @return number of visible records; zero when the range is empty or reversed
+     * @throws TmslException if the count fails
+     */
+    public long count(long startTs, long endTs) {
+        checkNotClosed();
+        try {
+            return bridge.count(startTs, endTs);
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
+     * Counts visible records in the inclusive timestamp range whose index data
+     * matches a compiled index filter, without reading data segments.
+     *
+     * @param startTs     start of range (inclusive)
+     * @param endTs       end of range (inclusive)
+     * @param indexFilter compiled filter bound to this dataset's index width
+     * @return number of matching visible records; zero when the range is empty or
+     *         reversed
+     * @throws TmslException if the count fails or the filter width differs
+     */
+    public long countWithIndexFilter(long startTs, long endTs, CompiledIndexFilter indexFilter) {
+        checkNotClosed();
+        requireFilter(indexFilter);
+        try {
+            return bridge.countWithIndexFilter(startTs, endTs, indexFilter.bridge());
         } catch (io.github.snower.timslite.uniffi.TmslException e) {
             throw TmslException.fromUniFFI(e);
         }
