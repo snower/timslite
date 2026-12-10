@@ -720,19 +720,6 @@ impl HotBlockCache {
         Ok((timestamp, data))
     }
 
-    /// `in_block_offset` is in 4-byte units (index-entry semantics).
-    pub fn read_data_len_from(block_data: &[u8], in_block_offset: u16) -> Result<u32> {
-        let pos = in_block_offset as usize * crate::block::RECORD_OFFSET_UNIT_BYTES;
-        if pos + RECORD_HEADER_SIZE > block_data.len() {
-            return Err(TmslError::InvalidData(
-                "hot block: record index out of bounds".into(),
-            ));
-        }
-        Ok(read_u32_le(block_data[pos..pos + 4].try_into().map_err(
-            |_| TmslError::InvalidData("hot block: cannot read data_len".into()),
-        )?))
-    }
-
     pub fn clear(&mut self) {
         self.current_key = None;
         self.current_data = Weak::new();

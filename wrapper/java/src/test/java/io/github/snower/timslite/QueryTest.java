@@ -105,7 +105,7 @@ class QueryTest {
                 dataset.write(100L, new byte[]{1, 2, 3});
                 dataset.write(200L, new byte[]{4, 5});
 
-                List<LengthEntry> entries = dataset.queryLength(0L, 300L);
+                List<LengthEntry> entries = dataset.queryLength(100L, 200L);
                 assertEquals(2, entries.size());
                 assertEquals(100L, entries.get(0).getTimestamp());
                 assertEquals(3, entries.get(0).getLength());

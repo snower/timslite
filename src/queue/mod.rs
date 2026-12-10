@@ -706,10 +706,6 @@ impl ConsumerStateFile {
         self.processed_ts
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
     pub fn pending_count(&self) -> usize {
         self.pending_entries.len()
     }
@@ -870,10 +866,6 @@ impl QueueInner {
 
     pub(crate) fn consumers_mut(&mut self) -> &mut HashMap<String, ConsumerGroupState> {
         &mut self.consumers
-    }
-
-    pub(crate) fn consumer_configs(&self) -> &HashMap<String, QueueConsumerConfig> {
-        &self.consumer_configs
     }
 }
 

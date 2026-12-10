@@ -869,11 +869,6 @@ impl IndexSegment {
         self.read_timestamp_at_index(0)
     }
 
-    /// Whether the segment is full.
-    pub fn is_full(&self) -> bool {
-        self.wrote_count >= self.entries_capacity && self.current_file_size >= self.max_file_size
-    }
-
     /// Expand the segment file by doubling (up to max_file_size).
     /// Unmaps → set_len → remaps → recalculates entries_capacity.
     pub fn expand(&mut self) -> Result<()> {
@@ -1567,32 +1562,6 @@ impl IndexSegment {
         Self::read_timestamp_at_pos(mmap, pos)
     }
 
-    /// Range query: all entries with timestamp in [start_ts, end_ts].
-    pub fn query_range(&self, start_ts: i64, end_ts: i64) -> Vec<IndexEntry> {
-        let mmap = self.mmap.as_ref().expect("index segment must be open");
-        let mut results = Vec::new();
-        let start_idx = self.lower_bound(start_ts);
-        for i in start_idx..self.wrote_count {
-            let pos = self.entry_pos(i);
-            let Some(ts) = Self::read_timestamp_at_pos(mmap, pos) else {
-                break;
-            };
-            if ts > end_ts {
-                break;
-            }
-            if let Some(entry) = Self::read_entry_at_pos(
-                mmap,
-                pos,
-                self.base_block_offset,
-                self.entry_stride,
-                self.index_data_size,
-            ) {
-                results.push(entry);
-            }
-        }
-        results
-    }
-
     /// Continuous-safe range query: O(1) starting index in continuous mode.
     pub fn query_range_cs(
         &self,
@@ -1767,30 +1736,6 @@ impl IndexSegmentMeta {
             index_data_size,
             first_timestamp: None,
             last_timestamp: None,
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn new_with_last_timestamp(
-        path: std::path::PathBuf,
-        start_timestamp: i64,
-        entries_capacity: usize,
-        wrote_count: usize,
-        header_size: u64,
-        base_block_offset: u64,
-        index_data_size: u32,
-        last_timestamp: Option<i64>,
-    ) -> Self {
-        Self {
-            path,
-            start_timestamp,
-            entries_capacity,
-            wrote_count,
-            header_size,
-            base_block_offset,
-            index_data_size,
-            first_timestamp: None,
-            last_timestamp,
         }
     }
 

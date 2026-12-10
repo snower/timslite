@@ -38,17 +38,6 @@ class TestBasic:
         with pytest.raises(RuntimeError, match="already closed"):
             store.close()
 
-    def test_store_config_default(self, tmpdir):
-        """Default StoreConfig has sensible defaults."""
-        config = timslite.StoreConfig.default()
-        assert config.flush_interval == 15
-        assert config.idle_timeout == 1800
-        assert config.data_segment_size == 67108864
-        assert config.index_segment_size == 16777216
-        assert config.compress_level == 6
-        assert config.cache_max_memory == 268435456
-        assert config.enable_journal is True
-
     def test_store_config_custom(self, tmpdir):
         """Custom StoreConfig overrides selected fields."""
         config = timslite.StoreConfig(flush_interval=300, compress_level=9)

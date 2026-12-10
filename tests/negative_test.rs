@@ -74,8 +74,11 @@ fn negative_delete_nonexistent_timestamp() {
             "unexpected error: {e}"
         );
     }
-    // Verify original record still exists
-    assert!(ds.read(100).unwrap().is_some());
+    // Verify original record still exists with its payload intact
+    assert_eq!(
+        ds.read(100).unwrap().expect("record should still exist"),
+        (100, b"hello".to_vec())
+    );
 }
 
 /// Correction write: write(ts) when ts < latest_written_timestamp.

@@ -192,22 +192,6 @@ impl DataSegmentSet {
             .collect()
     }
 
-    /// Create a new (empty) DataSegmentSet for a freshly created dataset.
-    pub fn new(
-        base_dir: &Path,
-        segment_size: u64,
-        initial_segment_size: u64,
-        compress_level: u8,
-    ) -> Result<Self> {
-        Self::new_with_compression(
-            base_dir,
-            segment_size,
-            initial_segment_size,
-            compress_level,
-            crate::compress::COMPRESS_TYPE_ZSTD,
-        )
-    }
-
     pub fn new_with_compression(
         base_dir: &Path,
         segment_size: u64,
@@ -304,23 +288,6 @@ impl DataSegmentSet {
                 file_offset
             ))),
         }
-    }
-
-    /// Load existing data segments from disk (all start closed).
-    /// Scans the `data/` subdirectory for segment files.
-    pub fn load_existing(
-        base_dir: &Path,
-        segment_size: u64,
-        initial_segment_size: u64,
-        compress_level: u8,
-    ) -> Result<Self> {
-        Self::load_existing_with_compression(
-            base_dir,
-            segment_size,
-            initial_segment_size,
-            compress_level,
-            crate::compress::COMPRESS_TYPE_ZSTD,
-        )
     }
 
     pub fn load_existing_with_compression(

@@ -509,24 +509,6 @@ impl TimeIndex {
         )
     }
 
-    pub(crate) fn add_sparse_continuous_entry_with_archived_range_sink(
-        &mut self,
-        previous_latest: Option<i64>,
-        timestamp: i64,
-        block_offset: u64,
-        in_block_offset: u16,
-        archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
-    ) -> Result<()> {
-        self.add_sparse_continuous_entry_with_index_data_and_archived_range_sink(
-            previous_latest,
-            timestamp,
-            block_offset,
-            in_block_offset,
-            None,
-            archived_range_sink,
-        )
-    }
-
     pub(crate) fn add_sparse_continuous_entry_with_index_data_and_archived_range_sink(
         &mut self,
         previous_latest: Option<i64>,
@@ -638,16 +620,6 @@ impl TimeIndex {
                 start, timestamp
             ))
         })
-    }
-
-    pub(crate) fn flush_target_start_for_timestamp(&self, timestamp: i64) -> Result<i64> {
-        if self.index_continuous {
-            return self.segment_start_for(timestamp);
-        }
-        self.segment_start_candidate_for_ts(timestamp)
-            .ok_or_else(|| {
-                TmslError::NotFound(format!("no index segment for timestamp {}", timestamp))
-            })
     }
 
     fn entry_index_for(&self, timestamp: i64) -> Result<usize> {
@@ -832,22 +804,6 @@ impl TimeIndex {
             new_in_block_offset,
             None,
             None,
-        )
-    }
-
-    pub(crate) fn update_entry_with_archived_range_sink(
-        &mut self,
-        timestamp: i64,
-        new_block_offset: u64,
-        new_in_block_offset: u16,
-        archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
-    ) -> Result<IndexEntry> {
-        self.update_entry_with_index_data_and_archived_range_sink(
-            timestamp,
-            new_block_offset,
-            new_in_block_offset,
-            None,
-            archived_range_sink,
         )
     }
 

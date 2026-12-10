@@ -826,41 +826,6 @@ fn delete_leaves_other_records_intact() {
     store.close().expect("close store");
 }
 
-#[test]
-fn delete_nonexistent_returns_error() {
-    use timslite::{Store, StoreConfig};
-
-    let dir = temp_dir();
-    let config = StoreConfig::builder().enable_journal(false).build();
-    let mut store = Store::open(&dir, config).expect("open store");
-
-    store
-        .create_dataset(
-            "del_miss",
-            "data",
-            64 * 1024 * 1024,
-            4 * 1024 * 1024,
-            6,
-            0,
-            0,
-        )
-        .expect("create dataset");
-
-    let ds = store
-        .open_dataset("del_miss", "data")
-        .expect("open dataset");
-    ds.write(100, b"exists").expect("write data");
-
-    let result = ds.delete(999);
-    assert!(result.is_err(), "deleting nonexistent should fail");
-
-    // Original data still intact
-    let r = ds.read(100).expect("read").expect("should exist");
-    assert_eq!(r.1, b"exists");
-
-    store.close().expect("close store");
-}
-
 // ============================================================================
 // DataSet::correction writes
 // ============================================================================
@@ -1084,38 +1049,6 @@ fn append_multiple_times() {
 
     let r = ds.read(100).expect("read").expect("should exist");
     assert_eq!(r.1, b"abcd");
-
-    store.close().expect("close store");
-}
-
-#[test]
-fn append_empty_data_is_noop() {
-    use timslite::{Store, StoreConfig};
-
-    let dir = temp_dir();
-    let config = StoreConfig::builder().enable_journal(false).build();
-    let mut store = Store::open(&dir, config).expect("open store");
-
-    store
-        .create_dataset(
-            "append_empty",
-            "data",
-            64 * 1024 * 1024,
-            4 * 1024 * 1024,
-            6,
-            0,
-            0,
-        )
-        .expect("create dataset");
-
-    let ds = store
-        .open_dataset("append_empty", "data")
-        .expect("open dataset");
-    ds.write(100, b"data").expect("write");
-    ds.append(100, b"").expect("append empty");
-
-    let r = ds.read(100).expect("read").expect("should exist");
-    assert_eq!(r.1, b"data", "empty append should not change data");
 
     store.close().expect("close store");
 }

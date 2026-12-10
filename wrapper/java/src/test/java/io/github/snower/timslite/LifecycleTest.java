@@ -241,27 +241,6 @@ class LifecycleTest {
     }
 
     @Test
-    void deleteRecord() {
-        Store store = Store.open(tempDir.toString());
-        try {
-            store.createDataset("dels", "test",
-                    CreateDatasetOptionsBuilder.builder().build());
-            Dataset dataset = store.openDataset("dels", "test");
-            try {
-                dataset.write(1700000500L, new byte[]{99});
-                assertTrue(dataset.readExist(1700000500L));
-
-                dataset.delete(1700000500L);
-                assertFalse(dataset.readExist(1700000500L));
-            } finally {
-                dataset.close();
-            }
-        } finally {
-            store.close();
-        }
-    }
-
-    @Test
     void readLatestReturnsNullForEmptyDataset() {
         Store store = Store.open(tempDir.toString());
         try {
@@ -271,31 +250,6 @@ class LifecycleTest {
             try {
                 Record latest = dataset.readLatest();
                 assertNull(latest);
-            } finally {
-                dataset.close();
-            }
-        } finally {
-            store.close();
-        }
-    }
-
-    @Test
-    void queryLength() {
-        Store store = Store.open(tempDir.toString());
-        try {
-            store.createDataset("len", "metrics",
-                    CreateDatasetOptionsBuilder.builder().build());
-            Dataset dataset = store.openDataset("len", "metrics");
-            try {
-                dataset.write(1700000001L, new byte[]{1, 2, 3});
-                dataset.write(1700000002L, new byte[]{4, 5});
-
-                List<LengthEntry> entries = dataset.queryLength(1700000001L, 1700000002L);
-                assertEquals(2, entries.size());
-                assertEquals(1700000001L, entries.get(0).getTimestamp());
-                assertEquals(3, entries.get(0).getLength());
-                assertEquals(1700000002L, entries.get(1).getTimestamp());
-                assertEquals(2, entries.get(1).getLength());
             } finally {
                 dataset.close();
             }

@@ -37,23 +37,6 @@ public class PackagingTests
     }
 
     [Fact]
-    public void Store_Open_WithEnvOverride_FallsBack()
-    {
-        var dir = Path.Combine(Path.GetTempPath(), $"timslite_dotnet_env_{Guid.NewGuid():N}");
-        Directory.CreateDirectory(dir);
-
-        try
-        {
-            using var store = Store.Open(dir);
-            Assert.False(store.IsClosed);
-        }
-        finally
-        {
-            try { Directory.Delete(dir, recursive: true); } catch { }
-        }
-    }
-
-    [Fact]
     public void GetCurrentRid_ReturnsValidRid()
     {
         var rid = NativeLibraryLoader.GetCurrentRid();

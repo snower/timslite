@@ -353,10 +353,6 @@ impl DataSet {
         self.with_inner(|inner| inner.sync_flush_target(target))
     }
 
-    pub(crate) fn flush_dirty_segments(&self) -> Result<()> {
-        self.with_inner(|inner| inner.flush_dirty_segments())
-    }
-
     pub(crate) fn sync_queued_flush_targets(&self, targets: Vec<SegmentFlushTarget>) -> Result<()> {
         self.with_inner(|inner| inner.sync_queued_flush_targets(targets))
     }
@@ -544,26 +540,6 @@ impl DataSet {
         index_filter: &CompiledIndexFilter,
     ) -> Result<Vec<(i64, Vec<u8>)>> {
         self.with_open_inner(|inner| inner.query_with_index_filter(start_ts, end_ts, index_filter))
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn query_index_entries_with_index_filter(
-        &self,
-        start_ts: i64,
-        end_ts: i64,
-        index_filter: &CompiledIndexFilter,
-    ) -> Result<Vec<IndexEntry>> {
-        self.with_open_inner(|inner| {
-            inner.query_index_entries_with_index_filter(start_ts, end_ts, index_filter)
-        })
-    }
-
-    pub(crate) fn query_index_entries(
-        &self,
-        start_ts: i64,
-        end_ts: i64,
-    ) -> Result<Vec<IndexEntry>> {
-        self.with_open_inner(|inner| inner.query_index_entries(start_ts, end_ts))
     }
 
     pub fn query_exist(&self, start_ts: i64, end_ts: i64) -> Result<Vec<u8>> {
@@ -760,18 +736,6 @@ impl DataSet {
             ));
         }
         self.with_open_inner(|inner| inner.reclaim_expired_segments())
-    }
-
-    pub(crate) fn read_record_data_len_at_index(&self, entry: &IndexEntry) -> Result<u32> {
-        self.with_inner(|inner| {
-            let cache = inner.scoped_block_cache();
-            let re = ReadIndexEntry {
-                timestamp: entry.timestamp,
-                block_offset: entry.block_offset,
-                in_block_offset: entry.in_block_offset,
-            };
-            inner.segments.read_record_data_len(&re, cache.as_deref())
-        })
     }
 
     pub(crate) fn write_next_queue_record(&self, data: &[u8]) -> Result<i64> {
