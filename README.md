@@ -51,13 +51,13 @@ timslite 仍处于 0.x 早期发布阶段。已发布到 crates.io、PyPI、npm�
 
 ```toml
 [dependencies]
-timslite = "0.1.2"
+timslite = "0.1.8"
 ```
 
 或使用 Cargo 命令:
 
 ```bash
-cargo add timslite@0.1.2
+cargo add timslite@0.1.8
 ```
 
 仓库开发或验证未发布改动时，可以继续使用本地 path 或 git 依赖:
@@ -100,14 +100,14 @@ Node.js wrapper 要求 Node.js 22+，timestamp 和 identifier 使用 `bigint` �
 <dependency>
   <groupId>io.github.snower</groupId>
   <artifactId>timslite</artifactId>
-  <version>0.1.2</version>
+  <version>0.1.8</version>
 </dependency>
 ```
 
 Gradle:
 
 ```kotlin
-implementation("io.github.snower:timslite:0.1.2")
+implementation("io.github.snower:timslite:0.1.8")
 ```
 
 Java wrapper 支持 Java 8+，JAR 内包含已发布平台的 native libraries。
@@ -422,7 +422,7 @@ Java wrapper 位于 [wrapper/java](wrapper/java)，基于 UniFFI 生成 C ABI �
 <dependency>
   <groupId>io.github.snower</groupId>
   <artifactId>timslite</artifactId>
-  <version>0.1.2</version>
+  <version>0.1.8</version>
 </dependency>
 ```
 

@@ -165,7 +165,7 @@ timslite 的主项目是标准 Rust library。添加依赖:
 
 ```toml
 [dependencies]
-timslite = "0.1.2"
+timslite = "0.1.8"
 ```
 
 下面的例子创建一个本地 store, 再创建一个温度 dataset, 写入两条采样数据, 然后按时间点和时间范围读取:
