@@ -1334,20 +1334,21 @@ impl IndexSegment {
             .map(|(entry_index, entry, _)| (entry_index, entry))
     }
 
-    /// Find one exact slot and optionally copy its custom region.
+    /// Locate the exact slot for `target_ts`, returning its entry index and
+    /// runtime-stride byte position without decoding the slot.
     ///
-    /// This is the shared per-slot lookup; the old entry-only path requests no
-    /// copy so ordinary reads do not allocate custom bytes.
-    fn find_entry_index_and_custom_cs(
+    /// This is the shared locator for exact reads: continuous mode is O(1),
+    /// sparse mode binary-searches the materialized prefix. Malformed timestamp
+    /// reads are a miss; slot decoding and custom-region handling stay with the
+    /// caller.
+    fn find_slot_position(
         &self,
+        mmap: &[u8],
         target_ts: i64,
         index_continuous: bool,
         wrote_count: Option<usize>,
-        capture_custom: bool,
-        visible_only: bool,
-    ) -> Option<(usize, IndexEntry, Option<Vec<u8>>)> {
-        let mmap = self.mmap.as_ref()?;
-        let (entry_index, pos) = if index_continuous {
+    ) -> Option<(usize, usize)> {
+        if index_continuous {
             let wc = wrote_count.unwrap_or(self.wrote_count);
             if wc == 0 {
                 return None;
@@ -1362,22 +1363,18 @@ impl IndexSegment {
             if ts != target_ts {
                 return None;
             }
-            (entry_index, pos)
+            Some((entry_index, pos))
         } else {
             if self.wrote_count == 0 {
                 return None;
             }
             let (mut lo, mut hi) = (0usize, self.wrote_count - 1);
-            let mut found = None;
             while lo <= hi {
                 let mid = lo + (hi - lo) / 2;
                 let pos = self.entry_pos(mid);
                 let ts = Self::read_timestamp_at_pos(mmap, pos)?;
                 match ts.cmp(&target_ts) {
-                    std::cmp::Ordering::Equal => {
-                        found = Some((mid, pos));
-                        break;
-                    }
+                    std::cmp::Ordering::Equal => return Some((mid, pos)),
                     std::cmp::Ordering::Less => lo = mid + 1,
                     std::cmp::Ordering::Greater => {
                         if mid == 0 {
@@ -1387,8 +1384,61 @@ impl IndexSegment {
                     }
                 }
             }
-            found?
-        };
+            None
+        }
+    }
+
+    /// Find one exact visible slot whose custom region satisfies `filter`.
+    ///
+    /// The slot is decoded once and only a successfully decoded non-filler
+    /// entry evaluates the filter. Malformed or filler slots are a miss, which
+    /// matches the existing exact-lookup paths. The custom bytes are borrowed
+    /// from the same validated slot, so the point lookup neither re-reads the
+    /// core fields nor takes a second mmap borrow for the filter.
+    pub(crate) fn find_entry_with_index_filter_cs(
+        &self,
+        target_ts: i64,
+        index_continuous: bool,
+        filter: &CompiledIndexFilter,
+    ) -> Option<IndexEntry> {
+        let mmap = self.mmap.as_ref()?;
+        let (_, pos) = self.find_slot_position(mmap, target_ts, index_continuous, None)?;
+        if pos + self.entry_stride > mmap.len() {
+            return None;
+        }
+        let slot = &mmap[pos..pos + self.entry_stride];
+        let (entry, _) = IndexEntry::decode_slot(
+            slot,
+            self.base_block_offset,
+            self.entry_stride,
+            self.index_data_size,
+            false,
+        )
+        .ok()?;
+        if entry.is_filler() {
+            return None;
+        }
+        let custom_end = CUSTOM_OFFSET + self.index_data_size as usize;
+        filter
+            .matches(entry.timestamp, &slot[CUSTOM_OFFSET..custom_end])
+            .then_some(entry)
+    }
+
+    /// Find one exact slot and optionally copy its custom region.
+    ///
+    /// This is the shared per-slot lookup; the old entry-only path requests no
+    /// copy so ordinary reads do not allocate custom bytes.
+    fn find_entry_index_and_custom_cs(
+        &self,
+        target_ts: i64,
+        index_continuous: bool,
+        wrote_count: Option<usize>,
+        capture_custom: bool,
+        visible_only: bool,
+    ) -> Option<(usize, IndexEntry, Option<Vec<u8>>)> {
+        let mmap = self.mmap.as_ref()?;
+        let (entry_index, pos) =
+            self.find_slot_position(mmap, target_ts, index_continuous, wrote_count)?;
         if pos + self.entry_stride > mmap.len() {
             return None;
         }
@@ -1696,37 +1746,6 @@ impl IndexSegment {
     pub(crate) fn corrupt_alignment_padding_at(&mut self, entry_index: usize) {
         let pos = self.entry_pos(entry_index) + CUSTOM_OFFSET + self.index_data_size as usize;
         self.mmap.as_mut().expect("index segment must be open")[pos] = 0x7F;
-    }
-
-    /// Test the filter against one slot's custom index region.
-    ///
-    /// The borrow is bounded locally and only a boolean escapes. Filler
-    /// rejection is the caller's responsibility because deleted slots keep
-    /// their zero-filled custom region.
-    pub(crate) fn matches_index_data_at(
-        &self,
-        entry_index: usize,
-        timestamp: i64,
-        filter: &CompiledIndexFilter,
-    ) -> Result<bool> {
-        if entry_index >= self.wrote_count {
-            return Err(TmslError::InvalidData(format!(
-                "entry index {} out of range [0, {})",
-                entry_index, self.wrote_count
-            )));
-        }
-        let mmap = self
-            .mmap
-            .as_ref()
-            .ok_or_else(|| TmslError::MmapError("index segment closed".into()))?;
-        let pos = self.entry_pos(entry_index) + CUSTOM_OFFSET;
-        let end = pos + self.index_data_size as usize;
-        if end > mmap.len() {
-            return Err(TmslError::InvalidData(format!(
-                "index entry {entry_index} custom region at {pos} is beyond file bounds"
-            )));
-        }
-        Ok(filter.matches(timestamp, &mmap[pos..end]))
     }
 
     pub(crate) fn last_timestamp(&mut self) -> Option<i64> {

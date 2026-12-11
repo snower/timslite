@@ -61,7 +61,7 @@ impl QueryIterator {
             if let Some(record) = inner.try_read_entry_from_hot_cache(entry, hot_block)? {
                 return Ok(Some(record));
             }
-            inner.read_entry_with_hot_cache(entry, hot_block)
+            inner.read_entry_with_hot_cache(entry, hot_block, None)
         })
     }
 
@@ -151,6 +151,71 @@ mod tests {
         assert_eq!(second.0, 2);
         assert_eq!(second.1, vec![0xABu8; 20_000]);
         assert_eq!(test_hooks::find_or_open_segment_calls(), 0);
+    }
+
+    #[test]
+    fn lazy_iterator_keeps_weak_global_block_across_next() {
+        use crate::segment::data::test_hooks as data_hooks;
+
+        let dir = temp_dir();
+        let mut store = Store::open(&dir, StoreConfig::default()).unwrap();
+        store
+            .create_dataset(
+                "lazy_global",
+                "data",
+                64 * 1024 * 1024,
+                4 * 1024 * 1024,
+                6,
+                0,
+                0,
+            )
+            .unwrap();
+        let ds = store.open_dataset("lazy_global", "data").unwrap();
+        let payload = vec![0xCDu8; 20_000];
+        for ts in 1..=20 {
+            ds.write(ts, &payload).unwrap();
+        }
+
+        data_hooks::reset_decompressions();
+        let records = ds.query_iter(1, 20).unwrap().collect_all().unwrap();
+        assert_eq!(records.len(), 20);
+        assert_eq!(
+            data_hooks::decompressions(),
+            1,
+            "weak global blocks stay reusable across lazy next calls"
+        );
+    }
+
+    #[test]
+    fn lazy_iterator_does_not_retain_strong_fallback() {
+        use crate::segment::data::test_hooks as data_hooks;
+
+        let dir = temp_dir();
+        let config = StoreConfig::builder().cache_max_memory(0).build();
+        let mut store = Store::open(&dir, config).unwrap();
+        store
+            .create_dataset(
+                "lazy_local",
+                "data",
+                64 * 1024 * 1024,
+                4 * 1024 * 1024,
+                6,
+                0,
+                0,
+            )
+            .unwrap();
+        let ds = store.open_dataset("lazy_local", "data").unwrap();
+        let payload = vec![0xEFu8; 20_000];
+        for ts in 1..=20 {
+            ds.write(ts, &payload).unwrap();
+        }
+
+        data_hooks::reset_decompressions();
+        let records = ds.query_iter(1, 20).unwrap().collect_all().unwrap();
+        assert_eq!(records.len(), 20);
+        // The first 13 records share one sealed block; lazy iterators get no
+        // lock-scoped scratch, so each next call must decompress again.
+        assert_eq!(data_hooks::decompressions(), 13);
     }
 
     #[test]

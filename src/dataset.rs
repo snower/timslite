@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bg::{DataSetFlushTarget, SegmentDirtySink, SegmentFlushQueue, SegmentFlushTarget};
-use crate::cache::BlockCache;
+use crate::cache::{BlockCache, ScanBlockCache};
 use crate::config::{
     validate_dataset_config_values, validate_index_reserved_size, DataSetConfig,
     DEFAULT_INDEX_RESERVED_SIZE,
@@ -2296,6 +2296,7 @@ impl DataSetInner {
         &mut self,
         entry: &IndexEntry,
         hot_block: &mut HotBlockCache,
+        scratch: Option<&mut ScanBlockCache>,
     ) -> Result<Option<(i64, Vec<u8>)>> {
         if entry.block_offset == BLOCK_OFFSET_FILLER {
             return Ok(None);
@@ -2306,9 +2307,12 @@ impl DataSetInner {
             in_block_offset: entry.in_block_offset,
         };
         let cache = self.scoped_block_cache();
-        let record =
-            self.segments
-                .read_at_index_with_hot_cache(&re, cache.as_deref(), hot_block)?;
+        let record = self.segments.read_at_index_with_hot_cache_after_probe(
+            &re,
+            cache.as_deref(),
+            hot_block,
+            scratch,
+        )?;
         Self::ensure_entry_record_timestamp(entry, record.0)?;
         self.last_used_at = Instant::now();
         Ok(Some(record))
@@ -2343,6 +2347,7 @@ impl DataSetInner {
         &mut self,
         entry: &IndexEntry,
         hot_block: &mut HotBlockCache,
+        scratch: Option<&mut ScanBlockCache>,
     ) -> Result<Option<u32>> {
         if entry.block_offset == BLOCK_OFFSET_FILLER {
             return Ok(None);
@@ -2353,9 +2358,14 @@ impl DataSetInner {
             in_block_offset: entry.in_block_offset,
         };
         let cache = self.scoped_block_cache();
-        let data_len =
-            self.segments
-                .read_record_data_len_with_hot_cache(&re, cache.as_deref(), hot_block)?;
+        let data_len = self
+            .segments
+            .read_record_data_len_with_hot_cache_after_probe(
+                &re,
+                cache.as_deref(),
+                hot_block,
+                scratch,
+            )?;
         self.last_used_at = Instant::now();
         Ok(Some(data_len))
     }
@@ -2394,6 +2404,7 @@ impl DataSetInner {
         }
         let mut result = Vec::new();
         let mut hot_block = HotBlockCache::new();
+        let mut scratch = ScanBlockCache::new();
         let mut cursor = None;
         let mut next_ts = start_ts;
         while let Some(entry) = self.next_query_entry(end_ts, &mut cursor, &mut next_ts)? {
@@ -2404,7 +2415,9 @@ impl DataSetInner {
                 result.push(record);
                 continue;
             }
-            if let Some(record) = self.read_entry_with_hot_cache(&entry, &mut hot_block)? {
+            if let Some(record) =
+                self.read_entry_with_hot_cache(&entry, &mut hot_block, Some(&mut scratch))?
+            {
                 result.push(record);
             }
         }
@@ -2426,6 +2439,7 @@ impl DataSetInner {
         }
         let mut result = Vec::new();
         let mut hot_block = HotBlockCache::new();
+        let mut scratch = ScanBlockCache::new();
         let mut cursor = None;
         let mut next_ts = start_ts;
         while let Some(entry) =
@@ -2437,7 +2451,9 @@ impl DataSetInner {
                 result.push(record);
                 continue;
             }
-            if let Some(record) = self.read_entry_with_hot_cache(&entry, &mut hot_block)? {
+            if let Some(record) =
+                self.read_entry_with_hot_cache(&entry, &mut hot_block, Some(&mut scratch))?
+            {
                 result.push(record);
             }
         }
@@ -2613,6 +2629,7 @@ impl DataSetInner {
         }
         let mut result = Vec::new();
         let mut hot_block = HotBlockCache::new();
+        let mut scratch = ScanBlockCache::new();
         let mut cursor = None;
         let mut next_ts = start_ts;
         while let Some(entry) = self.next_query_entry(end_ts, &mut cursor, &mut next_ts)? {
@@ -2626,7 +2643,7 @@ impl DataSetInner {
                 continue;
             }
             if let Some(data_len) =
-                self.read_entry_data_len_with_hot_cache(&entry, &mut hot_block)?
+                self.read_entry_data_len_with_hot_cache(&entry, &mut hot_block, Some(&mut scratch))?
             {
                 result.push((entry.timestamp, data_len));
             }
@@ -2649,6 +2666,7 @@ impl DataSetInner {
         }
         let mut result = Vec::new();
         let mut hot_block = HotBlockCache::new();
+        let mut scratch = ScanBlockCache::new();
         let mut cursor = None;
         let mut next_ts = start_ts;
         while let Some(entry) =
@@ -2663,7 +2681,7 @@ impl DataSetInner {
                 continue;
             }
             if let Some(data_len) =
-                self.read_entry_data_len_with_hot_cache(&entry, &mut hot_block)?
+                self.read_entry_data_len_with_hot_cache(&entry, &mut hot_block, Some(&mut scratch))?
             {
                 result.push((entry.timestamp, data_len));
             }
@@ -3201,6 +3219,114 @@ mod tests {
                 .unwrap(),
             Some(3)
         );
+    }
+
+    #[test]
+    fn query_reuses_scan_scratch_when_global_cache_missing() {
+        use crate::cache::test_hooks as cache_hooks;
+        use crate::segment::data::test_hooks as data_hooks;
+
+        let mut ds = make_cache_dataset("query_scan_scratch_missing_cache");
+        write_aggregated_records(&mut ds);
+
+        cache_hooks::reset_hot_cache_probes();
+        data_hooks::reset_decompressions();
+
+        let records = ds.query(1, 20).unwrap();
+        assert_eq!(records.len(), 20);
+        assert_eq!(records[0].0, 1);
+        assert_eq!(records[19].0, 20);
+        assert_eq!(
+            data_hooks::decompressions(),
+            1,
+            "the 13-record sealed block must decompress once inside one batch lock"
+        );
+        assert_eq!(cache_hooks::scan_fills(), 1);
+
+        cache_hooks::reset_hot_cache_probes();
+        data_hooks::reset_decompressions();
+        let lengths = ds.query_length(1, 20).unwrap();
+        assert_eq!(lengths.len(), 20);
+        assert_eq!(lengths[0], (1, 20_000));
+        assert_eq!(lengths[19], (20, 20_000));
+        assert_eq!(data_hooks::decompressions(), 1);
+        assert_eq!(cache_hooks::scan_fills(), 1);
+    }
+
+    #[test]
+    fn query_uses_scan_scratch_when_global_cache_disabled() {
+        use crate::cache::test_hooks as cache_hooks;
+        use crate::segment::data::test_hooks as data_hooks;
+
+        let mut ds = make_cache_dataset("query_scan_scratch_disabled_cache");
+        write_aggregated_records(&mut ds);
+        let cache = Arc::new(BlockCache::new(0));
+        attach_cache(&mut ds, Arc::clone(&cache));
+
+        cache_hooks::reset_hot_cache_probes();
+        data_hooks::reset_decompressions();
+
+        let records = ds.query(1, 20).unwrap();
+        assert_eq!(records.len(), 20);
+        assert_eq!(data_hooks::decompressions(), 1);
+        assert_eq!(cache.stats().entry_count, 0);
+        assert_eq!(cache_hooks::scan_fills(), 1);
+    }
+
+    #[test]
+    fn query_uses_scan_scratch_when_global_cache_rejects_oversized_block() {
+        use crate::cache::test_hooks as cache_hooks;
+        use crate::segment::data::test_hooks as data_hooks;
+
+        let mut ds = make_cache_dataset("query_scan_scratch_oversized_cache");
+        write_aggregated_records(&mut ds);
+        let cache = Arc::new(BlockCache::new(1024));
+        attach_cache(&mut ds, Arc::clone(&cache));
+
+        cache_hooks::reset_hot_cache_probes();
+        data_hooks::reset_decompressions();
+
+        let records = ds.query(1, 20).unwrap();
+        assert_eq!(records.len(), 20);
+        assert_eq!(data_hooks::decompressions(), 1);
+        assert_eq!(cache.stats().entry_count, 0);
+        assert_eq!(cache_hooks::scan_fills(), 1);
+    }
+
+    #[test]
+    fn query_keeps_global_weak_path_when_cache_stores_block() {
+        use crate::cache::test_hooks as cache_hooks;
+        use crate::segment::data::test_hooks as data_hooks;
+
+        let mut ds = make_cache_dataset("query_global_cache_stores_block");
+        write_aggregated_records(&mut ds);
+        let cache = Arc::new(BlockCache::new(1024 * 1024));
+        attach_cache(&mut ds, Arc::clone(&cache));
+
+        cache_hooks::reset_hot_cache_probes();
+        data_hooks::reset_decompressions();
+
+        let records = ds.query(1, 20).unwrap();
+        assert_eq!(records.len(), 20);
+        assert_eq!(data_hooks::decompressions(), 1);
+        assert!(cache.stats().entry_count >= 1);
+        assert_eq!(
+            cache_hooks::scan_fills(),
+            0,
+            "globally retained blocks stay weak-only in the hot cache"
+        );
+    }
+
+    fn attach_cache(ds: &mut DataSetInner, cache: Arc<BlockCache>) {
+        ds.set_identifier(1);
+        ds.set_runtime_context(DataSetRuntimeContext::new(Some(cache), None, None));
+    }
+
+    fn write_aggregated_records(ds: &mut DataSetInner) {
+        let payload = vec![0x5A; 20_000];
+        for ts in 1..=20 {
+            ds.write(ts, &payload).unwrap();
+        }
     }
 
     fn make_dirty_queue_dataset(name: &str, data_segment_size: u64) -> DataSetInner {

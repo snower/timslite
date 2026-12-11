@@ -18,7 +18,7 @@ use crate::header::{DataFileMetadata, TIMESTAMP_MAX_SENTINEL, TIMESTAMP_MIN_SENT
 pub use self::data::{DataSegment, ReadIndexEntry};
 use self::data::{DataSegment as DS, SegmentLifecycle as SL};
 
-use crate::cache::{BlockCache, CacheKey, HotBlockCache};
+use crate::cache::{BlockCache, CacheKey, HotBlockCache, ScanBlockCache};
 
 #[cfg(test)]
 pub(crate) mod test_hooks {
@@ -681,6 +681,32 @@ impl DataSegmentSet {
         seg.read_at_index_with_hot_cache(cache_scope_id, &rel_entry, cache, hot_block)
     }
 
+    /// Read a record after the caller already probed this entry's hot cache.
+    /// The global block cache lookup is retained.
+    pub(crate) fn read_at_index_with_hot_cache_after_probe(
+        &mut self,
+        entry: &crate::segment::data::ReadIndexEntry,
+        cache: Option<&BlockCache>,
+        hot_block: &mut HotBlockCache,
+        scratch: Option<&mut ScanBlockCache>,
+    ) -> Result<(i64, Vec<u8>)> {
+        let cache_scope_id = self.cache_scope_id;
+        let seg = self.find_or_open_segment(entry.block_offset)?;
+        let seg_file_offset = seg.file_offset;
+        let rel_entry = crate::segment::data::ReadIndexEntry {
+            timestamp: entry.timestamp,
+            block_offset: entry.block_offset - seg_file_offset,
+            in_block_offset: entry.in_block_offset,
+        };
+        seg.read_at_index_with_hot_cache_after_probe(
+            cache_scope_id,
+            &rel_entry,
+            cache,
+            hot_block,
+            scratch,
+        )
+    }
+
     /// Find the segment and read only the record data_len (lightweight).
     pub fn read_record_data_len(
         &mut self,
@@ -714,6 +740,32 @@ impl DataSegmentSet {
             in_block_offset: entry.in_block_offset,
         };
         seg.read_record_data_len_with_hot_cache(cache_scope_id, &rel_entry, cache, hot_block)
+    }
+
+    /// Read record data_len after the caller already probed this entry's hot
+    /// cache. The global block cache lookup is retained.
+    pub(crate) fn read_record_data_len_with_hot_cache_after_probe(
+        &mut self,
+        entry: &crate::segment::data::ReadIndexEntry,
+        cache: Option<&BlockCache>,
+        hot_block: &mut HotBlockCache,
+        scratch: Option<&mut ScanBlockCache>,
+    ) -> Result<u32> {
+        let cache_scope_id = self.cache_scope_id;
+        let seg = self.find_or_open_segment(entry.block_offset)?;
+        let seg_file_offset = seg.file_offset;
+        let rel_entry = crate::segment::data::ReadIndexEntry {
+            timestamp: entry.timestamp,
+            block_offset: entry.block_offset - seg_file_offset,
+            in_block_offset: entry.in_block_offset,
+        };
+        seg.read_record_data_len_with_hot_cache_after_probe(
+            cache_scope_id,
+            &rel_entry,
+            cache,
+            hot_block,
+            scratch,
+        )
     }
 
     fn find_or_open_segment(&mut self, absolute_offset: u64) -> Result<&mut DS> {

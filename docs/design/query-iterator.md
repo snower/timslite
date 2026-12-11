@@ -19,6 +19,8 @@ Vec 查询在一次 dataset 锁内完成，保留调用期间的一致性边界�
 
 `query_exist` 逐段扫描索引并直接设置位图，不物化中间索引条目列表。它保留原扫描的行为：打开索引段失败时返回错误，无法解码的槽位与 filler 不设置位；retention 只移动扫描起点，不改变位图的起始时间戳。带索引过滤的位图查询仍走过滤游标。
 
+批量记录和长度查询在同一次 dataset 锁持有期内，可复用一个全局缓存未接收的已解压压缩块；局部缓冲区在查询返回前释放。lazy iterator 跨 `next()` 仍只保留对全局缓存块的弱引用。局部热缓存未命中后仍查全局缓存，但不重复做同一次弱引用探测。可变的 raw/pending 块不参与缓存。
+
 ```text
 DataSet::query_iter(start_ts, end_ts)
     -> clamp retention query range

@@ -64,7 +64,7 @@ impl QueryLengthIterator {
                 return Ok(Some((entry.timestamp, data_len)));
             }
             Ok(inner
-                .read_entry_data_len_with_hot_cache(entry, hot_block)?
+                .read_entry_data_len_with_hot_cache(entry, hot_block, None)?
                 .map(|data_len| (entry.timestamp, data_len)))
         })
     }
@@ -151,5 +151,43 @@ mod tests {
 
         assert_eq!(iter.next_entry().unwrap(), Some((2, 20_000)));
         assert_eq!(test_hooks::find_or_open_segment_calls(), 0);
+    }
+
+    #[test]
+    fn lazy_length_iterator_does_not_retain_strong_fallback() {
+        use crate::segment::data::test_hooks as data_hooks;
+
+        let dir = temp_dir();
+        let config = StoreConfig::builder().cache_max_memory(0).build();
+        let mut store = Store::open(&dir, config).unwrap();
+        store
+            .create_dataset(
+                "lazy_length_local",
+                "data",
+                64 * 1024 * 1024,
+                4 * 1024 * 1024,
+                6,
+                0,
+                0,
+            )
+            .unwrap();
+        let ds = store.open_dataset("lazy_length_local", "data").unwrap();
+        let payload = vec![0xEFu8; 20_000];
+        for ts in 1..=20 {
+            ds.write(ts, &payload).unwrap();
+        }
+
+        data_hooks::reset_decompressions();
+        let lengths = ds
+            .query_length_iter(1, 20)
+            .unwrap()
+            .collect_take(20)
+            .unwrap();
+        assert_eq!(lengths.len(), 20);
+        assert_eq!(lengths[0], (1, 20_000));
+        assert_eq!(lengths[19], (20, 20_000));
+        // The first 13 records share one sealed block; lazy iterators get no
+        // lock-scoped scratch, so each next call must decompress again.
+        assert_eq!(data_hooks::decompressions(), 13);
     }
 }

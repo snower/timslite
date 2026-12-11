@@ -16,15 +16,34 @@ use crate::bg::{SegmentDirtySink, SegmentFlushTarget};
 use crate::block::{
     BlockHeader, BLOCK_FLAG_COMPRESSED, BLOCK_FLAG_SEALED, BLOCK_FLAG_SINGLE_RECORD,
 };
-use crate::cache::{BlockCache, CacheKey, HotBlockCache};
+use crate::cache::{BlockCache, CacheKey, HotBlockCache, ScanBlockCache};
 use crate::compress::{compress, decompress_bounded, validate_compress_type, COMPRESS_TYPE_ZSTD};
 use crate::error::{Result, TmslError};
 use crate::header::{
     clear_pending_from_mmap, write_data_core_state_to_mmap,
-    write_data_invalid_record_count_to_mmap, write_data_pending_state_to_mmap, DataFileMetadata,
-    PENDING_NONE, TIMESTAMP_MAX_SENTINEL, TIMESTAMP_MIN_SENTINEL,
+    write_data_invalid_record_count_to_mmap, write_data_pending_and_core_state_to_mmap,
+    DataFileMetadata, PENDING_NONE, TIMESTAMP_MAX_SENTINEL, TIMESTAMP_MIN_SENTINEL,
 };
 use crate::util::{read_i64_le, read_u32_le};
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static DECOMPRESSIONS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn reset_decompressions() {
+        DECOMPRESSIONS.store(0, Ordering::SeqCst);
+    }
+
+    pub(crate) fn decompressions() -> usize {
+        DECOMPRESSIONS.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn record_decompression() {
+        DECOMPRESSIONS.fetch_add(1, Ordering::SeqCst);
+    }
+}
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -1193,15 +1212,23 @@ impl DataSegment {
 
     fn update_file_header_for_pending(&mut self, block_rel_offset: u64) -> Result<()> {
         let mmap = self.mmap.as_mut().unwrap();
-        write_data_pending_state_to_mmap(
+        let abs_pos = self.header_size + self.data_wrote_position;
+        // Single layout validation covers both pending and core fields; pending
+        // bytes are still written before core bytes, and dirty is marked once
+        // after the whole write succeeds.
+        write_data_pending_and_core_state_to_mmap(
             mmap,
             block_rel_offset,
             self.pending_wrote_position,
             self.pending_record_count,
+            self.min_timestamp,
+            self.max_timestamp,
+            abs_pos,
+            self.record_count,
+            self.total_uncompressed_size,
         )?;
-
-        // Also update wrote_position
-        self.update_file_wrote_position()
+        self.mark_dirty();
+        Ok(())
     }
 }
 
@@ -1324,6 +1351,8 @@ fn validate_block_data_len(block_data: &[u8], header: &BlockHeader) -> Result<()
 
 fn decode_block_payload<'a>(block: &BlockPayload<'a>, compress_type: u8) -> Result<Cow<'a, [u8]>> {
     if block.header.is_compressed() {
+        #[cfg(test)]
+        test_hooks::record_decompression();
         let data = decompress_bounded(
             block.payload,
             compress_type,
@@ -1337,7 +1366,11 @@ fn decode_block_payload<'a>(block: &BlockPayload<'a>, compress_type: u8) -> Resu
     }
 }
 
-fn record_at(
+/// Shared cold-path record validation/decoding.
+///
+/// Local hot hits go through this same routine so a malformed record rejected by
+/// the cold path cannot start succeeding after a lock-scoped cache fill.
+pub(crate) fn record_at(
     block_data: &[u8],
     in_block_offset: u16,
     expected_timestamp: i64,
@@ -1386,7 +1419,7 @@ fn record_at(
     Ok((timestamp, &block_data[header_end..data_end]))
 }
 
-fn record_data_len_at(
+pub(crate) fn record_data_len_at(
     block_data: &[u8],
     in_block_offset: u16,
     expected_timestamp: i64,
@@ -1394,6 +1427,15 @@ fn record_data_len_at(
     let (_, data) = record_at(block_data, in_block_offset, expected_timestamp)?;
     u32::try_from(data.len())
         .map_err(|_| TmslError::InvalidData("record data_len exceeds u32".into()))
+}
+
+/// How a hot-cache read should handle the entry-local probes.
+enum HotReadProbe<'a> {
+    /// Public low-level read: probe only the weak global hot entry.
+    WeakOnly,
+    /// Projector already probed the weak entry; optionally reuse a lock-scoped
+    /// batch scratch block for cache-missing/disabled/oversized fallbacks.
+    AfterProbe(Option<&'a mut ScanBlockCache>),
 }
 
 impl DataSegment {
@@ -1430,7 +1472,7 @@ impl DataSegment {
 
         let block_data = decode_block_payload(&block, self.compress_type)?;
         if block.header.is_compressed() {
-            if let Some(c) = cache {
+            if let Some(c) = cache.filter(|c| c.is_enabled()) {
                 let block_data = Arc::new(block_data.into_owned());
                 let shared = c
                     .put_shared(cache_key, Arc::clone(&block_data))
@@ -1454,6 +1496,44 @@ impl DataSegment {
         cache: Option<&BlockCache>,
         hot_block: &mut HotBlockCache,
     ) -> Result<(i64, Vec<u8>)> {
+        self.read_at_index_with_hot_cache_impl(
+            cache_scope_id,
+            entry,
+            cache,
+            hot_block,
+            HotReadProbe::WeakOnly,
+        )
+    }
+
+    /// Read a record after the caller already probed this entry's weak hot
+    /// entry. The global block cache is still consulted. When `scratch` is
+    /// provided, one decoded fallback block may be retained for the current
+    /// batch scan lock only.
+    pub(crate) fn read_at_index_with_hot_cache_after_probe(
+        &self,
+        cache_scope_id: u64,
+        entry: &ReadIndexEntry,
+        cache: Option<&BlockCache>,
+        hot_block: &mut HotBlockCache,
+        scratch: Option<&mut ScanBlockCache>,
+    ) -> Result<(i64, Vec<u8>)> {
+        self.read_at_index_with_hot_cache_impl(
+            cache_scope_id,
+            entry,
+            cache,
+            hot_block,
+            HotReadProbe::AfterProbe(scratch),
+        )
+    }
+
+    fn read_at_index_with_hot_cache_impl(
+        &self,
+        cache_scope_id: u64,
+        entry: &ReadIndexEntry,
+        cache: Option<&BlockCache>,
+        hot_block: &mut HotBlockCache,
+        mut probe: HotReadProbe<'_>,
+    ) -> Result<(i64, Vec<u8>)> {
         let mmap = self
             .mmap
             .as_ref()
@@ -1467,20 +1547,33 @@ impl DataSegment {
         let cache_key = CacheKey::new(cache_scope_id, self.file_offset, entry.block_offset);
 
         if block.header.is_compressed() {
-            if let Some(block_data) =
-                hot_block.hit_data(cache_scope_id, self.file_offset, entry.block_offset)
-            {
-                validate_block_data_len(block_data.as_slice(), &block.header)?;
-                let (timestamp, data) = record_at(
-                    block_data.as_slice(),
-                    entry.in_block_offset,
-                    entry.timestamp,
-                )?;
-                return Ok((timestamp, data.to_vec()));
+            match &mut probe {
+                HotReadProbe::WeakOnly => {
+                    if let Some(block_data) =
+                        hot_block.hit_data(cache_scope_id, self.file_offset, entry.block_offset)
+                    {
+                        validate_block_data_len(block_data.as_slice(), &block.header)?;
+                        let (timestamp, data) = record_at(
+                            block_data.as_slice(),
+                            entry.in_block_offset,
+                            entry.timestamp,
+                        )?;
+                        return Ok((timestamp, data.to_vec()));
+                    }
+                }
+                HotReadProbe::AfterProbe(scratch) => {
+                    if let Some(scratch) = scratch.as_deref() {
+                        if let Some(block_data) = scratch.hit(&cache_key) {
+                            let (timestamp, data) =
+                                record_at(block_data, entry.in_block_offset, entry.timestamp)?;
+                            return Ok((timestamp, data.to_vec()));
+                        }
+                    }
+                }
             }
             if let Some(block_data) = cache.and_then(|c| c.get(&cache_key)) {
                 validate_block_data_len(block_data.as_slice(), &block.header)?;
-                hot_block.fill(cache_key, &block_data);
+                hot_block.fill(cache_key.clone(), &block_data);
                 let (timestamp, data) = record_at(
                     block_data.as_slice(),
                     entry.in_block_offset,
@@ -1492,17 +1585,24 @@ impl DataSegment {
 
         let block_data = decode_block_payload(&block, self.compress_type)?;
         if block.header.is_compressed() {
-            if let Some(c) = cache {
+            if let Some(c) = cache.filter(|c| c.can_cache(block_data.len())) {
                 let block_data = Arc::new(block_data.into_owned());
                 let shared = c
                     .put_shared(cache_key.clone(), Arc::clone(&block_data))
                     .unwrap_or(block_data);
-                if c.is_enabled() {
-                    hot_block.fill(cache_key, &shared);
-                }
+                hot_block.fill(cache_key, &shared);
                 let (timestamp, data) =
                     record_at(shared.as_slice(), entry.in_block_offset, entry.timestamp)?;
                 return Ok((timestamp, data.to_vec()));
+            }
+            // Global cache missing, disabled, or rejecting this block: retain
+            // at most one decoded payload for this batch scan lock scope.
+            if let HotReadProbe::AfterProbe(Some(scratch)) = &mut probe {
+                let owned = block_data.into_owned();
+                let (timestamp, data) = record_at(&owned, entry.in_block_offset, entry.timestamp)?;
+                let result = (timestamp, data.to_vec());
+                scratch.fill(cache_key, owned);
+                return Ok(result);
             }
         }
 
@@ -1545,7 +1645,7 @@ impl DataSegment {
 
         let block_data = decode_block_payload(&block, self.compress_type)?;
         if block.header.is_compressed() {
-            if let Some(c) = cache {
+            if let Some(c) = cache.filter(|c| c.is_enabled()) {
                 let block_data = Arc::new(block_data.into_owned());
                 let shared = c
                     .put_shared(cache_key, Arc::clone(&block_data))
@@ -1569,6 +1669,43 @@ impl DataSegment {
         cache: Option<&BlockCache>,
         hot_block: &mut HotBlockCache,
     ) -> Result<u32> {
+        self.read_record_data_len_with_hot_cache_impl(
+            cache_scope_id,
+            entry,
+            cache,
+            hot_block,
+            HotReadProbe::WeakOnly,
+        )
+    }
+
+    /// Read record data_len after the caller already probed this entry's weak
+    /// hot entry. The global block cache is still consulted. `scratch` follows
+    /// the same batch-scan rules as the record projection.
+    pub(crate) fn read_record_data_len_with_hot_cache_after_probe(
+        &self,
+        cache_scope_id: u64,
+        entry: &ReadIndexEntry,
+        cache: Option<&BlockCache>,
+        hot_block: &mut HotBlockCache,
+        scratch: Option<&mut ScanBlockCache>,
+    ) -> Result<u32> {
+        self.read_record_data_len_with_hot_cache_impl(
+            cache_scope_id,
+            entry,
+            cache,
+            hot_block,
+            HotReadProbe::AfterProbe(scratch),
+        )
+    }
+
+    fn read_record_data_len_with_hot_cache_impl(
+        &self,
+        cache_scope_id: u64,
+        entry: &ReadIndexEntry,
+        cache: Option<&BlockCache>,
+        hot_block: &mut HotBlockCache,
+        mut probe: HotReadProbe<'_>,
+    ) -> Result<u32> {
         let mmap = self
             .mmap
             .as_ref()
@@ -1582,23 +1719,34 @@ impl DataSegment {
         let cache_key = CacheKey::new(cache_scope_id, self.file_offset, entry.block_offset);
 
         if block.header.is_compressed() {
-            if let Some(block_data) =
-                hot_block.hit_data(cache_scope_id, self.file_offset, entry.block_offset)
-            {
-                validate_block_data_len(block_data.as_slice(), &block.header)?;
-                return record_data_len_at(
-                    block_data.as_slice(),
-                    entry.in_block_offset,
-                    entry.timestamp,
-                );
+            match &mut probe {
+                HotReadProbe::WeakOnly => {
+                    if let Some(block_data) =
+                        hot_block.hit_data(cache_scope_id, self.file_offset, entry.block_offset)
+                    {
+                        validate_block_data_len(block_data.as_slice(), &block.header)?;
+                        return record_data_len_at(
+                            block_data.as_slice(),
+                            entry.in_block_offset,
+                            entry.timestamp,
+                        );
+                    }
+                }
+                HotReadProbe::AfterProbe(scratch) => {
+                    if let Some(scratch) = scratch.as_deref() {
+                        if let Some(block_data) = scratch.hit(&cache_key) {
+                            return record_data_len_at(
+                                block_data,
+                                entry.in_block_offset,
+                                entry.timestamp,
+                            );
+                        }
+                    }
+                }
             }
-        }
-
-        // Try global cache
-        if block.header.is_compressed() {
             if let Some(block_data) = cache.and_then(|c| c.get(&cache_key)) {
                 validate_block_data_len(block_data.as_slice(), &block.header)?;
-                hot_block.fill(cache_key, &block_data);
+                hot_block.fill(cache_key.clone(), &block_data);
                 return record_data_len_at(
                     block_data.as_slice(),
                     entry.in_block_offset,
@@ -1609,19 +1757,25 @@ impl DataSegment {
 
         let block_data = decode_block_payload(&block, self.compress_type)?;
         if block.header.is_compressed() {
-            if let Some(c) = cache {
+            if let Some(c) = cache.filter(|c| c.can_cache(block_data.len())) {
                 let block_data = Arc::new(block_data.into_owned());
                 let shared = c
                     .put_shared(cache_key.clone(), Arc::clone(&block_data))
                     .unwrap_or(block_data);
-                if c.is_enabled() {
-                    hot_block.fill(cache_key, &shared);
-                }
+                hot_block.fill(cache_key, &shared);
                 return record_data_len_at(
                     shared.as_slice(),
                     entry.in_block_offset,
                     entry.timestamp,
                 );
+            }
+            // Global cache missing, disabled, or rejecting this block: retain
+            // at most one decoded payload for this batch scan lock scope.
+            if let HotReadProbe::AfterProbe(Some(scratch)) = &mut probe {
+                let owned = block_data.into_owned();
+                let data_len = record_data_len_at(&owned, entry.in_block_offset, entry.timestamp)?;
+                scratch.fill(cache_key, owned);
+                return Ok(data_len);
             }
         }
 
@@ -2199,6 +2353,409 @@ mod tests {
     }
 
     #[test]
+    fn test_public_hot_read_does_not_retain_strong_fallback() {
+        use crate::cache::test_hooks as cache_hooks;
+
+        let (mut seg, _path) = make_segment("test_public_hot_no_fallback");
+        let (block_off, first_off, _second_off) = sealed_two_record_block(&mut seg);
+        let mut hot = HotBlockCache::new();
+
+        cache_hooks::reset_hot_cache_probes();
+        test_hooks::reset_decompressions();
+
+        seg.read_at_index_with_hot_cache(1, &entry(100, block_off, first_off), None, &mut hot)
+            .unwrap();
+        seg.read_at_index_with_hot_cache(1, &entry(100, block_off, first_off), None, &mut hot)
+            .unwrap();
+
+        assert_eq!(
+            test_hooks::decompressions(),
+            2,
+            "public low-level reads must not retain a strong fallback"
+        );
+        assert_eq!(cache_hooks::weak_probes(), 2);
+        assert_eq!(cache_hooks::scan_fills(), 0);
+    }
+
+    #[test]
+    fn test_scan_scratch_reuses_block_without_global_cache() {
+        use crate::cache::test_hooks as cache_hooks;
+
+        let (mut seg, _path) = make_segment("test_scan_no_global");
+        let (block_off, first_off, second_off) = sealed_two_record_block(&mut seg);
+        let mut hot = HotBlockCache::new();
+        let mut scratch = ScanBlockCache::new();
+
+        cache_hooks::reset_hot_cache_probes();
+        test_hooks::reset_decompressions();
+
+        let first = seg
+            .read_at_index_with_hot_cache_after_probe(
+                1,
+                &entry(100, block_off, first_off),
+                None,
+                &mut hot,
+                Some(&mut scratch),
+            )
+            .unwrap();
+        let second = seg
+            .read_at_index_with_hot_cache_after_probe(
+                1,
+                &entry(200, block_off, second_off),
+                None,
+                &mut hot,
+                Some(&mut scratch),
+            )
+            .unwrap();
+
+        assert_eq!(first, (100, b"first".to_vec()));
+        assert_eq!(second, (200, b"second".to_vec()));
+        assert_eq!(test_hooks::decompressions(), 1);
+        assert_eq!(cache_hooks::scan_fills(), 1);
+        assert_eq!(cache_hooks::scan_probes(), 2);
+        assert_eq!(cache_hooks::weak_probes(), 0);
+    }
+
+    #[test]
+    fn test_scan_scratch_not_used_when_global_cache_stores_block() {
+        use crate::cache::test_hooks as cache_hooks;
+
+        let (mut seg, _path) = make_segment("test_scan_global_stores");
+        let (block_off, first_off, second_off) = sealed_two_record_block(&mut seg);
+        let cache = BlockCache::new(1024 * 1024);
+        let mut hot = HotBlockCache::new();
+        let mut scratch = ScanBlockCache::new();
+
+        cache_hooks::reset_hot_cache_probes();
+        test_hooks::reset_decompressions();
+
+        for (ts, off) in [(100, first_off), (200, second_off)] {
+            seg.read_at_index_with_hot_cache_after_probe(
+                1,
+                &entry(ts, block_off, off),
+                Some(&cache),
+                &mut hot,
+                Some(&mut scratch),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(test_hooks::decompressions(), 1);
+        assert_eq!(cache.stats().entry_count, 1);
+        assert_eq!(cache_hooks::scan_fills(), 0);
+    }
+
+    #[test]
+    fn test_scan_scratch_used_when_global_cache_disabled() {
+        use crate::cache::test_hooks as cache_hooks;
+
+        let (mut seg, _path) = make_segment("test_scan_cache_disabled");
+        let (block_off, first_off, second_off) = sealed_two_record_block(&mut seg);
+        let cache = BlockCache::new(0);
+        let mut hot = HotBlockCache::new();
+        let mut scratch = ScanBlockCache::new();
+
+        cache_hooks::reset_hot_cache_probes();
+        test_hooks::reset_decompressions();
+
+        for (ts, off) in [(100, first_off), (200, second_off)] {
+            seg.read_at_index_with_hot_cache_after_probe(
+                1,
+                &entry(ts, block_off, off),
+                Some(&cache),
+                &mut hot,
+                Some(&mut scratch),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(test_hooks::decompressions(), 1);
+        assert_eq!(cache.stats().entry_count, 0);
+        assert_eq!(cache_hooks::scan_fills(), 1);
+    }
+
+    #[test]
+    fn test_scan_scratch_used_when_global_cache_rejects_oversized_block() {
+        use crate::cache::test_hooks as cache_hooks;
+
+        let (mut seg, _path) = make_segment("test_scan_cache_oversized");
+        let (block_off, first_off, second_off) = sealed_two_record_block(&mut seg);
+        // Far below even the smallest entry footprint, so admission rejects it.
+        let cache = BlockCache::new(8);
+        let mut hot = HotBlockCache::new();
+        let mut scratch = ScanBlockCache::new();
+
+        cache_hooks::reset_hot_cache_probes();
+        test_hooks::reset_decompressions();
+
+        for (ts, off) in [(100, first_off), (200, second_off)] {
+            seg.read_at_index_with_hot_cache_after_probe(
+                1,
+                &entry(ts, block_off, off),
+                Some(&cache),
+                &mut hot,
+                Some(&mut scratch),
+            )
+            .unwrap();
+        }
+
+        assert_eq!(test_hooks::decompressions(), 1);
+        assert_eq!(cache.stats().entry_count, 0);
+        assert_eq!(cache_hooks::scan_fills(), 1);
+    }
+
+    #[test]
+    fn test_scan_scratch_length_projection_matches_cold() {
+        use crate::cache::test_hooks as cache_hooks;
+
+        let (mut seg, _path) = make_segment("test_scan_length_no_global");
+        let (block_off, first_off, second_off) = sealed_two_record_block(&mut seg);
+        let mut hot = HotBlockCache::new();
+        let mut scratch = ScanBlockCache::new();
+
+        cache_hooks::reset_hot_cache_probes();
+        test_hooks::reset_decompressions();
+
+        let mut scratch_lengths = Vec::new();
+        for (ts, off) in [(100, first_off), (200, second_off)] {
+            scratch_lengths.push(
+                seg.read_record_data_len_with_hot_cache_after_probe(
+                    1,
+                    &entry(ts, block_off, off),
+                    None,
+                    &mut hot,
+                    Some(&mut scratch),
+                )
+                .unwrap(),
+            );
+        }
+
+        assert_eq!(scratch_lengths, vec![5, 6]);
+        assert_eq!(
+            test_hooks::decompressions(),
+            1,
+            "both entries in one block should decompress once via the scan scratch"
+        );
+        assert_eq!(cache_hooks::scan_fills(), 1);
+
+        // Cold projection parity: the same block yields the same lengths.
+        assert_eq!(
+            seg.read_record_data_len(1, &entry(100, block_off, first_off), None)
+                .unwrap(),
+            5
+        );
+        assert_eq!(
+            seg.read_record_data_len(1, &entry(200, block_off, second_off), None)
+                .unwrap(),
+            6
+        );
+    }
+
+    #[test]
+    fn test_scan_scratch_raw_block_is_not_cached() {
+        use crate::cache::test_hooks as cache_hooks;
+
+        let (mut seg, _path) = make_segment("test_scan_raw_not_cached");
+        let (block_off, in_block_off) = seg.append_record(500, b"raw", 6).unwrap();
+        let mut hot = HotBlockCache::new();
+        let mut scratch = ScanBlockCache::new();
+
+        cache_hooks::reset_hot_cache_probes();
+        test_hooks::reset_decompressions();
+
+        seg.read_at_index_with_hot_cache_after_probe(
+            1,
+            &entry(500, block_off, in_block_off),
+            None,
+            &mut hot,
+            Some(&mut scratch),
+        )
+        .unwrap();
+
+        assert_eq!(test_hooks::decompressions(), 0);
+        assert_eq!(cache_hooks::scan_fills(), 0);
+    }
+
+    #[test]
+    fn test_scan_scratch_rejected_record_is_not_retained() {
+        let (mut seg, _path) = make_segment("test_scan_malformed_parity");
+        let (block_off, in_block_off) = seg.append_record(900, b"broken", 6).unwrap();
+
+        // Corrupt the record data_len in the raw block before sealing so the
+        // decoded block is valid but the record runs past its end.
+        let payload_start = seg.header_size as usize
+            + block_off as usize
+            + crate::block::BLOCK_HEADER_SIZE as usize;
+        {
+            let mmap = seg.mmap.as_mut().unwrap();
+            mmap[payload_start..payload_start + 4].copy_from_slice(&0xFFFFu32.to_le_bytes());
+        }
+        seg.seal_pending_block(6).unwrap();
+        seg.clear_pending();
+
+        let bad = entry(900, block_off, in_block_off);
+        let cold_err = seg.read_at_index(1, &bad, None).unwrap_err();
+
+        let mut hot = HotBlockCache::new();
+        let mut scratch = ScanBlockCache::new();
+        test_hooks::reset_decompressions();
+        let first_err = seg
+            .read_at_index_with_hot_cache_after_probe(1, &bad, None, &mut hot, Some(&mut scratch))
+            .unwrap_err();
+        let second_err = seg
+            .read_at_index_with_hot_cache_after_probe(1, &bad, None, &mut hot, Some(&mut scratch))
+            .unwrap_err();
+
+        assert_eq!(format!("{cold_err:?}"), format!("{first_err:?}"));
+        assert_eq!(format!("{cold_err:?}"), format!("{second_err:?}"));
+        assert_eq!(
+            test_hooks::decompressions(),
+            2,
+            "rejected payloads must not be retained in the scan scratch"
+        );
+        assert_eq!(crate::cache::test_hooks::scan_fills(), 0);
+    }
+
+    #[test]
+    fn test_scan_scratch_timestamp_mismatch_matches_cold_both_projections() {
+        let (mut seg, _path) = make_segment("test_scan_mismatch_parity");
+        let (block_off, first_off, second_off) = sealed_two_record_block(&mut seg);
+        let mut hot = HotBlockCache::new();
+        let mut scratch = ScanBlockCache::new();
+        let good_first = entry(100, block_off, first_off);
+
+        // Populate the scratch with the block through a valid record first.
+        seg.read_at_index_with_hot_cache_after_probe(
+            1,
+            &good_first,
+            None,
+            &mut hot,
+            Some(&mut scratch),
+        )
+        .unwrap();
+
+        let mismatched = entry(201, block_off, second_off);
+
+        let cold_record_err = seg.read_at_index(1, &mismatched, None).unwrap_err();
+        let scratch_record_err = seg
+            .read_at_index_with_hot_cache_after_probe(
+                1,
+                &mismatched,
+                None,
+                &mut hot,
+                Some(&mut scratch),
+            )
+            .unwrap_err();
+        assert_eq!(
+            format!("{cold_record_err:?}"),
+            format!("{scratch_record_err:?}")
+        );
+
+        let mut length_scratch = ScanBlockCache::new();
+        seg.read_record_data_len_with_hot_cache_after_probe(
+            1,
+            &good_first,
+            None,
+            &mut hot,
+            Some(&mut length_scratch),
+        )
+        .unwrap();
+        let cold_len_err = seg.read_record_data_len(1, &mismatched, None).unwrap_err();
+        let scratch_len_err = seg
+            .read_record_data_len_with_hot_cache_after_probe(
+                1,
+                &mismatched,
+                None,
+                &mut hot,
+                Some(&mut length_scratch),
+            )
+            .unwrap_err();
+        assert_eq!(format!("{cold_len_err:?}"), format!("{scratch_len_err:?}"));
+    }
+
+    #[test]
+    fn test_scan_scratch_over_cap_matches_cold_both_projections() {
+        let (mut seg, _path) = make_segment("test_scan_over_cap_parity");
+        let (block_off, first_off) = seg.append_record(100, b"first", 6).unwrap();
+        let second_rel = seg.pending_wrote_position;
+        let (second_block, second_off) = seg.append_record(200, b"second", 6).unwrap();
+        assert_eq!(block_off, second_block);
+
+        // Corrupt only the second record's data_len to exceed the 4 MiB cap.
+        let payload_start = seg.header_size as usize
+            + block_off as usize
+            + crate::block::BLOCK_HEADER_SIZE as usize;
+        {
+            let mmap = seg.mmap.as_mut().unwrap();
+            let field = payload_start + second_rel as usize;
+            mmap[field..field + 4]
+                .copy_from_slice(&(u32::try_from(MAX_RECORD_DATA_SIZE).unwrap() + 1).to_le_bytes());
+        }
+        seg.seal_pending_block(6).unwrap();
+        seg.clear_pending();
+
+        let mut hot = HotBlockCache::new();
+        let mut scratch = ScanBlockCache::new();
+        let good_first = entry(100, block_off, first_off);
+        seg.read_at_index_with_hot_cache_after_probe(
+            1,
+            &good_first,
+            None,
+            &mut hot,
+            Some(&mut scratch),
+        )
+        .unwrap();
+
+        let over_cap = entry(200, block_off, second_off);
+        let cold_record_err = seg.read_at_index(1, &over_cap, None).unwrap_err();
+        let scratch_record_err = seg
+            .read_at_index_with_hot_cache_after_probe(
+                1,
+                &over_cap,
+                None,
+                &mut hot,
+                Some(&mut scratch),
+            )
+            .unwrap_err();
+        assert_eq!(
+            format!("{cold_record_err:?}"),
+            format!("{scratch_record_err:?}")
+        );
+        assert!(format!("{cold_record_err:?}").contains("4MiB"));
+
+        let mut length_scratch = ScanBlockCache::new();
+        seg.read_record_data_len_with_hot_cache_after_probe(
+            1,
+            &good_first,
+            None,
+            &mut hot,
+            Some(&mut length_scratch),
+        )
+        .unwrap();
+        let cold_len_err = seg.read_record_data_len(1, &over_cap, None).unwrap_err();
+        let scratch_len_err = seg
+            .read_record_data_len_with_hot_cache_after_probe(
+                1,
+                &over_cap,
+                None,
+                &mut hot,
+                Some(&mut length_scratch),
+            )
+            .unwrap_err();
+        assert_eq!(format!("{cold_len_err:?}"), format!("{scratch_len_err:?}"));
+        assert!(format!("{cold_len_err:?}").contains("4MiB"));
+    }
+
+    fn sealed_two_record_block(seg: &mut DataSegment) -> (u64, u16, u16) {
+        let (block_off, first_off) = seg.append_record(100, b"first", 6).unwrap();
+        let (second_block, second_off) = seg.append_record(200, b"second", 6).unwrap();
+        assert_eq!(block_off, second_block);
+        seg.seal_pending_block(6).unwrap();
+        seg.clear_pending();
+        (block_off, first_off, second_off)
+    }
+
+    #[test]
     fn test_open_reads_data_after_extended_header() {
         let (mut seg, path) = make_segment("test_extended_header_data");
         let data = b"extended_header_record".to_vec();
@@ -2269,6 +2826,51 @@ mod tests {
         let (ts, data) = reopened.read_at_index(1, &second, None).unwrap();
         assert_eq!(ts, 8001);
         assert_eq!(data, b"second");
+    }
+
+    #[test]
+    fn test_small_pending_append_writes_pending_and_core_state_with_single_validation() {
+        use crate::bg::SegmentDirtySink;
+        use crate::dataset::DataSetKey;
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+
+        let (mut seg, _path) = make_segment("test_pending_header_combined");
+        let dataset = DataSetKey {
+            name: "pending_header".into(),
+            dataset_type: "data".into(),
+        };
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        seg.set_dirty_sink(Some(SegmentDirtySink::new(dataset, queue.clone())));
+
+        crate::header::test_metrics::reset_state_layout_validations();
+        let (block_off, in_block_off) = seg.append_record(1000, b"hello", 6).unwrap();
+        assert_eq!((block_off, in_block_off), (0, 0));
+        assert_eq!(
+            crate::header::test_metrics::state_layout_validations(),
+            1,
+            "pending append should resolve the header layout once"
+        );
+
+        // Pending fields are written before core fields, and both land in the
+        // same validated state region.
+        let read = DataFileMetadata::read_from(seg.mmap.as_ref().unwrap()).unwrap();
+        assert_eq!(read.pending_block_offset, block_off);
+        assert_eq!(read.pending_wrote_position, seg.pending_wrote_position);
+        assert_eq!(read.pending_record_count, seg.pending_record_count);
+        assert_eq!(read.min_timestamp, 1000);
+        assert_eq!(read.max_timestamp, 1000);
+        assert_eq!(
+            read.wrote_position,
+            seg.header_size + seg.data_wrote_position
+        );
+        assert_eq!(read.record_count, seg.record_count);
+        assert_eq!(read.total_uncompressed_size, seg.total_uncompressed_size);
+
+        // Dirty is marked once, after the combined write.
+        assert!(!seg.is_flushed);
+        assert!(seg.queued_for_flush);
+        assert_eq!(queue.lock().unwrap().len(), 1);
     }
 
     #[test]

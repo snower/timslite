@@ -125,6 +125,8 @@ physical_file_offset = segment.header_len + block_segment_offset
 
 ### 6.3 写入核心逻辑
 
+pending 更新只校验一次段头布局，按原顺序写入 pending 字段再写 core 字段，成功后标脏。独立 core 更新仍使用原有的最小头边界。
+
 ```rust
 impl DataSegment {
     fn append_record(

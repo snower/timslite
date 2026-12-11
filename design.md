@@ -53,6 +53,8 @@
 
 **DataSet 位图与索引预检**: [专项设计](docs/superpowers/specs/2026-12-10-dataset-bitmap-and-preflight-design.md)说明存在位图直填和无临时槽位分配的写入校验。
 
+**DataSet 读写热路径**: [专项设计](docs/superpowers/specs/2026-12-10-dataset-read-write-hot-path-design.md)说明过滤点查、索引段重开、pending 段头及压缩块扫描的优化边界。
+
 ### 按功能查找
 - **写入数据**: [数据段管理](docs/design/data-segment.md) → [数据集操作·写入流程](docs/design/dataset-operations.md#九写入流程详解) → [压缩策略](docs/design/compression.md)
 - **Record 编码**: [数据模型·Block Payload 内部结构](docs/design/data-model.md#block-payload-内部结构-record-编码)

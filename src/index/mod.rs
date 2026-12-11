@@ -314,16 +314,27 @@ impl TimeIndex {
         {
             self.cursor_lookups += 1;
         }
-        match self.index_segments.entry(start_timestamp) {
-            Entry::Occupied(entry) => Ok(Some(Self::open_occupied_index_segment(
-                entry,
-                self.segment_size,
-                self.index_data_size,
-                self.dirty_sink.clone(),
-                self.index_continuous,
-            )?)),
-            Entry::Vacant(_) => Ok(None),
-        }
+        // Borrow the sink from the disjoint field instead of cloning it on
+        // every lookup; the clone happens only when a closed segment reopens.
+        let Self {
+            index_segments,
+            segment_size,
+            index_data_size,
+            dirty_sink,
+            index_continuous,
+            ..
+        } = self;
+        let entry = match index_segments.entry(start_timestamp) {
+            Entry::Occupied(entry) => entry,
+            Entry::Vacant(_) => return Ok(None),
+        };
+        Ok(Some(Self::open_occupied_index_segment(
+            entry,
+            *segment_size,
+            *index_data_size,
+            &*dirty_sink,
+            *index_continuous,
+        )?))
     }
 
     fn open_index_segment(&mut self, start_timestamp: i64) -> Result<&mut IndexSegment> {
@@ -331,13 +342,13 @@ impl TimeIndex {
             .ok_or_else(|| TmslError::NotFound(format!("no index segment at {}", start_timestamp)))
     }
 
-    fn open_occupied_index_segment(
-        entry: OccupiedEntry<'_, i64, IndexSegmentEntryState>,
+    fn open_occupied_index_segment<'a>(
+        entry: OccupiedEntry<'a, i64, IndexSegmentEntryState>,
         segment_size: u64,
         index_data_size: u32,
-        dirty_sink: Option<SegmentDirtySink>,
+        dirty_sink: &Option<SegmentDirtySink>,
         index_continuous: bool,
-    ) -> Result<&mut IndexSegment> {
+    ) -> Result<&'a mut IndexSegment> {
         let start_timestamp = *entry.key();
         let entry = entry.into_mut();
         if let IndexSegmentEntryState::Closed(meta) = entry {
@@ -350,7 +361,7 @@ impl TimeIndex {
                 index_data_size,
                 index_continuous,
             )?;
-            seg.set_dirty_sink(dirty_sink);
+            seg.set_dirty_sink(dirty_sink.clone());
             *entry = IndexSegmentEntryState::Open(seg);
         }
         match entry {
@@ -766,16 +777,9 @@ impl TimeIndex {
             Err(TmslError::NotFound(_)) => return Ok(None),
             Err(e) => return Err(e),
         };
-        let Some((entry_index, entry)) = seg.find_entry_index_and_entry_cs(timestamp, ic, None)
-        else {
+        let Some(entry) = seg.find_entry_with_index_filter_cs(timestamp, ic, filter) else {
             return Ok(None);
         };
-        if entry.is_filler() {
-            return Ok(None);
-        }
-        if !seg.matches_index_data_at(entry_index, entry.timestamp, filter)? {
-            return Ok(None);
-        }
         Ok(Some(entry))
     }
 
@@ -2351,6 +2355,45 @@ mod tests {
     }
 
     #[test]
+    fn test_reopened_index_segment_retains_dirty_notification() {
+        let sub = fresh_subdir("reopen_index_segment_dirty");
+        let mut idx = TimeIndex::new(&sub, 208, 208, false, 0).unwrap();
+        let dataset = DataSetKey {
+            name: "test".into(),
+            dataset_type: "data".into(),
+        };
+        let queue: Arc<Mutex<std::collections::VecDeque<DataSetFlushTarget>>> =
+            Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        idx.set_dirty_sink(Some(SegmentDirtySink::new(dataset.clone(), queue.clone())));
+
+        idx.add_entry(100, 0, 0).unwrap();
+        idx.sync_all().unwrap();
+        queue.lock().unwrap().clear();
+        idx.idle_close_all().unwrap();
+        assert_eq!(idx.open_len(), 0);
+        assert!(queue.lock().unwrap().is_empty());
+
+        // A point lookup lazily reopens the closed segment; reopening a clean
+        // segment must not enqueue a flush target.
+        assert_eq!(idx.find_entry(100).unwrap().unwrap().timestamp, 100);
+        assert_eq!(idx.open_len(), 1);
+        assert!(queue.lock().unwrap().is_empty());
+
+        // The reopened segment must still carry the dirty sink so later writes
+        // resume dirty notifications.
+        idx.update_entry(100, 64, 0).unwrap();
+        let queue = queue.lock().unwrap();
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].dataset, dataset);
+        assert!(matches!(
+            queue[0].segment,
+            SegmentFlushTarget::Index {
+                start_timestamp: 100
+            }
+        ));
+    }
+
+    #[test]
     fn test_time_index_archived_range_sink_runs_before_new_segment_create() {
         let sub = fresh_subdir("archived_range_sink_before_index_create");
         // 208-byte segment = capacity 5 with 16-byte entries.
@@ -3026,6 +3069,47 @@ mod tests {
         let entries = idx.query(filler_start, filler_start + 1).unwrap();
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().all(IndexEntry::is_filler));
+    }
+
+    #[test]
+    fn test_latest_materialized_timestamp_scans_all_segments_for_divergent_ranges() {
+        let sub = fresh_subdir("latest_materialized_divergent_ranges");
+        let mut idx = TimeIndex::new(&sub, 208, 208, false, 0).unwrap();
+
+        // Low-level reopen/mutation routes can leave an older-key segment with
+        // a larger materialized range than the newest-key segment; registry
+        // order is therefore not a protected invariant. Model that state with
+        // closed metadata (no simultaneous mmaps) and require the full max.
+        idx.index_segments.insert(
+            100,
+            IndexSegmentEntryState::Closed(IndexSegmentMeta::new_with_timestamp_range(
+                sub.join("older_key_larger_range"),
+                100,
+                8,
+                6,
+                INDEX_HEADER_SIZE,
+                0,
+                0,
+                Some(100),
+                Some(500),
+            )),
+        );
+        idx.index_segments.insert(
+            200,
+            IndexSegmentEntryState::Closed(IndexSegmentMeta::new_with_timestamp_range(
+                sub.join("newer_key_smaller_range"),
+                200,
+                8,
+                2,
+                INDEX_HEADER_SIZE,
+                0,
+                0,
+                Some(200),
+                Some(201),
+            )),
+        );
+
+        assert_eq!(idx.latest_materialized_timestamp(), Some(500));
     }
 
     #[test]
@@ -4155,6 +4239,74 @@ mod tests {
             assert!(steps <= 256, "reverse filtered scan did not terminate");
         }
         found
+    }
+
+    #[test]
+    fn test_find_entry_with_index_filter_open_closed_absent_and_slots() {
+        let sub = fresh_subdir("find_filtered_entry_states");
+        let size = index_data_segment_capacity_size(8, 1);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
+        for (timestamp, value) in [(100, 1u8), (101, 2), (102, 2)] {
+            add_u8_index_data_entry(&mut idx, timestamp, value);
+        }
+
+        let filter_one = compiled_u8_eq(1);
+        let filter_two = compiled_u8_eq(2);
+
+        // Open segment: a matching real slot returns its entry.
+        assert_eq!(
+            idx.find_entry_with_index_filter(100, &filter_one)
+                .unwrap()
+                .unwrap()
+                .timestamp,
+            100
+        );
+        // Miss: a real slot whose custom bytes do not match.
+        assert!(idx
+            .find_entry_with_index_filter(101, &filter_one)
+            .unwrap()
+            .is_none());
+        // Absent segment: no candidate segment at or below the timestamp.
+        assert!(idx
+            .find_entry_with_index_filter(50, &filter_one)
+            .unwrap()
+            .is_none());
+
+        // Filler slots are rejected before the filter runs, even when the
+        // zeroed custom region would match.
+        idx.find_and_delete_entry(101).unwrap();
+        let filter_zero = compiled_u8_eq(0);
+        assert!(idx
+            .find_entry_with_index_filter(101, &filter_zero)
+            .unwrap()
+            .is_none());
+
+        // Closed segment: the same point lookup lazily reopens and matches.
+        idx.sync_all().unwrap();
+        idx.idle_close_all().unwrap();
+        assert_eq!(idx.open_len(), 0);
+        assert_eq!(
+            idx.find_entry_with_index_filter(102, &filter_two)
+                .unwrap()
+                .unwrap()
+                .timestamp,
+            102
+        );
+        assert_eq!(idx.open_len(), 1);
+
+        // Already-open point write keeps working after the filtered lookup.
+        idx.update_entry(100, 1_200, 0).unwrap();
+        assert_eq!(idx.find_entry(100).unwrap().unwrap().block_offset, 1_200);
+
+        // A malformed slot is a miss, matching the exact-lookup decode path.
+        match idx.index_segments.get_mut(&100).unwrap() {
+            IndexSegmentEntryState::Open(segment) => segment.corrupt_alignment_padding_at(2),
+            IndexSegmentEntryState::Closed(_) => panic!("filtered lookup must reopen the segment"),
+        }
+        assert!(idx
+            .find_entry_with_index_filter(102, &filter_two)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

@@ -111,7 +111,32 @@ fn ensure_len(mmap: &[u8], end: usize, what: &str) -> Result<()> {
     Ok(())
 }
 
+/// Test-only counter of state layout validations, used to assert the pending
+/// write path resolves the layout exactly once instead of once per field group.
+#[cfg(test)]
+pub(crate) mod test_metrics {
+    use std::cell::Cell;
+
+    thread_local! {
+        static STATE_LAYOUT_VALIDATIONS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn record_state_layout_validation() {
+        STATE_LAYOUT_VALIDATIONS.set(STATE_LAYOUT_VALIDATIONS.get() + 1);
+    }
+
+    pub(crate) fn state_layout_validations() -> u64 {
+        STATE_LAYOUT_VALIDATIONS.get()
+    }
+
+    pub(crate) fn reset_state_layout_validations() {
+        STATE_LAYOUT_VALIDATIONS.set(0);
+    }
+}
+
 fn validate_state_field(mmap: &[u8], expected_file_type: u8, field_offset: usize) -> Result<usize> {
+    #[cfg(test)]
+    test_metrics::record_state_layout_validation();
     let (_, _, file_type, meta_length) = read_shared_prefix(mmap)?;
     if file_type != expected_file_type {
         return Err(TmslError::InvalidData(format!(
@@ -134,15 +159,15 @@ fn validate_state_field(mmap: &[u8], expected_file_type: u8, field_offset: usize
     Ok(state_start)
 }
 
-pub fn write_data_core_state_to_mmap(
+fn write_data_core_state_fields(
     mmap: &mut [u8],
+    state_start: usize,
     min_timestamp: i64,
     max_timestamp: i64,
     wrote_position: u64,
     record_count: u64,
     total_uncompressed_size: u64,
-) -> Result<()> {
-    let state_start = validate_state_field(mmap, FILE_TYPE_DATA, DS_TOTAL_UNCOMP_SIZE)?;
+) {
     mmap[state_start + DS_MIN_TIMESTAMP..state_start + DS_MIN_TIMESTAMP + 8]
         .copy_from_slice(&min_timestamp.to_le_bytes());
     mmap[state_start + DS_MAX_TIMESTAMP..state_start + DS_MAX_TIMESTAMP + 8]
@@ -153,6 +178,41 @@ pub fn write_data_core_state_to_mmap(
         .copy_from_slice(&record_count.to_le_bytes());
     mmap[state_start + DS_TOTAL_UNCOMP_SIZE..state_start + DS_TOTAL_UNCOMP_SIZE + 8]
         .copy_from_slice(&total_uncompressed_size.to_le_bytes());
+}
+
+fn write_data_pending_state_fields(
+    mmap: &mut [u8],
+    state_start: usize,
+    pending_block_offset: u64,
+    pending_wrote_position: u64,
+    pending_record_count: u64,
+) {
+    mmap[state_start + DS_PENDING_BLOCK_OFFSET..state_start + DS_PENDING_BLOCK_OFFSET + 8]
+        .copy_from_slice(&pending_block_offset.to_le_bytes());
+    mmap[state_start + DS_PENDING_WROTE_POSITION..state_start + DS_PENDING_WROTE_POSITION + 8]
+        .copy_from_slice(&pending_wrote_position.to_le_bytes());
+    mmap[state_start + DS_PENDING_RECORD_COUNT..state_start + DS_PENDING_RECORD_COUNT + 8]
+        .copy_from_slice(&pending_record_count.to_le_bytes());
+}
+
+pub fn write_data_core_state_to_mmap(
+    mmap: &mut [u8],
+    min_timestamp: i64,
+    max_timestamp: i64,
+    wrote_position: u64,
+    record_count: u64,
+    total_uncompressed_size: u64,
+) -> Result<()> {
+    let state_start = validate_state_field(mmap, FILE_TYPE_DATA, DS_TOTAL_UNCOMP_SIZE)?;
+    write_data_core_state_fields(
+        mmap,
+        state_start,
+        min_timestamp,
+        max_timestamp,
+        wrote_position,
+        record_count,
+        total_uncompressed_size,
+    );
     Ok(())
 }
 
@@ -163,12 +223,52 @@ pub fn write_data_pending_state_to_mmap(
     pending_record_count: u64,
 ) -> Result<()> {
     let state_start = validate_state_field(mmap, FILE_TYPE_DATA, DS_PENDING_RECORD_COUNT)?;
-    mmap[state_start + DS_PENDING_BLOCK_OFFSET..state_start + DS_PENDING_BLOCK_OFFSET + 8]
-        .copy_from_slice(&pending_block_offset.to_le_bytes());
-    mmap[state_start + DS_PENDING_WROTE_POSITION..state_start + DS_PENDING_WROTE_POSITION + 8]
-        .copy_from_slice(&pending_wrote_position.to_le_bytes());
-    mmap[state_start + DS_PENDING_RECORD_COUNT..state_start + DS_PENDING_RECORD_COUNT + 8]
-        .copy_from_slice(&pending_record_count.to_le_bytes());
+    write_data_pending_state_fields(
+        mmap,
+        state_start,
+        pending_block_offset,
+        pending_wrote_position,
+        pending_record_count,
+    );
+    Ok(())
+}
+
+/// Write pending state then core state with a single field-layout validation.
+///
+/// Validation uses the stronger pending bound (`DS_PENDING_RECORD_COUNT`), so a
+/// short header fails once before any byte is written. Field write order matches
+/// the previous `write_data_pending_state_to_mmap` +
+/// `write_data_core_state_to_mmap` sequence, and callers keep marking dirty only
+/// after this whole write returns.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_data_pending_and_core_state_to_mmap(
+    mmap: &mut [u8],
+    pending_block_offset: u64,
+    pending_wrote_position: u64,
+    pending_record_count: u64,
+    min_timestamp: i64,
+    max_timestamp: i64,
+    wrote_position: u64,
+    record_count: u64,
+    total_uncompressed_size: u64,
+) -> Result<()> {
+    let state_start = validate_state_field(mmap, FILE_TYPE_DATA, DS_PENDING_RECORD_COUNT)?;
+    write_data_pending_state_fields(
+        mmap,
+        state_start,
+        pending_block_offset,
+        pending_wrote_position,
+        pending_record_count,
+    );
+    write_data_core_state_fields(
+        mmap,
+        state_start,
+        min_timestamp,
+        max_timestamp,
+        wrote_position,
+        record_count,
+        total_uncompressed_size,
+    );
     Ok(())
 }
 
@@ -1485,6 +1585,217 @@ mod tests {
         assert_eq!(read.pending_block_offset, 128);
         assert_eq!(read.pending_wrote_position, 1000);
         assert_eq!(read.pending_record_count, 5);
+    }
+
+    fn create_data_header_with_state_length(state_length: u16) -> (MmapMut, PathBuf) {
+        let state_len_off = state_length_offset(META_LENGTH_V1);
+        let state_start_pos = state_start(META_LENGTH_V1);
+        let size = (state_start_pos + state_length as usize).max(DATA_HEADER_SIZE as usize) as u64;
+        let (mut mmap, path) = create_test_mmap(size);
+        write_shared_prefix(&mut mmap, MAGIC, VERSION, FILE_TYPE_DATA, META_LENGTH_V1);
+        write_meta_tlv(
+            &mut mmap,
+            1_000,
+            0,
+            4096,
+            6,
+            crate::compress::COMPRESS_TYPE_ZSTD,
+        );
+        write_u16_to_mmap(&mut mmap, state_len_off, state_length);
+        // Seed state bytes so a write outside the validated region is visible.
+        for byte in &mut mmap[state_start_pos..] {
+            *byte = 0xA5;
+        }
+        (mmap, path)
+    }
+
+    const PENDING_CORE_ARGS: (u64, u64, u64, i64, i64, u64, u64, u64) =
+        (128, 1000, 5, 10, 20, 2048, 7, 4096);
+
+    fn sequential_pending_then_core(mmap: &mut [u8]) -> Result<()> {
+        let (pbo, pwp, prc, min, max, wp, rc, tus) = PENDING_CORE_ARGS;
+        write_data_pending_state_to_mmap(mmap, pbo, pwp, prc)?;
+        write_data_core_state_to_mmap(mmap, min, max, wp, rc, tus)
+    }
+
+    fn combined_pending_and_core(mmap: &mut [u8]) -> Result<()> {
+        let (pbo, pwp, prc, min, max, wp, rc, tus) = PENDING_CORE_ARGS;
+        write_data_pending_and_core_state_to_mmap(mmap, pbo, pwp, prc, min, max, wp, rc, tus)
+    }
+
+    #[test]
+    fn test_pending_and_core_combined_matches_sequential_across_state_lengths() {
+        // Covers truncated state, core-only bound, pending-bound gaps, the
+        // minimal legal pending header (64), and the full v1 state (72).
+        for state_length in [0u16, 8, 32, 39, 40, 55, 56, 63, 64, 72] {
+            let (mmap, _path) = create_data_header_with_state_length(state_length);
+            let initial = mmap.to_vec();
+
+            let mut sequential = initial.clone();
+            let mut combined = initial.clone();
+            let sequential_result = sequential_pending_then_core(&mut sequential);
+            let combined_result = combined_pending_and_core(&mut combined);
+
+            assert_eq!(
+                sequential_result.is_ok(),
+                combined_result.is_ok(),
+                "outcome mismatch at state_length {state_length}"
+            );
+            match (sequential_result, combined_result) {
+                (Ok(()), Ok(())) => {
+                    assert_eq!(
+                        sequential, combined,
+                        "byte mismatch at state_length {state_length}"
+                    );
+                }
+                (Err(sequential_err), Err(combined_err)) => {
+                    assert_eq!(
+                        format!("{sequential_err:?}"),
+                        format!("{combined_err:?}"),
+                        "error mismatch at state_length {state_length}"
+                    );
+                    assert_eq!(
+                        initial, sequential,
+                        "sequential mutated mmap on error at state_length {state_length}"
+                    );
+                    assert_eq!(
+                        initial, combined,
+                        "combined mutated mmap on error at state_length {state_length}"
+                    );
+                }
+                _ => unreachable!("outcome equality asserted above"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_pending_and_core_combined_rejects_physically_truncated_state() {
+        let (mmap, _path) = create_data_header_with_state_length(DATA_STATE_LENGTH_V1);
+        let state_start_pos = state_start(META_LENGTH_V1);
+        // Header claims full v1 state but the buffer ends early.
+        for cut in [
+            state_start_pos + 8,
+            state_start_pos + 40,
+            state_start_pos + 64,
+        ] {
+            let initial = mmap[..cut].to_vec();
+            let mut sequential = initial.clone();
+            let mut combined = initial.clone();
+            let sequential_result = sequential_pending_then_core(&mut sequential);
+            let combined_result = combined_pending_and_core(&mut combined);
+            let sequential_err = sequential_result.expect_err("expected truncation error");
+            let combined_err = combined_result.expect_err("expected truncation error");
+            assert_eq!(format!("{sequential_err:?}"), format!("{combined_err:?}"));
+            assert_eq!(initial, sequential, "sequential mutated truncated mmap");
+            assert_eq!(initial, combined, "combined mutated truncated mmap");
+        }
+    }
+
+    #[test]
+    fn test_pending_and_core_combined_writes_expected_fields_at_minimal_pending_bound() {
+        let state_length = (DS_PENDING_RECORD_COUNT + 8) as u16;
+        let (mmap, _path) = create_data_header_with_state_length(state_length);
+        let state_start_pos = state_start(META_LENGTH_V1);
+        let mut combined = mmap.to_vec();
+        combined_pending_and_core(&mut combined).unwrap();
+
+        let (pbo, pwp, prc, min, max, wp, rc, tus) = PENDING_CORE_ARGS;
+        assert_eq!(
+            read_u64_from_mmap(&combined, state_start_pos + DS_PENDING_BLOCK_OFFSET),
+            pbo
+        );
+        assert_eq!(
+            read_u64_from_mmap(&combined, state_start_pos + DS_PENDING_WROTE_POSITION),
+            pwp
+        );
+        assert_eq!(
+            read_u64_from_mmap(&combined, state_start_pos + DS_PENDING_RECORD_COUNT),
+            prc
+        );
+        assert_eq!(
+            read_i64_from_mmap(&combined, state_start_pos + DS_MIN_TIMESTAMP),
+            min
+        );
+        assert_eq!(
+            read_i64_from_mmap(&combined, state_start_pos + DS_MAX_TIMESTAMP),
+            max
+        );
+        assert_eq!(
+            read_u64_from_mmap(&combined, state_start_pos + DS_WROTE_POSITION),
+            wp
+        );
+        assert_eq!(
+            read_u64_from_mmap(&combined, state_start_pos + DS_RECORD_COUNT),
+            rc
+        );
+        assert_eq!(
+            read_u64_from_mmap(&combined, state_start_pos + DS_TOTAL_UNCOMP_SIZE),
+            tus
+        );
+        // invalid_record_count is outside both writes and keeps the seeded byte.
+        assert_eq!(
+            combined[state_start_pos + DS_INVALID_RECORD_COUNT
+                ..state_start_pos + DS_INVALID_RECORD_COUNT + 8],
+            [0xA5; 8]
+        );
+    }
+
+    #[test]
+    fn test_independent_core_update_keeps_core_only_bound() {
+        let state_length = (DS_TOTAL_UNCOMP_SIZE + 8) as u16;
+        let state_start_pos = state_start(META_LENGTH_V1);
+        let (mmap, _path) = create_data_header_with_state_length(state_length);
+        let initial = mmap.to_vec();
+
+        // The standalone core update still accepts the pre-existing core bound.
+        let mut core_only = initial.clone();
+        write_data_core_state_to_mmap(&mut core_only, 11, 22, 33, 4, 55).unwrap();
+        assert_eq!(
+            read_i64_from_mmap(&core_only, state_start_pos + DS_MIN_TIMESTAMP),
+            11
+        );
+        assert_eq!(
+            read_i64_from_mmap(&core_only, state_start_pos + DS_MAX_TIMESTAMP),
+            22
+        );
+        assert_eq!(
+            read_u64_from_mmap(&core_only, state_start_pos + DS_WROTE_POSITION),
+            33
+        );
+        assert_eq!(
+            read_u64_from_mmap(&core_only, state_start_pos + DS_RECORD_COUNT),
+            4
+        );
+        assert_eq!(
+            read_u64_from_mmap(&core_only, state_start_pos + DS_TOTAL_UNCOMP_SIZE),
+            55
+        );
+
+        // The combined pending path requires the stronger pending bound and
+        // stays all-or-nothing.
+        let mut combined = initial.clone();
+        assert!(combined_pending_and_core(&mut combined).is_err());
+        assert_eq!(initial, combined);
+    }
+
+    #[test]
+    fn test_pending_and_core_combined_uses_single_layout_validation() {
+        let state_length = (DS_PENDING_RECORD_COUNT + 8) as u16;
+        let (mmap, _path) = create_data_header_with_state_length(state_length);
+        let initial = mmap.to_vec();
+
+        test_metrics::reset_state_layout_validations();
+        let mut sequential = initial.clone();
+        sequential_pending_then_core(&mut sequential).unwrap();
+        let sequential_validations = test_metrics::state_layout_validations();
+        assert_eq!(sequential_validations, 2);
+
+        test_metrics::reset_state_layout_validations();
+        let mut combined = initial.clone();
+        combined_pending_and_core(&mut combined).unwrap();
+        let combined_validations = test_metrics::state_layout_validations();
+        assert_eq!(combined_validations, 1);
+        assert_eq!(sequential, combined);
     }
 
     #[test]

@@ -7,6 +7,45 @@ use std::time::{Duration, Instant};
 use crate::error::{Result, TmslError};
 use crate::util::{read_i64_le, read_u32_le};
 
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use super::{AtomicUsize, Ordering};
+
+    static WEAK_PROBES: AtomicUsize = AtomicUsize::new(0);
+    static SCAN_PROBES: AtomicUsize = AtomicUsize::new(0);
+    static SCAN_FILLS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) fn reset_hot_cache_probes() {
+        WEAK_PROBES.store(0, Ordering::SeqCst);
+        SCAN_PROBES.store(0, Ordering::SeqCst);
+        SCAN_FILLS.store(0, Ordering::SeqCst);
+    }
+
+    pub(crate) fn weak_probes() -> usize {
+        WEAK_PROBES.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn scan_probes() -> usize {
+        SCAN_PROBES.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn scan_fills() -> usize {
+        SCAN_FILLS.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn record_weak_probe() {
+        WEAK_PROBES.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn record_scan_probe() {
+        SCAN_PROBES.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn record_scan_fill() {
+        SCAN_FILLS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct CacheKey {
     pub cache_scope_id: u64,
@@ -116,6 +155,15 @@ impl BlockCache {
 
     pub fn put(&self, key: CacheKey, data: Vec<u8>) {
         let _ = self.put_shared(key, Arc::new(data));
+    }
+
+    /// Whether a payload of `data_len` bytes can be retained by this cache.
+    ///
+    /// Mirrors the admission rule inside `put_shared`: disabled caches and
+    /// entries whose footprint exceeds the capacity are rejected and must not
+    /// be treated as globally shared.
+    pub(crate) fn can_cache(&self, data_len: usize) -> bool {
+        self.is_enabled() && entry_footprint(data_len) <= self.max_memory
     }
 
     pub(crate) fn put_shared(
@@ -664,6 +712,8 @@ impl HotBlockCache {
         seg_offset: u64,
         block_offset: u64,
     ) -> Option<CachedBlockData> {
+        #[cfg(test)]
+        test_hooks::record_weak_probe();
         if self.current_key.as_ref()
             == Some(&CacheKey::new(cache_scope_id, seg_offset, block_offset))
         {
@@ -729,6 +779,41 @@ impl HotBlockCache {
 impl Default for HotBlockCache {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Crate-private, lock-scoped scratch for one batch scan.
+///
+/// Holds at most one decoded compressed block strongly when the global cache
+/// cannot retain it. It is instantiated inside a `DataSetInner` query call and
+/// dropped when that dataset lock is released, so it never outlives the scan.
+#[derive(Default)]
+pub(crate) struct ScanBlockCache {
+    key: Option<CacheKey>,
+    data: Option<Vec<u8>>,
+}
+
+impl ScanBlockCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub(crate) fn hit(&self, key: &CacheKey) -> Option<&[u8]> {
+        #[cfg(test)]
+        test_hooks::record_scan_probe();
+        if self.key.as_ref() == Some(key) {
+            self.data.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn fill(&mut self, key: CacheKey, data: Vec<u8>) {
+        #[cfg(test)]
+        test_hooks::record_scan_fill();
+        self.key = Some(key);
+        self.data = Some(data);
     }
 }
 
