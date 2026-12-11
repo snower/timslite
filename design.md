@@ -59,6 +59,8 @@
 
 **DataSet 索引读写复用**: [专项设计](docs/superpowers/specs/2026-12-11-dataset-index-work-reuse-design.md)说明计数、稀疏插入、全段最大值检查及覆盖回退的优化边界。
 
+**批量长度查询**: [`query_length` 按段扫描](docs/superpowers/specs/2026-12-11-query-length-segment-scan-design.md)，逐条交错执行索引解码和长度读取。
+
 ### 按功能查找
 - **写入数据**: [数据段管理](docs/design/data-segment.md) → [数据集操作·写入流程](docs/design/dataset-operations.md#九写入流程详解) → [压缩策略](docs/design/compression.md)
 - **Record 编码**: [数据模型·Block Payload 内部结构](docs/design/data-model.md#block-payload-内部结构-record-编码)

@@ -1722,6 +1722,128 @@ impl TimeIndex {
         Ok(count)
     }
 
+    /// Stream visible entries in `[start_ts, end_ts]` one segment at a time.
+    ///
+    /// Mirrors [`Self::count_visible_entries_in_range`]: each segment is opened
+    /// once, the lower bound moves monotonically across segments, filler entries
+    /// are rejected, and slot decoding is failable. The visitor runs before the
+    /// next slot is decoded so index errors keep the cursor scan's ordering.
+    pub(crate) fn for_each_visible_entry_in_range(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        mut visit: impl FnMut(IndexEntry) -> Result<()>,
+    ) -> Result<()> {
+        if start_ts > end_ts {
+            return Ok(());
+        }
+
+        let ic = self.index_continuous;
+        let mut scan_start = start_ts;
+        let mut key = self.first_segment_key_for_range(start_ts, end_ts);
+
+        while let Some(segment_start_timestamp) = key {
+            if segment_start_timestamp > end_ts {
+                break;
+            }
+
+            let next_key = self.next_segment_key_after(segment_start_timestamp);
+            let seg = match self.try_open_index_segment(segment_start_timestamp)? {
+                Some(seg) => seg,
+                None => {
+                    return Err(TmslError::NotFound(format!(
+                        "no index segment at {}",
+                        segment_start_timestamp
+                    )))
+                }
+            };
+            seg.ensure_open()?;
+            let start_index = Self::lower_bound_cs_probed(seg, scan_start, ic);
+
+            for entry_index in start_index..seg.wrote_count {
+                let entry = seg.read_entry_at_index(entry_index)?;
+                if entry.timestamp < scan_start {
+                    continue;
+                }
+                if entry.timestamp > end_ts {
+                    return Ok(());
+                }
+                let entry_timestamp = entry.timestamp;
+                if !entry.is_filler() {
+                    visit(entry)?;
+                }
+                scan_start = match entry_timestamp.checked_add(1) {
+                    Some(next) => next,
+                    None => return Ok(()),
+                };
+            }
+
+            key = next_key;
+        }
+
+        Ok(())
+    }
+
+    /// Stream visible filtered entries in `[start_ts, end_ts]` one segment at
+    /// a time, evaluating the filter on the borrowed slot before the visit.
+    pub(crate) fn for_each_visible_filtered_entry_in_range(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: &CompiledIndexFilter,
+        mut visit: impl FnMut(IndexEntry, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if start_ts > end_ts {
+            return Ok(());
+        }
+
+        let ic = self.index_continuous;
+        let mut scan_start = start_ts;
+        let mut key = self.first_segment_key_for_range(start_ts, end_ts);
+
+        while let Some(segment_start_timestamp) = key {
+            if segment_start_timestamp > end_ts {
+                break;
+            }
+
+            let next_key = self.next_segment_key_after(segment_start_timestamp);
+            let seg = match self.try_open_index_segment(segment_start_timestamp)? {
+                Some(seg) => seg,
+                None => {
+                    return Err(TmslError::NotFound(format!(
+                        "no index segment at {}",
+                        segment_start_timestamp
+                    )))
+                }
+            };
+            seg.ensure_open()?;
+            let start_index = Self::lower_bound_cs_probed(seg, scan_start, ic);
+
+            for entry_index in start_index..seg.wrote_count {
+                let (entry, index_data) = seg.read_entry_and_index_data_at(entry_index)?;
+                if entry.timestamp < scan_start {
+                    continue;
+                }
+                if entry.timestamp > end_ts {
+                    return Ok(());
+                }
+                if entry.is_filler() || !index_filter.matches(entry.timestamp, index_data) {
+                    continue;
+                }
+                let entry_timestamp = entry.timestamp;
+                visit(entry, index_data)?;
+                scan_start = match entry_timestamp.checked_add(1) {
+                    Some(next) => next,
+                    None => return Ok(()),
+                };
+            }
+
+            key = next_key;
+        }
+
+        Ok(())
+    }
+
     pub(crate) fn next_query_entry_at_or_after(
         &mut self,
         start_ts: i64,
@@ -2440,6 +2562,52 @@ impl TimeIndex {
             };
         }
         Ok(count)
+    }
+
+    /// Reference cursor scan that materializes the visible entries in order.
+    /// Used to assert the segment-at-a-time scan has identical sequence and
+    /// error ordering.
+    pub(crate) fn visible_entries_cursor_reference(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: Option<&CompiledIndexFilter>,
+    ) -> Result<Vec<IndexEntry>> {
+        if start_ts > end_ts {
+            return Ok(Vec::new());
+        }
+
+        let mut entries = Vec::new();
+        let mut cursor = None;
+        let mut next_ts = start_ts;
+        loop {
+            let next = match index_filter {
+                Some(filter) => {
+                    self.next_filtered_query_entry_at_or_after(next_ts, end_ts, cursor, filter)?
+                }
+                None => self.next_query_entry_at_or_after(next_ts, end_ts, cursor)?,
+            };
+            let Some((position, entry)) = next else {
+                break;
+            };
+            cursor = Some(position);
+            if !entry.is_filler() {
+                entries.push(entry);
+            }
+            next_ts = match entry.timestamp.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        Ok(entries)
+    }
+
+    pub(crate) fn reset_cursor_lookups(&mut self) {
+        self.cursor_lookups = 0;
+    }
+
+    pub(crate) fn cursor_lookups(&self) -> usize {
+        self.cursor_lookups
     }
 }
 
@@ -6148,5 +6316,116 @@ mod tests {
             .unwrap();
         assert_eq!(actual, expected);
         assert_eq!(actual, 3);
+
+        let expected = idx
+            .visible_entries_cursor_reference(100, 104, None)
+            .unwrap();
+        let mut actual = Vec::new();
+        idx.for_each_visible_entry_in_range(100, 104, |entry| {
+            actual.push(entry);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(actual, expected);
+
+        let expected = idx
+            .visible_entries_cursor_reference(100, 104, Some(&filter))
+            .unwrap();
+        let mut actual = Vec::new();
+        idx.for_each_visible_filtered_entry_in_range(100, 104, &filter, |entry, _| {
+            actual.push(entry);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn test_visible_entry_scan_matches_cursor_sequence_and_lookups() {
+        let sub = fresh_subdir("visible_scan_cursor_sequence");
+        let size = segment_capacity_size(3);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in 100..=107 {
+            idx.add_entry(ts, 1_000 + ts as u64, 0).unwrap();
+        }
+        idx.find_and_delete_entry(102).unwrap();
+        idx.find_and_delete_entry(105).unwrap();
+        assert_eq!(idx.index_segments.len(), 3);
+
+        for (start, end) in [(0, 200), (100, 107), (102, 104), (105, 105)] {
+            idx.reset_cursor_lookups();
+            let expected = idx
+                .visible_entries_cursor_reference(start, end, None)
+                .unwrap();
+            let reference_lookups = idx.cursor_lookups();
+
+            idx.reset_cursor_lookups();
+            let mut actual = Vec::new();
+            idx.for_each_visible_entry_in_range(start, end, |entry| {
+                actual.push(entry);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(actual, expected, "range {start}..={end}");
+            assert!(
+                idx.cursor_lookups() <= reference_lookups,
+                "segment scan must not add lookups for range {start}..={end}"
+            );
+        }
+
+        idx.reset_cursor_lookups();
+        let mut visible = 0;
+        idx.for_each_visible_entry_in_range(100, 107, |_| {
+            visible += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(visible, 6);
+        assert_eq!(
+            idx.cursor_lookups(),
+            idx.index_segments.len(),
+            "each covered segment is located once"
+        );
+
+        // Filtered sequence and one lookup per segment.
+        let sub = fresh_subdir("visible_scan_cursor_sequence_filtered");
+        let size = 128 + 24 * 4;
+        let mut idx = TimeIndex::new(&sub, size, size, false, 4).unwrap();
+        for ts in 100..=107 {
+            let value = if ts % 2 == 0 { 10u32 } else { 20u32 };
+            idx.add_entry_with_index_data_and_archived_range_sink(
+                ts,
+                1_000 + ts as u64,
+                0,
+                Some(&value.to_le_bytes()),
+                None,
+            )
+            .unwrap();
+        }
+        idx.find_and_delete_entry(103).unwrap();
+        let filter =
+            CompiledIndexFilter::compile(&vec![("<I0".to_string(), IndexFilterValue::U64(10))], 4)
+                .unwrap();
+
+        for (start, end) in [(0, 200), (100, 107), (103, 106)] {
+            idx.reset_cursor_lookups();
+            let expected = idx
+                .visible_entries_cursor_reference(start, end, Some(&filter))
+                .unwrap();
+            let reference_lookups = idx.cursor_lookups();
+
+            idx.reset_cursor_lookups();
+            let mut actual = Vec::new();
+            idx.for_each_visible_filtered_entry_in_range(start, end, &filter, |entry, _| {
+                actual.push(entry);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(actual, expected, "filtered range {start}..={end}");
+            assert!(
+                idx.cursor_lookups() <= reference_lookups,
+                "filtered segment scan must not add lookups for {start}..={end}"
+            );
+        }
     }
 }
