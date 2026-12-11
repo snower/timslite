@@ -830,6 +830,127 @@ impl IndexSegment {
         Ok(())
     }
 
+    /// Validate an entry for sparse insertion without materializing a full slot.
+    ///
+    /// Validation order mirrors the previous encode-then-insert path: explicit
+    /// custom length, runtime stride, fixed prefix, then insert position. The
+    /// returned prefix is written directly into the shifted mmap slot.
+    fn prepare_entry_slot_insert(
+        &self,
+        entry_index: usize,
+        entry: &IndexEntry,
+        index_data: Option<&[u8]>,
+    ) -> Result<[u8; INDEX_ENTRY_SIZE]> {
+        if let Some(bytes) = index_data {
+            if bytes.len() != self.index_data_size as usize {
+                return Err(TmslError::InvalidData(format!(
+                    "index custom bytes length {} does not match index_data_size {}",
+                    bytes.len(),
+                    self.index_data_size
+                )));
+            }
+        }
+        validate_entry_stride(self.entry_stride, self.index_data_size)?;
+        let prefix = entry.encode_prefix(self.base_block_offset)?;
+        if entry_index > self.wrote_count {
+            return Err(TmslError::InvalidData(format!(
+                "index insert position {entry_index} exceeds wrote_count {}",
+                self.wrote_count
+            )));
+        }
+        Ok(prefix)
+    }
+
+    /// Insert a validated entry at `entry_index` via one fixed-prefix slot write.
+    ///
+    /// All fallible validation and capacity preparation happen before any slot
+    /// is moved. Growth is capped at the nominal maximum capacity.
+    pub(crate) fn insert_entry_slot_at(
+        &mut self,
+        entry_index: usize,
+        entry: &IndexEntry,
+        index_data: Option<&[u8]>,
+    ) -> Result<()> {
+        let prefix = self.prepare_entry_slot_insert(entry_index, entry, index_data)?;
+        if self.wrote_count >= self.max_entries_capacity()? {
+            return Err(TmslError::SegmentFull);
+        }
+        self.ensure_min_capacity(self.wrote_count + 1)?;
+        self.insert_prepared_entry_slot(entry_index, entry, &prefix, index_data)
+    }
+
+    /// Insert a validated entry into a sparse segment, growing the physical
+    /// file past the nominal maximum by `growth_slots` complete slots when
+    /// needed. The growth increment is applied relative to the current physical
+    /// capacity.
+    pub(crate) fn insert_entry_slot_at_growing(
+        &mut self,
+        entry_index: usize,
+        entry: &IndexEntry,
+        index_data: Option<&[u8]>,
+        growth_slots: u64,
+    ) -> Result<()> {
+        let prefix = self.prepare_entry_slot_insert(entry_index, entry, index_data)?;
+        if self.wrote_count >= self.entries_capacity {
+            let needed = self
+                .wrote_count
+                .checked_add(1)
+                .ok_or_else(|| TmslError::InvalidData("index segment capacity overflow".into()))?;
+            let target = self
+                .entries_capacity
+                .checked_add(usize::try_from(growth_slots.max(1)).map_err(|_| {
+                    TmslError::InvalidData(
+                        "sparse index growth step exceeds addressable capacity".into(),
+                    )
+                })?)
+                .ok_or_else(|| TmslError::InvalidData("index segment capacity overflow".into()))?
+                .max(needed);
+            // All fallible preparation happens before any slot is moved.
+            self.resize_to_capacity(target)?;
+        }
+        self.insert_prepared_entry_slot(entry_index, entry, &prefix, index_data)
+    }
+
+    /// Shift later slots and write a prepared prefix plus custom region without
+    /// allocating a temporary full slot buffer. `prepare_entry_slot_insert` has
+    /// already validated the prefix, custom length and insert position.
+    fn insert_prepared_entry_slot(
+        &mut self,
+        entry_index: usize,
+        entry: &IndexEntry,
+        prefix: &[u8; INDEX_ENTRY_SIZE],
+        index_data: Option<&[u8]>,
+    ) -> Result<()> {
+        let stride = self.entry_stride;
+        let index_data_size = self.index_data_size as usize;
+        let custom = if entry.is_filler() {
+            CustomWrite::Zero
+        } else if let Some(bytes) = index_data {
+            CustomWrite::Explicit(bytes)
+        } else {
+            CustomWrite::Zero
+        };
+        let move_start = self.header_size as usize + entry_index * stride;
+        let move_end = self.header_size as usize + self.wrote_count * stride;
+        let mmap = self
+            .mmap
+            .as_mut()
+            .ok_or_else(|| TmslError::MmapError("index segment closed".into()))?;
+        mmap.copy_within(move_start..move_end, move_start + stride);
+        write_slot(
+            &mut mmap[move_start..move_start + stride],
+            prefix,
+            custom,
+            index_data_size,
+        );
+        self.wrote_count += 1;
+        let abs_pos = self.header_size + self.wrote_count as u64 * stride as u64;
+        write_index_wrote_position_to_mmap(mmap, abs_pos)?;
+        self.last_accessed_at = Instant::now();
+        self.mark_dirty();
+        Ok(())
+    }
+
     /// Insert an already encoded slot at `entry_index`, shifting later full slots
     /// (including custom bytes and padding) to the right. Growth is capped at the
     /// nominal maximum capacity.
@@ -2849,6 +2970,126 @@ mod tests {
         assert_eq!(seg.find_exact(100).unwrap().block_offset, 1_000);
         assert_eq!(seg.find_exact(105).unwrap(), new_entry);
         assert_eq!(seg.find_exact(110).unwrap().block_offset, 1_100);
+    }
+
+    #[test]
+    fn test_insert_entry_slot_writes_exact_prefix_custom_and_zero_padding() {
+        let dir = temp_dir();
+        let sub = dir.join("insert_entry_slot_bytes");
+        let _ = std::fs::remove_dir_all(&sub);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let mut seg = IndexSegment::create(&sub, 100, 4096, 4096, 1_000, 3).unwrap();
+        seg.append_entry_with_index_data(&IndexEntry::new(100, 1_000, 0), Some(&[1, 2, 3]))
+            .unwrap();
+        seg.append_entry_with_index_data(&IndexEntry::new(130, 1_300, 2), Some(&[9, 9, 9]))
+            .unwrap();
+
+        // Implicit zero extension: exact prefix, zero custom region, zero padding.
+        seg.insert_entry_slot_at(1, &IndexEntry::new(105, 1_050, 7), None)
+            .unwrap();
+        let mut expected = [0u8; 24];
+        expected[..8].copy_from_slice(&105i64.to_le_bytes());
+        write_u48_le(&mut expected[8..14], 50);
+        expected[14..16].copy_from_slice(&7u16.to_le_bytes());
+        let slot = seg.header_size as usize + seg.entry_stride;
+        assert_eq!(&seg.mmap.as_ref().unwrap()[slot..slot + 24], &expected);
+        assert_eq!(seg.wrote_count, 3);
+
+        // Explicit extension: borrow the caller bytes and zero only the padding.
+        seg.insert_entry_slot_at(1, &IndexEntry::new(102, 1_020, 3), Some(&[4, 5, 6]))
+            .unwrap();
+        let mut expected = [0u8; 24];
+        expected[..8].copy_from_slice(&102i64.to_le_bytes());
+        write_u48_le(&mut expected[8..14], 20);
+        expected[14..16].copy_from_slice(&3u16.to_le_bytes());
+        expected[16..19].copy_from_slice(&[4, 5, 6]);
+        let slot = seg.header_size as usize + seg.entry_stride;
+        assert_eq!(&seg.mmap.as_ref().unwrap()[slot..slot + 24], &expected);
+        assert_eq!(seg.wrote_count, 4);
+
+        // Shifted neighbours keep their custom bytes, including zero padding.
+        let first = seg.header_size as usize;
+        assert_eq!(
+            &seg.mmap.as_ref().unwrap()[first + 16..first + 24],
+            &[1, 2, 3, 0, 0, 0, 0, 0]
+        );
+        let last = seg.header_size as usize + 3 * seg.entry_stride;
+        assert_eq!(
+            &seg.mmap.as_ref().unwrap()[last + 16..last + 24],
+            &[9, 9, 9, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(seg.find_exact(105).unwrap(), IndexEntry::new(105, 1_050, 7));
+        assert_eq!(seg.find_exact(102).unwrap(), IndexEntry::new(102, 1_020, 3));
+    }
+
+    #[test]
+    fn test_failed_insert_entry_slot_keeps_file_slot_order_and_count() {
+        let dir = temp_dir();
+        let sub = dir.join("insert_entry_slot_failure");
+        let _ = std::fs::remove_dir_all(&sub);
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let size = INDEX_HEADER_SIZE + 2 * index_entry_stride(3).unwrap() as u64;
+        let mut seg = IndexSegment::create(&sub, 100, size, size, 1_000, 3).unwrap();
+        seg.append_entry_with_index_data(&IndexEntry::new(100, 1_000, 0), Some(&[1, 2, 3]))
+            .unwrap();
+        seg.append_entry_with_index_data(&IndexEntry::new(110, 1_100, 1), Some(&[4, 5, 6]))
+            .unwrap();
+        let before = seg.mmap.as_ref().unwrap().to_vec();
+        let before_count = seg.wrote_count;
+        let before_capacity = seg.entries_capacity;
+        let before_file_size = seg.current_file_size;
+
+        let assert_unchanged = |seg: &IndexSegment| {
+            assert_eq!(&seg.mmap.as_ref().unwrap()[..], &before[..]);
+            assert_eq!(seg.wrote_count, before_count);
+            assert_eq!(seg.entries_capacity, before_capacity);
+            assert_eq!(seg.current_file_size, before_file_size);
+        };
+
+        // Prefix validation fails before any slot moves.
+        let err = seg
+            .insert_entry_slot_at(1, &IndexEntry::new(105, 999, 0), Some(&[7, 8, 9]))
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("below segment base"),
+            "err: {err}"
+        );
+        assert_unchanged(&seg);
+
+        // Explicit custom length validation fails before any slot moves.
+        let err = seg
+            .insert_entry_slot_at(1, &IndexEntry::new(105, 1_050, 0), Some(&[1, 2]))
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("custom bytes length"),
+            "err: {err}"
+        );
+        assert_unchanged(&seg);
+
+        // Insert position validation fails before any slot moves.
+        let err = seg
+            .insert_entry_slot_at(3, &IndexEntry::new(105, 1_050, 0), None)
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("exceeds wrote_count"),
+            "err: {err}"
+        );
+        assert_unchanged(&seg);
+
+        // Growth preparation failure leaves the mapping, slots and counter intact.
+        let err = seg
+            .insert_entry_slot_at_growing(1, &IndexEntry::new(105, 1_050, 0), None, u64::MAX)
+            .unwrap_err();
+        assert!(format!("{err}").contains("capacity"), "err: {err}");
+        assert_unchanged(&seg);
+
+        let timestamps: Vec<i64> = (0..seg.wrote_count)
+            .map(|i| seg.read_entry_at_index(i).unwrap().timestamp)
+            .collect();
+        assert_eq!(timestamps, vec![100, 110]);
+        assert!(seg.find_exact(105).is_none());
     }
 
     #[test]

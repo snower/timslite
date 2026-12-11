@@ -57,6 +57,8 @@
 
 **DataSet 扫描与写入复用**: [专项设计](docs/superpowers/specs/2026-12-11-dataset-scan-and-write-reuse-design.md)说明扫描局部缓冲、索引段定位、尾部修改及 journal 编码的复用边界。
 
+**DataSet 索引读写复用**: [专项设计](docs/superpowers/specs/2026-12-11-dataset-index-work-reuse-design.md)说明计数、稀疏插入、全段最大值检查及覆盖回退的优化边界。
+
 ### 按功能查找
 - **写入数据**: [数据段管理](docs/design/data-segment.md) → [数据集操作·写入流程](docs/design/dataset-operations.md#九写入流程详解) → [压缩策略](docs/design/compression.md)
 - **Record 编码**: [数据模型·Block Payload 内部结构](docs/design/data-model.md#block-payload-内部结构-record-编码)

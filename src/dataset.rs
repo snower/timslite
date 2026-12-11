@@ -2060,8 +2060,8 @@ impl DataSetInner {
         self.count_visible_index_entries(start_ts, end_ts, Some(index_filter))
     }
 
-    /// Shared cursor scan for both counts: index-only, propagates scan errors,
-    /// and terminates explicitly at the highest timestamp.
+    /// Shared count scan: clamp the retention range first, then let the index
+    /// count one segment at a time without a per-entry cursor lookup.
     fn count_visible_index_entries(
         &mut self,
         start_ts: i64,
@@ -2073,31 +2073,8 @@ impl DataSetInner {
             return Ok(0);
         }
 
-        let mut count = 0usize;
-        let mut cursor = None;
-        let mut next_ts = start_ts;
-        loop {
-            let next = match index_filter {
-                Some(filter) => self
-                    .time_index
-                    .next_filtered_query_entry_at_or_after(next_ts, end_ts, cursor, filter)?,
-                None => self
-                    .time_index
-                    .next_query_entry_at_or_after(next_ts, end_ts, cursor)?,
-            };
-            let Some((position, entry)) = next else {
-                break;
-            };
-            cursor = Some(position);
-            if !entry.is_filler() {
-                count += 1;
-            }
-            next_ts = match entry.timestamp.checked_add(1) {
-                Some(next) => next,
-                None => break,
-            };
-        }
-        Ok(count)
+        self.time_index
+            .count_visible_entries_in_range(start_ts, end_ts, index_filter)
     }
 
     pub(crate) fn next_query_index_entry_from_position(
@@ -7268,6 +7245,148 @@ mod tests {
                 .expect("lookup must not wait for the dataset mutex")
                 .unwrap(),
             1
+        );
+    }
+
+    #[test]
+    fn test_count_matches_cursor_reference_across_segments() {
+        let stride = crate::config::index_entry_stride(4).unwrap() as u64;
+        let index_segment_size = crate::header::INDEX_HEADER_SIZE + stride * 4;
+        let (_id, _dir, mut ds) =
+            create_with_index_layout("count_reference_segments", 4, 0, index_segment_size, 0);
+        let payload = vec![0x5A; 16];
+        for ts in 100..=109 {
+            let value = if ts % 2 == 0 { 10u32 } else { 20u32 };
+            ds.write_with_index_data(ts, &payload, &value.to_le_bytes())
+                .unwrap();
+        }
+        ds.delete(102).unwrap();
+        ds.delete(107).unwrap();
+        assert!(
+            ds.time_index.index_segments.len() > 1,
+            "small index segments must roll over"
+        );
+
+        let filter = CompiledIndexFilter::compile(
+            &vec![("<I0".to_string(), crate::IndexFilterValue::U64(10))],
+            4,
+        )
+        .unwrap();
+        for (start, end) in [
+            (0, 200),
+            (100, 109),
+            (101, 108),
+            (102, 102),
+            (103, 106),
+            (99, 100),
+            (109, 109),
+            (200, 300),
+            (110, 100),
+        ] {
+            let expected = ds
+                .time_index
+                .count_visible_entries_cursor_reference(start, end, None)
+                .unwrap();
+            assert_eq!(
+                ds.count(start, end).unwrap(),
+                expected,
+                "unfiltered dataset range {start}..={end}"
+            );
+
+            let expected = ds
+                .time_index
+                .count_visible_entries_cursor_reference(start, end, Some(&filter))
+                .unwrap();
+            assert_eq!(
+                ds.count_with_index_filter(start, end, &filter).unwrap(),
+                expected,
+                "filtered dataset range {start}..={end}"
+            );
+        }
+        assert_eq!(ds.count(100, 109).unwrap(), 8);
+        assert_eq!(
+            ds.count_with_index_filter(100, 109, &filter).unwrap(),
+            4,
+            "deleted and non-matching entries are excluded"
+        );
+    }
+
+    #[test]
+    fn test_count_matches_cursor_reference_for_continuous_dataset() {
+        let index_segment_size = crate::header::INDEX_HEADER_SIZE + 24 * 4;
+        let (_id, _dir, mut ds) =
+            create_with_index_layout("count_reference_continuous", 4, 1, index_segment_size, 0);
+        let payload = vec![0x33; 8];
+        for (ts, value) in [(200, 10u32), (201, 20), (205, 10), (206, 20)] {
+            ds.write_with_index_data(ts, &payload, &value.to_le_bytes())
+                .unwrap();
+        }
+        ds.delete(201).unwrap();
+
+        let filter = CompiledIndexFilter::compile(
+            &vec![("<I0".to_string(), crate::IndexFilterValue::U64(10))],
+            4,
+        )
+        .unwrap();
+        for (start, end) in [(200, 206), (201, 205), (202, 204), (203, 203)] {
+            let expected = ds
+                .time_index
+                .count_visible_entries_cursor_reference(start, end, None)
+                .unwrap();
+            assert_eq!(
+                ds.count(start, end).unwrap(),
+                expected,
+                "continuous dataset range {start}..={end}"
+            );
+
+            let expected = ds
+                .time_index
+                .count_visible_entries_cursor_reference(start, end, Some(&filter))
+                .unwrap();
+            assert_eq!(
+                ds.count_with_index_filter(start, end, &filter).unwrap(),
+                expected,
+                "continuous filtered dataset range {start}..={end}"
+            );
+        }
+        assert_eq!(ds.count(200, 206).unwrap(), 3);
+        assert_eq!(ds.count_with_index_filter(200, 206, &filter).unwrap(), 2);
+    }
+
+    #[test]
+    fn test_count_clamps_retention_before_scanning() {
+        let index_segment_size = crate::header::INDEX_HEADER_SIZE + 16 * 4;
+        let (_id, _dir, mut ds) =
+            create_with_index_layout("count_retention_clamp", 0, 0, index_segment_size, 5);
+        for ts in 100..=110 {
+            ds.write(ts, b"x").unwrap();
+        }
+
+        // Legacy retention clamps the start to latest - window (105).
+        assert_eq!(ds.count(0, 200).unwrap(), 6);
+        assert_eq!(ds.count(0, 104).unwrap(), 0);
+        let expected = ds
+            .time_index
+            .count_visible_entries_cursor_reference(105, 200, None)
+            .unwrap();
+        assert_eq!(ds.count(0, 200).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_count_preserves_open_check_before_scanning() {
+        let dir = unique_temp_dir("timslite_count_open_check");
+        let mut store = unique_store(&dir);
+        let ds = store
+            .create_dataset("count", "open", 64 * 1024 * 1024, 256, 6, 0, 0)
+            .unwrap();
+        ds.write(100, b"a").unwrap();
+        ds.write(110, b"b").unwrap();
+        assert_eq!(ds.count(0, 200).unwrap(), 2);
+
+        ds.close().unwrap();
+        assert!(
+            ds.count(0, 200).is_err(),
+            "count must keep the dataset open check"
         );
     }
 }
