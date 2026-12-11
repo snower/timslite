@@ -151,6 +151,10 @@ Extended point reads return the payload and index bytes and may decompress a blo
 
 Setup and signatures: [Rust](rust/api-reference.md#fixed-length-index-data), [Python](python/api-reference.md#fixed-length-index-data), [Node.js](nodejs/api-reference.md#fixed-length-index-data), [Java](java/api-reference.md#fixed-length-index-data), [.NET](dotnet/api-reference.md#fixed-length-index-data), [C ABI](api-reference.md#c-abi-fixed-length-index-data).
 
+## Multiple Records at the Same Business Timestamp
+
+Timslite stores one record per exact timestamp in a dataset. To keep multiple events or one record per type at the same business time, see [Timestamp Buckets](same-timestamp-records.md) for slot allocation, inclusive query bounds, and `T<N>` type filters.
+
 ## Out-of-Order Writes
 
 **Typical workload: occasional records arriving a short time late, near the write tail.** For example, after writing timestamps `100` and `150`, sparse `write(120, data)` inserts the missing point. It does not move the latest timestamp backward. `append(120, data)` still rejects the older timestamp.
