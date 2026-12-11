@@ -683,6 +683,10 @@ impl DataSegmentSet {
 
     /// Read a record after the caller already probed this entry's hot cache.
     /// The global block cache lookup is retained.
+    ///
+    /// A lock-scoped batch scratch hit is resolved before segment lookup and
+    /// block-header parsing. The absolute-offset key is equivalent to the
+    /// per-segment key because both use the same floor-division by segment size.
     pub(crate) fn read_at_index_with_hot_cache_after_probe(
         &mut self,
         entry: &crate::segment::data::ReadIndexEntry,
@@ -690,6 +694,17 @@ impl DataSegmentSet {
         hot_block: &mut HotBlockCache,
         scratch: Option<&mut ScanBlockCache>,
     ) -> Result<(i64, Vec<u8>)> {
+        if let Some(scratch) = scratch.as_deref() {
+            let key = self.cache_key_for_absolute_offset(entry.block_offset);
+            if let Some(block_data) = scratch.hit(&key) {
+                let (timestamp, data) = crate::segment::data::record_at(
+                    block_data,
+                    entry.in_block_offset,
+                    entry.timestamp,
+                )?;
+                return Ok((timestamp, data.to_vec()));
+            }
+        }
         let cache_scope_id = self.cache_scope_id;
         let seg = self.find_or_open_segment(entry.block_offset)?;
         let seg_file_offset = seg.file_offset;
@@ -751,6 +766,16 @@ impl DataSegmentSet {
         hot_block: &mut HotBlockCache,
         scratch: Option<&mut ScanBlockCache>,
     ) -> Result<u32> {
+        if let Some(scratch) = scratch.as_deref() {
+            let key = self.cache_key_for_absolute_offset(entry.block_offset);
+            if let Some(block_data) = scratch.hit(&key) {
+                return crate::segment::data::record_data_len_at(
+                    block_data,
+                    entry.in_block_offset,
+                    entry.timestamp,
+                );
+            }
+        }
         let cache_scope_id = self.cache_scope_id;
         let seg = self.find_or_open_segment(entry.block_offset)?;
         let seg_file_offset = seg.file_offset;

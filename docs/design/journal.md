@@ -85,6 +85,8 @@ Journal record payload:
 Journal record payload 不再包含 outer `length:u16`。底层 `JournalSegment` 的每条 record 已经有
 `payload_len:u32 + sequence:i64`, 因此 `JournalRecord::decode()` 以传入 payload slice 的长度作为完整边界。
 
+内部发布 `0x11`、`0x12`、`0x13` 时，编码写入最多 38 字节的栈缓冲，只传递有效切片。公开 `JournalRecord::encode()` 仍返回 `Vec<u8>`，三种记录共用同一编码布局；create/drop 继续走变长编码。
+
 字段采用 TV / type-defined value 格式:
 
 ```text

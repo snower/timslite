@@ -3225,12 +3225,15 @@ mod tests {
     fn query_reuses_scan_scratch_when_global_cache_missing() {
         use crate::cache::test_hooks as cache_hooks;
         use crate::segment::data::test_hooks as data_hooks;
+        use crate::segment::test_hooks as segment_hooks;
 
         let mut ds = make_cache_dataset("query_scan_scratch_missing_cache");
         write_aggregated_records(&mut ds);
 
         cache_hooks::reset_hot_cache_probes();
         data_hooks::reset_decompressions();
+        data_hooks::reset_block_header_reads();
+        segment_hooks::reset_find_or_open_segment_calls();
 
         let records = ds.query(1, 20).unwrap();
         assert_eq!(records.len(), 20);
@@ -3242,21 +3245,32 @@ mod tests {
             "the 13-record sealed block must decompress once inside one batch lock"
         );
         assert_eq!(cache_hooks::scan_fills(), 1);
+        assert_eq!(
+            segment_hooks::find_or_open_segment_calls(),
+            8,
+            "one lookup for the sealed block plus one per pending raw entry"
+        );
+        assert_eq!(data_hooks::block_header_reads(), 8);
 
         cache_hooks::reset_hot_cache_probes();
         data_hooks::reset_decompressions();
+        data_hooks::reset_block_header_reads();
+        segment_hooks::reset_find_or_open_segment_calls();
         let lengths = ds.query_length(1, 20).unwrap();
         assert_eq!(lengths.len(), 20);
         assert_eq!(lengths[0], (1, 20_000));
         assert_eq!(lengths[19], (20, 20_000));
         assert_eq!(data_hooks::decompressions(), 1);
         assert_eq!(cache_hooks::scan_fills(), 1);
+        assert_eq!(segment_hooks::find_or_open_segment_calls(), 8);
+        assert_eq!(data_hooks::block_header_reads(), 8);
     }
 
     #[test]
     fn query_uses_scan_scratch_when_global_cache_disabled() {
         use crate::cache::test_hooks as cache_hooks;
         use crate::segment::data::test_hooks as data_hooks;
+        use crate::segment::test_hooks as segment_hooks;
 
         let mut ds = make_cache_dataset("query_scan_scratch_disabled_cache");
         write_aggregated_records(&mut ds);
@@ -3265,18 +3279,23 @@ mod tests {
 
         cache_hooks::reset_hot_cache_probes();
         data_hooks::reset_decompressions();
+        data_hooks::reset_block_header_reads();
+        segment_hooks::reset_find_or_open_segment_calls();
 
         let records = ds.query(1, 20).unwrap();
         assert_eq!(records.len(), 20);
         assert_eq!(data_hooks::decompressions(), 1);
         assert_eq!(cache.stats().entry_count, 0);
         assert_eq!(cache_hooks::scan_fills(), 1);
+        assert_eq!(segment_hooks::find_or_open_segment_calls(), 8);
+        assert_eq!(data_hooks::block_header_reads(), 8);
     }
 
     #[test]
     fn query_uses_scan_scratch_when_global_cache_rejects_oversized_block() {
         use crate::cache::test_hooks as cache_hooks;
         use crate::segment::data::test_hooks as data_hooks;
+        use crate::segment::test_hooks as segment_hooks;
 
         let mut ds = make_cache_dataset("query_scan_scratch_oversized_cache");
         write_aggregated_records(&mut ds);
@@ -3285,12 +3304,16 @@ mod tests {
 
         cache_hooks::reset_hot_cache_probes();
         data_hooks::reset_decompressions();
+        data_hooks::reset_block_header_reads();
+        segment_hooks::reset_find_or_open_segment_calls();
 
         let records = ds.query(1, 20).unwrap();
         assert_eq!(records.len(), 20);
         assert_eq!(data_hooks::decompressions(), 1);
         assert_eq!(cache.stats().entry_count, 0);
         assert_eq!(cache_hooks::scan_fills(), 1);
+        assert_eq!(segment_hooks::find_or_open_segment_calls(), 8);
+        assert_eq!(data_hooks::block_header_reads(), 8);
     }
 
     #[test]
@@ -3315,6 +3338,250 @@ mod tests {
             0,
             "globally retained blocks stay weak-only in the hot cache"
         );
+    }
+
+    #[test]
+    fn query_scan_scratch_skips_segment_and_header_work_across_blocks() {
+        use crate::cache::test_hooks as cache_hooks;
+        use crate::segment::data::test_hooks as data_hooks;
+        use crate::segment::test_hooks as segment_hooks;
+
+        let mut ds = make_cache_dataset("query_scan_scratch_cross_blocks");
+        let payload = vec![0x5A; 20_000];
+        for ts in 1..=27 {
+            ds.write(ts, &payload).unwrap();
+        }
+
+        cache_hooks::reset_hot_cache_probes();
+        data_hooks::reset_decompressions();
+        data_hooks::reset_block_header_reads();
+        segment_hooks::reset_find_or_open_segment_calls();
+
+        let records = ds.query(1, 26).unwrap();
+        assert_eq!(
+            records.iter().map(|(ts, _)| *ts).collect::<Vec<_>>(),
+            (1..=26).collect::<Vec<_>>()
+        );
+        assert_eq!(data_hooks::decompressions(), 2);
+        assert_eq!(cache_hooks::scan_fills(), 2);
+        assert_eq!(
+            segment_hooks::find_or_open_segment_calls(),
+            2,
+            "only the first entry of each sealed block locates a segment"
+        );
+        assert_eq!(
+            data_hooks::block_header_reads(),
+            2,
+            "only the first entry of each sealed block parses a block header"
+        );
+
+        cache_hooks::reset_hot_cache_probes();
+        data_hooks::reset_decompressions();
+        data_hooks::reset_block_header_reads();
+        segment_hooks::reset_find_or_open_segment_calls();
+
+        let lengths = ds.query_length(1, 26).unwrap();
+        assert_eq!(
+            lengths.iter().map(|(ts, _)| *ts).collect::<Vec<_>>(),
+            (1..=26).collect::<Vec<_>>()
+        );
+        assert!(lengths.iter().all(|(_, len)| *len == 20_000));
+        assert_eq!(data_hooks::decompressions(), 2);
+        assert_eq!(cache_hooks::scan_fills(), 2);
+        assert_eq!(segment_hooks::find_or_open_segment_calls(), 2);
+        assert_eq!(data_hooks::block_header_reads(), 2);
+    }
+
+    #[test]
+    fn query_scan_scratch_filtered_skips_segment_and_header_work() {
+        use crate::cache::test_hooks as cache_hooks;
+        use crate::segment::data::test_hooks as data_hooks;
+        use crate::segment::test_hooks as segment_hooks;
+
+        let (_id, _dir, mut ds) = create_with_index_data_size("query_scan_scratch_filtered", 4, 1);
+        let payload = vec![0x5A; 20_000];
+        for ts in 1..=27 {
+            let index_data = if ts % 2 == 1 {
+                10u32.to_le_bytes()
+            } else {
+                20u32.to_le_bytes()
+            };
+            ds.write_with_index_data(ts, &payload, &index_data).unwrap();
+        }
+        let filter = CompiledIndexFilter::compile(
+            &vec![("<I0".to_string(), crate::IndexFilterValue::U64(10))],
+            4,
+        )
+        .unwrap();
+
+        cache_hooks::reset_hot_cache_probes();
+        data_hooks::reset_decompressions();
+        data_hooks::reset_block_header_reads();
+        segment_hooks::reset_find_or_open_segment_calls();
+
+        let records = ds.query_with_index_filter(1, 26, &filter).unwrap();
+        assert_eq!(
+            records.iter().map(|(ts, _)| *ts).collect::<Vec<_>>(),
+            (1..=26).step_by(2).collect::<Vec<_>>()
+        );
+        assert_eq!(data_hooks::decompressions(), 2);
+        assert_eq!(cache_hooks::scan_fills(), 2);
+        assert_eq!(segment_hooks::find_or_open_segment_calls(), 2);
+        assert_eq!(data_hooks::block_header_reads(), 2);
+
+        cache_hooks::reset_hot_cache_probes();
+        data_hooks::reset_decompressions();
+        data_hooks::reset_block_header_reads();
+        segment_hooks::reset_find_or_open_segment_calls();
+
+        let lengths = ds.query_length_with_index_filter(1, 26, &filter).unwrap();
+        assert_eq!(
+            lengths.iter().map(|(ts, _)| *ts).collect::<Vec<_>>(),
+            (1..=26).step_by(2).collect::<Vec<_>>()
+        );
+        assert!(lengths.iter().all(|(_, len)| *len == 20_000));
+        assert_eq!(data_hooks::decompressions(), 2);
+        assert_eq!(cache_hooks::scan_fills(), 2);
+        assert_eq!(segment_hooks::find_or_open_segment_calls(), 2);
+        assert_eq!(data_hooks::block_header_reads(), 2);
+    }
+
+    fn record_field_pos(seg: &crate::segment::data::DataSegment, entry: &IndexEntry) -> usize {
+        seg.header_size as usize
+            + entry.block_offset as usize
+            + crate::block::BLOCK_HEADER_SIZE as usize
+            + entry.in_block_offset as usize * crate::block::RECORD_OFFSET_UNIT_BYTES
+    }
+
+    fn seal_open_segment_pending(ds: &mut DataSetInner) {
+        let seg = ds.segments.open_segments_mut().last().unwrap();
+        seg.seal_pending_block(6).unwrap();
+        seg.clear_pending();
+    }
+
+    #[test]
+    fn query_scan_scratch_malformed_record_matches_cold_errors() {
+        use crate::segment::data::test_hooks as data_hooks;
+        use crate::segment::test_hooks as segment_hooks;
+
+        let mut ds = make_cache_dataset("query_scan_scratch_malformed_parity");
+        ds.write(100, b"first").unwrap();
+        ds.write(200, b"second").unwrap();
+        let entries = ds.query_index_entries(100, 200).unwrap();
+        assert_eq!(entries.len(), 2);
+        {
+            let seg = ds.segments.open_segments_mut().last().unwrap();
+            let pos = record_field_pos(seg, &entries[1]);
+            seg.mmap.as_mut().unwrap()[pos..pos + 4].copy_from_slice(&0xFFFFu32.to_le_bytes());
+        }
+        seal_open_segment_pending(&mut ds);
+
+        let mut hot = HotBlockCache::new();
+        let mut scratch = ScanBlockCache::new();
+        assert_eq!(
+            ds.read_entry_with_hot_cache(&entries[0], &mut hot, Some(&mut scratch))
+                .unwrap(),
+            Some((100, b"first".to_vec()))
+        );
+
+        let cold_record_err = ds
+            .read_entry_with_hot_cache(&entries[1], &mut HotBlockCache::new(), None)
+            .unwrap_err();
+        let cold_len_err = ds
+            .read_entry_data_len_with_hot_cache(&entries[1], &mut HotBlockCache::new(), None)
+            .unwrap_err();
+
+        segment_hooks::reset_find_or_open_segment_calls();
+        data_hooks::reset_block_header_reads();
+        let scratch_record_err = ds
+            .read_entry_with_hot_cache(&entries[1], &mut hot, Some(&mut scratch))
+            .unwrap_err();
+        assert_eq!(
+            format!("{cold_record_err:?}"),
+            format!("{scratch_record_err:?}")
+        );
+        assert_eq!(segment_hooks::find_or_open_segment_calls(), 0);
+        assert_eq!(data_hooks::block_header_reads(), 0);
+
+        let scratch_len_err = ds
+            .read_entry_data_len_with_hot_cache(&entries[1], &mut hot, Some(&mut scratch))
+            .unwrap_err();
+        assert_eq!(format!("{cold_len_err:?}"), format!("{scratch_len_err:?}"));
+    }
+
+    #[test]
+    fn query_scan_scratch_timestamp_mismatch_matches_cold_errors() {
+        let mut ds = make_cache_dataset("query_scan_scratch_mismatch_parity");
+        ds.write(100, b"first").unwrap();
+        ds.write(200, b"second").unwrap();
+        let entries = ds.query_index_entries(100, 200).unwrap();
+        seal_open_segment_pending(&mut ds);
+
+        let mut hot = HotBlockCache::new();
+        let mut scratch = ScanBlockCache::new();
+        ds.read_entry_with_hot_cache(&entries[0], &mut hot, Some(&mut scratch))
+            .unwrap();
+
+        let mut mismatched = entries[1];
+        mismatched.timestamp += 1;
+        let cold_record_err = ds
+            .read_entry_with_hot_cache(&mismatched, &mut HotBlockCache::new(), None)
+            .unwrap_err();
+        let cold_len_err = ds
+            .read_entry_data_len_with_hot_cache(&mismatched, &mut HotBlockCache::new(), None)
+            .unwrap_err();
+        let scratch_record_err = ds
+            .read_entry_with_hot_cache(&mismatched, &mut hot, Some(&mut scratch))
+            .unwrap_err();
+        let scratch_len_err = ds
+            .read_entry_data_len_with_hot_cache(&mismatched, &mut hot, Some(&mut scratch))
+            .unwrap_err();
+
+        assert_eq!(
+            format!("{cold_record_err:?}"),
+            format!("{scratch_record_err:?}")
+        );
+        assert_eq!(format!("{cold_len_err:?}"), format!("{scratch_len_err:?}"));
+    }
+
+    #[test]
+    fn query_scan_scratch_over_cap_record_matches_cold_errors() {
+        let mut ds = make_cache_dataset("query_scan_scratch_over_cap_parity");
+        ds.write(100, b"first").unwrap();
+        ds.write(200, b"second").unwrap();
+        let entries = ds.query_index_entries(100, 200).unwrap();
+        {
+            let seg = ds.segments.open_segments_mut().last().unwrap();
+            let pos = record_field_pos(seg, &entries[1]);
+            let over_cap = u32::try_from(MAX_RECORD_DATA_SIZE).unwrap() + 1;
+            seg.mmap.as_mut().unwrap()[pos..pos + 4].copy_from_slice(&over_cap.to_le_bytes());
+        }
+        seal_open_segment_pending(&mut ds);
+
+        let mut hot = HotBlockCache::new();
+        let mut scratch = ScanBlockCache::new();
+        ds.read_entry_with_hot_cache(&entries[0], &mut hot, Some(&mut scratch))
+            .unwrap();
+
+        let cold_record_err = ds
+            .read_entry_with_hot_cache(&entries[1], &mut HotBlockCache::new(), None)
+            .unwrap_err();
+        let cold_len_err = ds
+            .read_entry_data_len_with_hot_cache(&entries[1], &mut HotBlockCache::new(), None)
+            .unwrap_err();
+        let scratch_record_err = ds
+            .read_entry_with_hot_cache(&entries[1], &mut hot, Some(&mut scratch))
+            .unwrap_err();
+        let scratch_len_err = ds
+            .read_entry_data_len_with_hot_cache(&entries[1], &mut hot, Some(&mut scratch))
+            .unwrap_err();
+
+        assert_eq!(
+            format!("{cold_record_err:?}"),
+            format!("{scratch_record_err:?}")
+        );
+        assert_eq!(format!("{cold_len_err:?}"), format!("{scratch_len_err:?}"));
+        assert!(format!("{cold_record_err:?}").contains("4MiB"));
     }
 
     fn attach_cache(ds: &mut DataSetInner, cache: Arc<BlockCache>) {

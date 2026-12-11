@@ -31,6 +31,7 @@ pub(crate) mod test_hooks {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static DECOMPRESSIONS: AtomicUsize = AtomicUsize::new(0);
+    static BLOCK_HEADER_READS: AtomicUsize = AtomicUsize::new(0);
 
     pub(crate) fn reset_decompressions() {
         DECOMPRESSIONS.store(0, Ordering::SeqCst);
@@ -42,6 +43,18 @@ pub(crate) mod test_hooks {
 
     pub(super) fn record_decompression() {
         DECOMPRESSIONS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn reset_block_header_reads() {
+        BLOCK_HEADER_READS.store(0, Ordering::SeqCst);
+    }
+
+    pub(crate) fn block_header_reads() -> usize {
+        BLOCK_HEADER_READS.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn record_block_header_read() {
+        BLOCK_HEADER_READS.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -884,11 +897,15 @@ impl DataSegment {
         Ok((block_pos - self.header_size, 0))
     }
 
+    /// Validate a pending tail record for in-place growth.
+    ///
+    /// Returns `(block_abs_start, header, record_pos, old_data_len, old_span)`
+    /// so callers can reuse the already-validated physical span.
     fn validate_mutable_tail_record(
         &self,
         block_rel_offset: u64,
         in_block_offset: u16,
-    ) -> Result<(usize, BlockHeader, usize, usize)> {
+    ) -> Result<(usize, BlockHeader, usize, usize, usize)> {
         let mmap = self
             .mmap
             .as_ref()
@@ -940,7 +957,7 @@ impl DataSegment {
                 "append: target record is not the last in block".into(),
             ));
         }
-        Ok((block_abs_start, hdr, record_pos, old_data_len))
+        Ok((block_abs_start, hdr, record_pos, old_data_len, old_span))
     }
 
     pub(crate) fn append_to_last_record(
@@ -949,7 +966,7 @@ impl DataSegment {
         in_block_offset: u16,
         append_data: &[u8],
     ) -> Result<u32> {
-        let (block_abs_start, hdr, record_pos, old_data_len) =
+        let (block_abs_start, hdr, record_pos, old_data_len, old_span) =
             self.validate_mutable_tail_record(block_rel_offset, in_block_offset)?;
         let final_data_len = old_data_len
             .checked_add(append_data.len())
@@ -960,7 +977,6 @@ impl DataSegment {
                 "append: final record exceeds pending block capacity".into(),
             ));
         }
-        let old_span = record_stored_span(old_data_len)?;
         // Physical growth is the span difference: appended bytes may be partly
         // absorbed by the old record's zero padding.
         let delta_bytes = final_span - old_span;
@@ -1158,19 +1174,14 @@ impl DataSegment {
                 .saturating_sub((-logical_delta) as u64);
         }
 
-        // 8. Update pending_wrote_position if this block is the pending block
-        let is_pending = self.pending_block_offset == Some(block_rel_offset);
-        if is_pending {
-            if delta >= 0 {
-                self.pending_wrote_position += delta as u64;
-            } else {
-                self.pending_wrote_position =
-                    self.pending_wrote_position.saturating_sub((-delta) as u64);
-            }
-            self.update_file_header_for_pending(block_rel_offset)?;
+        // 8. Step 2 already guaranteed this is the pending block.
+        if delta >= 0 {
+            self.pending_wrote_position += delta as u64;
         } else {
-            self.update_file_wrote_position()?;
+            self.pending_wrote_position =
+                self.pending_wrote_position.saturating_sub((-delta) as u64);
         }
+        self.update_file_header_for_pending(block_rel_offset)?;
 
         Ok(())
     }
@@ -1273,6 +1284,8 @@ fn read_block_payload<'a>(
     block_offset: u64,
     data_wrote_position: u64,
 ) -> Result<BlockPayload<'a>> {
+    #[cfg(test)]
+    test_hooks::record_block_header_read();
     if block_offset >= data_wrote_position {
         return Err(TmslError::InvalidData(format!(
             "block offset {} outside segment data [0, {})",
@@ -1958,6 +1971,198 @@ mod tests {
             .expect_err("correction resize must not move following record bytes");
 
         assert!(err.to_string().contains("not the last in block"));
+    }
+
+    #[test]
+    fn test_append_to_last_record_same_span_keeps_physical_positions() {
+        let (mut seg, _path) = make_segment("append_same_span");
+        // data_len 5 -> logical 17 bytes, stored span align4(17) = 20 (3 pad).
+        let (block_off, in_block_off) = seg.append_record(1_000, b"hello", 6).unwrap();
+        let wrote_position_before = seg.data_wrote_position;
+        let total_before = seg.total_uncompressed_size;
+
+        // 3 appended bytes fill the existing padding: logical 20 -> span 20.
+        let old_data_len = seg
+            .append_to_last_record(block_off, in_block_off, b"xyz")
+            .unwrap();
+        assert_eq!(old_data_len, 5);
+        assert_eq!(
+            seg.data_wrote_position, wrote_position_before,
+            "same-span append must not grow the physical data position"
+        );
+        assert_eq!(seg.pending_wrote_position, 20);
+        assert_eq!(seg.total_uncompressed_size, total_before + 3);
+        assert_eq!(seg.record_count, 1);
+        assert_eq!(seg.pending_record_count, 1);
+
+        let mmap = seg.mmap.as_ref().unwrap();
+        let hdr = BlockHeader::read_from(mmap, (seg.header_size + block_off) as usize);
+        assert_eq!(hdr.payload_size, 20);
+        assert_eq!(hdr.uncompressed_size, 20);
+        assert_eq!(hdr.record_count, 1);
+        assert_eq!(hdr.flags, 0);
+
+        let entry = ReadIndexEntry {
+            timestamp: 1_000,
+            block_offset: block_off,
+            in_block_offset: in_block_off,
+        };
+        let (ts, data) = seg.read_at_index(1, &entry, None).unwrap();
+        assert_eq!(ts, 1_000);
+        assert_eq!(data, b"helloxyz");
+    }
+
+    #[test]
+    fn test_append_to_last_record_crosses_four_byte_alignment() {
+        let (mut seg, _path) = make_segment("append_cross_alignment");
+        // data_len 5 -> span 20 (logical 17, 3 pad).
+        let (block_off, in_block_off) = seg.append_record(2_000, b"hello", 6).unwrap();
+        let wrote_position_before = seg.data_wrote_position;
+
+        // 5 appended bytes -> logical 22 -> span 24. The physical span grows by
+        // 4 while 3 of the appended bytes are absorbed by the old padding.
+        let old_data_len = seg
+            .append_to_last_record(block_off, in_block_off, b"world")
+            .unwrap();
+        assert_eq!(old_data_len, 5);
+        assert_eq!(seg.data_wrote_position, wrote_position_before + 4);
+        assert_eq!(seg.pending_wrote_position, 24);
+        assert_eq!(seg.total_uncompressed_size, 12 + 10);
+
+        let mmap = seg.mmap.as_ref().unwrap();
+        let block_abs_start = (seg.header_size + block_off) as usize;
+        let record_pos = block_abs_start + crate::block::BLOCK_HEADER_SIZE as usize;
+        assert_eq!(
+            u32::from_le_bytes(mmap[record_pos..record_pos + 4].try_into().unwrap()),
+            10,
+            "record data_len must reflect the combined length"
+        );
+        assert_eq!(
+            &mmap[record_pos + 12 + 10..record_pos + 24],
+            &[0, 0],
+            "trailing alignment padding must stay zero-filled"
+        );
+
+        let hdr = BlockHeader::read_from(mmap, block_abs_start);
+        assert_eq!(hdr.payload_size, 24);
+        assert_eq!(hdr.uncompressed_size, 24);
+
+        let entry = ReadIndexEntry {
+            timestamp: 2_000,
+            block_offset: block_off,
+            in_block_offset: in_block_off,
+        };
+        let (ts, data) = seg.read_at_index(1, &entry, None).unwrap();
+        assert_eq!(ts, 2_000);
+        assert_eq!(data, b"helloworld");
+    }
+
+    #[test]
+    fn test_overwrite_in_last_block_rejects_sealed_block_and_preserves_state() {
+        let (mut seg, _path) = make_segment("overwrite_sealed");
+        let (block_off, in_block_off) = seg.append_record(3_000, b"hello", 6).unwrap();
+        // Seal without clearing pending so the block stays the tail target and
+        // the sealed/compressed check (not the pending check) rejects.
+        seg.seal_pending_block(6).unwrap();
+        assert_eq!(
+            block_flags(&seg, block_off),
+            BLOCK_FLAG_SEALED | BLOCK_FLAG_COMPRESSED
+        );
+
+        let flags_before = block_flags(&seg, block_off);
+        let wrote_before = seg.data_wrote_position;
+        let pending_before = seg.pending_wrote_position;
+        let total_before = seg.total_uncompressed_size;
+        let record_count_before = seg.record_count;
+
+        let err = seg
+            .overwrite_in_last_block(block_off, in_block_off, b"replacement")
+            .expect_err("sealed blocks must reject in-place correction");
+        assert!(
+            err.to_string().contains("sealed or compressed"),
+            "got {err:?}"
+        );
+
+        // Rejection leaves the sealed block and both counter sets untouched so
+        // the dataset layer can fall back to an out-of-order append.
+        assert_eq!(block_flags(&seg, block_off), flags_before);
+        assert_eq!(seg.data_wrote_position, wrote_before);
+        assert_eq!(seg.pending_wrote_position, pending_before);
+        assert_eq!(seg.total_uncompressed_size, total_before);
+        assert_eq!(seg.record_count, record_count_before);
+
+        let entry = ReadIndexEntry {
+            timestamp: 3_000,
+            block_offset: block_off,
+            in_block_offset: in_block_off,
+        };
+        let (ts, data) = seg.read_at_index(1, &entry, None).unwrap();
+        assert_eq!(ts, 3_000);
+        assert_eq!(
+            data, b"hello",
+            "old record must remain readable after rejection"
+        );
+    }
+
+    #[test]
+    fn test_append_to_last_record_persists_pending_and_core_state_across_reopen() {
+        let (mut seg, path) = make_segment("append_reopen_state");
+        // data_len 5 -> span 20; +6 bytes -> logical 23 -> span 24 (4-byte growth).
+        let (block_off, in_block_off) = seg.append_record(4_000, b"hello", 6).unwrap();
+        seg.append_to_last_record(block_off, in_block_off, b" world")
+            .unwrap();
+
+        let expected = DataFileMetadata::read_from(seg.mmap.as_ref().unwrap()).unwrap();
+        assert_eq!(expected.pending_block_offset, block_off);
+        assert_eq!(expected.pending_wrote_position, 24);
+        assert_eq!(expected.pending_record_count, 1);
+        assert_eq!(expected.min_timestamp, 4_000);
+        assert_eq!(expected.max_timestamp, 4_000);
+        assert_eq!(
+            expected.wrote_position,
+            seg.header_size + seg.data_wrote_position
+        );
+        assert_eq!(expected.record_count, 1);
+        assert_eq!(expected.total_uncompressed_size, 12 + 11);
+
+        seg.idle_close(6).unwrap();
+        let reopened = DataSegment::open(&path, 0, 1024 * 1024).unwrap();
+
+        let restored = DataFileMetadata::read_from(reopened.mmap.as_ref().unwrap()).unwrap();
+        assert_eq!(restored.pending_block_offset, expected.pending_block_offset);
+        assert_eq!(
+            restored.pending_wrote_position,
+            expected.pending_wrote_position
+        );
+        assert_eq!(restored.pending_record_count, expected.pending_record_count);
+        assert_eq!(restored.min_timestamp, expected.min_timestamp);
+        assert_eq!(restored.max_timestamp, expected.max_timestamp);
+        assert_eq!(restored.wrote_position, expected.wrote_position);
+        assert_eq!(restored.record_count, expected.record_count);
+        assert_eq!(
+            restored.total_uncompressed_size,
+            expected.total_uncompressed_size
+        );
+
+        assert_eq!(reopened.pending_block_offset, Some(block_off));
+        assert_eq!(reopened.pending_wrote_position, 24);
+        assert_eq!(reopened.data_wrote_position, seg.data_wrote_position);
+
+        let mmap = reopened.mmap.as_ref().unwrap();
+        let hdr = BlockHeader::read_from(mmap, (reopened.header_size + block_off) as usize);
+        assert_eq!(hdr.flags, 0);
+        assert_eq!(hdr.payload_size, 24);
+        assert_eq!(hdr.uncompressed_size, 24);
+        assert_eq!(hdr.record_count, 1);
+
+        let entry = ReadIndexEntry {
+            timestamp: 4_000,
+            block_offset: block_off,
+            in_block_offset: in_block_off,
+        };
+        let (ts, data) = reopened.read_at_index(1, &entry, None).unwrap();
+        assert_eq!(ts, 4_000);
+        assert_eq!(data, b"hello world");
     }
 
     #[test]

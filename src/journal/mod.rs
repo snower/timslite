@@ -269,11 +269,18 @@ impl JournalManager {
                 "read-only journal cannot append records".into(),
             )),
             JournalManager::Enabled { log, queue, .. } => {
-                let payload = record.encode()?;
-                let sequence = log
-                    .lock()
-                    .map_err(|_| TmslError::InvalidData("journal log mutex poisoned".into()))?
-                    .append(&payload)?;
+                let mut stack_buf = [0u8; record::JOURNAL_FIXED_RECORD_MAX_LEN];
+                let sequence = if record.is_fixed_layout() {
+                    let payload = record.encode_fixed(&mut stack_buf)?;
+                    log.lock()
+                        .map_err(|_| TmslError::InvalidData("journal log mutex poisoned".into()))?
+                        .append(payload)?
+                } else {
+                    let payload = record.encode()?;
+                    log.lock()
+                        .map_err(|_| TmslError::InvalidData("journal log mutex poisoned".into()))?
+                        .append(&payload)?
+                };
                 if let Some(q) = queue
                     .lock()
                     .map_err(|_| TmslError::InvalidData("journal queue mutex poisoned".into()))?
@@ -566,6 +573,43 @@ mod tests {
         // Re-read after flush
         let records = mgr.query(1, 5).unwrap();
         assert_eq!(records.len(), 5);
+
+        mgr.close().unwrap();
+    }
+
+    #[test]
+    fn test_journal_manager_sequence_and_notification() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let dir = journal_temp_dir("sequence_notify");
+        let mgr = JournalManager::open_or_create(&dir, &journal_config(), None).unwrap();
+        let queue = mgr.open_queue().unwrap();
+        let consumer = queue.open_consumer("group1").unwrap();
+
+        let notified = Arc::new(AtomicUsize::new(0));
+        let notified_slot = Arc::clone(&notified);
+        consumer
+            .poll_callback(Some(Arc::new(move || {
+                notified_slot.fetch_add(1, Ordering::SeqCst);
+            })))
+            .unwrap();
+
+        let entry = IndexEntry::new(7, 100, 0);
+        assert_eq!(mgr.append_data_write(5, entry).unwrap(), Some(1));
+        assert_eq!(mgr.append_data_delete(5, entry).unwrap(), Some(2));
+        assert_eq!(mgr.append_data_append(5, entry, 3, 9).unwrap(), Some(3));
+        assert_eq!(notified.load(Ordering::SeqCst), 3);
+
+        for expected in 1..=3 {
+            let (sequence, payload) = consumer.poll(Duration::from_millis(100)).unwrap().unwrap();
+            assert_eq!(sequence, expected);
+            assert_eq!(
+                JournalRecord::decode(&payload).unwrap().dataset_identifier,
+                5
+            );
+        }
 
         mgr.close().unwrap();
     }

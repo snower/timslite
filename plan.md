@@ -93,6 +93,8 @@ DataSet 读写热路径专项的实现与验证见 [实施 checklist](docs/plan/
 
 后续 DataSet 读写热路径优化见[验证记录](docs/plan/dataset-read-write-hot-path.md)。
 
+DataSet 扫描与写入复用见[验证记录](docs/plan/dataset-scan-and-write-reuse.md)。
+
 本轮跨模块修复与性能验证已完成，见 [实施 checklist](docs/plan/storage-hardening-performance.md) 与 [验收及性能对照](docs/review/storage-hardening-performance.md)：队列锁序与领取原子性、flush 失败重试、分段扩容、损坏读取/有界解压、raw 读取拷贝、缓存及查询热点优化。压缩缓存完整 read 路径仍有性能退化，后续需 profile。改动保留供审核，不自动提交。
 
 > 已完成 Phase 的任务详情已合并到对应 `docs/plan/phase-XX-*.md` 文件, 如需查看请参考各 Phase 文档。

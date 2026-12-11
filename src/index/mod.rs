@@ -703,8 +703,59 @@ impl TimeIndex {
         if start > end {
             return Ok(());
         }
+        if self.index_continuous {
+            // Keep the first-slot base initialization/validation before any
+            // write, then reuse the located segment only when the whole range
+            // is provably inside one grid segment.
+            self.ensure_base_timestamp(start)?;
+            let capacity = self.segment_capacity()?;
+            if let Ok(capacity) = i64::try_from(capacity) {
+                let segment_start = self.segment_start_for(start)?;
+                let segment_end = segment_start.saturating_add(capacity - 1);
+                if end <= segment_end {
+                    return self.push_filler_range_same_segment(
+                        segment_start,
+                        start,
+                        end,
+                        base_block_offset,
+                    );
+                }
+            }
+        }
         for ts in start..=end {
             self.add_filler_entry(ts, base_block_offset)?;
+        }
+        Ok(())
+    }
+
+    /// Fill a range that is proven to live inside one continuous grid segment.
+    ///
+    /// The segment is located once, but every slot still keeps its own
+    /// wrote-position check, expansion attempt and published write.
+    fn push_filler_range_same_segment(
+        &mut self,
+        segment_start: i64,
+        start: i64,
+        end: i64,
+        base_block_offset: u64,
+    ) -> Result<()> {
+        let first_entry_index = (start - segment_start) as usize;
+        let seg = self.get_or_create_segment_by_start(segment_start, base_block_offset)?;
+        for (ts, expected_entry_index) in (start..=end).zip(first_entry_index..) {
+            if seg.wrote_count != expected_entry_index {
+                return Err(TmslError::InvalidData(format!(
+                    "continuous index append expected entry_index {}, got wrote_count {}",
+                    expected_entry_index, seg.wrote_count
+                )));
+            }
+            let entry = IndexEntry::new(ts, BLOCK_OFFSET_FILLER, IN_BLOCK_OFFSET_FILLER);
+            Self::append_with_expansion(seg, &entry, None).map_err(|e| match e {
+                TmslError::SegmentFull => TmslError::InvalidData(format!(
+                    "continuous index segment {} is full before timestamp {}",
+                    segment_start, ts
+                )),
+                other => other,
+            })?;
         }
         Ok(())
     }
@@ -1321,10 +1372,24 @@ impl TimeIndex {
     }
 
     fn preflight_against_base(&self, entry: &IndexEntry, base_block_offset: u64) -> Result<()> {
+        Self::preflight_against_base_parts(
+            entry,
+            base_block_offset,
+            self.entry_stride,
+            self.index_data_size,
+        )
+    }
+
+    fn preflight_against_base_parts(
+        entry: &IndexEntry,
+        base_block_offset: u64,
+        entry_stride: usize,
+        index_data_size: u32,
+    ) -> Result<()> {
         if entry.is_filler() {
             return Ok(());
         }
-        entry.validate_slot_prefix(base_block_offset, self.entry_stride, self.index_data_size)
+        entry.validate_slot_prefix(base_block_offset, entry_stride, index_data_size)
     }
 
     fn segment_base_for_start(&self, segment_start: i64) -> Option<u64> {
@@ -1366,22 +1431,40 @@ impl TimeIndex {
 
         // Determine the exact base that will be used by the first append and
         // preflight before creating/syncing/publishing any segment state.
-        let preflight_base =
-            if let Some(latest_key) = self.index_segments.last_key_value().map(|(key, _)| *key) {
-                let forward_limit = self.forward_append_limit();
-                let base = {
-                    let latest = self.open_index_segment(latest_key)?;
-                    if latest.wrote_count >= forward_limit {
-                        creation_base_block_offset
-                    } else {
-                        latest.base_block_offset
-                    }
-                };
-                base
+        // An open tail with room is reused for the first append; the slow path
+        // below still owns rotation and retries.
+        let entry_stride = self.entry_stride;
+        let index_data_size = self.index_data_size;
+        if let Some(latest_key) = self.index_segments.last_key_value().map(|(key, _)| *key) {
+            let forward_limit = self.forward_append_limit();
+            let latest = self.open_index_segment(latest_key)?;
+            let has_room = latest.wrote_count < forward_limit;
+            let preflight_base = if has_room {
+                latest.base_block_offset
             } else {
                 creation_base_block_offset
             };
-        self.preflight_against_base(entry, preflight_base)?;
+            Self::preflight_against_base_parts(
+                entry,
+                preflight_base,
+                entry_stride,
+                index_data_size,
+            )?;
+            if has_room {
+                match Self::append_with_expansion(latest, entry, index_data) {
+                    Ok(()) => return Ok(()),
+                    Err(TmslError::SegmentFull) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        } else {
+            Self::preflight_against_base_parts(
+                entry,
+                creation_base_block_offset,
+                entry_stride,
+                index_data_size,
+            )?;
+        }
 
         loop {
             let seg = self.get_or_create_segment_for_ts_with_sink(
@@ -2678,6 +2761,171 @@ mod tests {
     }
 
     #[test]
+    fn test_noncontinuous_append_reuses_open_available_segment_lookup() {
+        let sub = fresh_subdir("noncontinuous_append_reuse_open_segment");
+        let size = segment_capacity_size(8);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        idx.add_entry(100, 1_000, 0).unwrap();
+
+        // The open, non-full tail is the append target; preparation for
+        // preflight and the append itself must share that one segment lookup.
+        idx.cursor_lookups = 0;
+        idx.add_entry(101, 1_010, 4).unwrap();
+        assert_eq!(
+            idx.cursor_lookups, 1,
+            "open non-full sparse tail must be located once for preflight and append"
+        );
+        assert_eq!(idx.total_len(), 1);
+        assert_eq!(segment_wrote_count(&idx, 100), 2);
+        assert_eq!(
+            idx.find_entry(101).unwrap(),
+            Some(IndexEntry::new(101, 1_010, 4))
+        );
+    }
+
+    #[test]
+    fn test_noncontinuous_append_empty_table_skips_tail_lookup() {
+        let sub = fresh_subdir("noncontinuous_append_empty_table");
+        let size = segment_capacity_size(8);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+
+        // No tail exists yet, so preflight uses the creation base and the
+        // first segment is created without opening an existing segment.
+        idx.cursor_lookups = 0;
+        idx.add_entry(100, 1_000, 0).unwrap();
+        assert_eq!(idx.cursor_lookups, 0);
+        assert_eq!(idx.total_len(), 1);
+        assert_eq!(segment_wrote_count(&idx, 100), 1);
+    }
+
+    #[test]
+    fn test_noncontinuous_append_lazy_reopen_uses_one_lookup() {
+        let sub = fresh_subdir("noncontinuous_append_lazy_reopen");
+        let size = segment_capacity_size(8);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        idx.add_entry(100, 1_000, 0).unwrap();
+        idx.add_entry(101, 1_010, 0).unwrap();
+        idx.sync_all().unwrap();
+        idx.idle_close_all().unwrap();
+        assert_eq!(idx.open_len(), 0);
+
+        idx.cursor_lookups = 0;
+        idx.add_entry(102, 1_020, 0).unwrap();
+        assert_eq!(
+            idx.cursor_lookups, 1,
+            "lazy reopen of an open non-full sparse tail must happen once"
+        );
+        assert_eq!(idx.open_len(), 1);
+        assert_eq!(segment_wrote_count(&idx, 100), 3);
+    }
+
+    #[test]
+    fn test_noncontinuous_append_expands_reused_open_segment() {
+        let sub = fresh_subdir("noncontinuous_append_expand_reused_segment");
+        let max = segment_capacity_size(8);
+        let initial = segment_capacity_size(4);
+        let mut idx = TimeIndex::new(&sub, max, initial, false, 0).unwrap();
+        for ts in 100..104 {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+        assert_eq!(segment_entries_capacity(&idx, 100), 4);
+        assert_eq!(segment_wrote_count(&idx, 100), 4);
+
+        // The reused segment is below the forward limit and expands in place
+        // inside the normal append retry, without a second segment lookup.
+        idx.cursor_lookups = 0;
+        idx.add_entry(104, 1_040, 0).unwrap();
+        assert_eq!(idx.cursor_lookups, 1);
+        assert_eq!(idx.total_len(), 1);
+        assert_eq!(segment_entries_capacity(&idx, 100), 8);
+        assert_eq!(segment_wrote_count(&idx, 100), 5);
+    }
+
+    #[test]
+    fn test_noncontinuous_append_reserved_boundary_rotates_after_reuse() {
+        let sub = fresh_subdir("noncontinuous_append_reserved_boundary");
+        let size = segment_capacity_size(8);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        idx.set_index_reserved_size(2 * INDEX_ENTRY_SIZE as u64);
+        assert_eq!(idx.forward_append_limit(), 6);
+
+        for ts in 100..105 {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+
+        // Last forward slot stays in the reused tail.
+        idx.cursor_lookups = 0;
+        idx.add_entry(105, 1_050, 0).unwrap();
+        assert_eq!(idx.cursor_lookups, 1);
+        assert_eq!(idx.total_len(), 1);
+        assert_eq!(segment_wrote_count(&idx, 100), 6);
+
+        // The reservation boundary is unchanged: the next append rotates,
+        // synchronizes the reserved tail, and creates a new segment.
+        idx.cursor_lookups = 0;
+        idx.add_entry(106, 1_060, 0).unwrap();
+        assert_eq!(idx.total_len(), 2);
+        assert_eq!(segment_wrote_count(&idx, 100), 6);
+        assert_eq!(segment_entries_capacity(&idx, 100), 8);
+        assert_eq!(segment_wrote_count(&idx, 106), 1);
+    }
+
+    #[test]
+    fn test_noncontinuous_append_preflight_failure_keeps_partial_state() {
+        let sub = fresh_subdir("noncontinuous_append_preflight_failure");
+        let size = segment_capacity_size(8);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        idx.add_entry(100, 1_000, 0).unwrap();
+
+        // A below-base offset fails preflight before the reused segment is
+        // mutated; the error and written state match the old path.
+        let err = idx.add_entry(101, 1, 0).unwrap_err();
+        assert!(matches!(err, TmslError::InvalidData(_)), "err: {err}");
+        assert_eq!(idx.total_len(), 1);
+        assert_eq!(segment_wrote_count(&idx, 100), 1);
+        assert!(idx.find_entry(101).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_noncontinuous_append_keeps_global_max_over_divergent_old_segment() {
+        let sub = fresh_subdir("noncontinuous_append_divergent_old_max");
+        let size = segment_capacity_size(8);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        idx.add_entry(200, 2_000, 0).unwrap();
+        idx.index_segments.insert(
+            100,
+            IndexSegmentEntryState::Closed(IndexSegmentMeta::new_with_timestamp_range(
+                sub.join("older_key_larger_range"),
+                100,
+                8,
+                2,
+                INDEX_HEADER_SIZE,
+                0,
+                0,
+                Some(100),
+                Some(500),
+            )),
+        );
+
+        // Rejection uses the whole-registry materialized maximum, not the
+        // newest segment key, and happens before any tail lookup or append.
+        idx.cursor_lookups = 0;
+        let err = idx.add_entry(400, 4_000, 0).unwrap_err();
+        assert!(
+            format!("{err}").contains("must be greater than latest 500"),
+            "err: {err}"
+        );
+        assert_eq!(idx.cursor_lookups, 0);
+        assert_eq!(idx.total_len(), 2);
+        assert_eq!(segment_wrote_count(&idx, 200), 1);
+
+        idx.add_entry(600, 6_000, 0).unwrap();
+        assert_eq!(idx.latest_materialized_timestamp(), Some(600));
+        assert_eq!(idx.total_len(), 2);
+        assert_eq!(segment_wrote_count(&idx, 200), 2);
+    }
+
+    #[test]
     fn test_continuous_find_entry_uses_computed_closed_segment() {
         let sub = fresh_subdir("continuous_direct_closed_lookup");
         let mut idx = TimeIndex::new(&sub, 200, 200, true, 0).unwrap();
@@ -3294,6 +3542,275 @@ mod tests {
         assert!(entries[1].is_filler());
         assert_eq!(entries[2].block_offset, 9_000);
         assert_eq!(entries[2].in_block_offset, 4);
+    }
+
+    #[test]
+    fn test_continuous_filler_range_empty_gap_is_noop() {
+        let sub = fresh_subdir("continuous_filler_range_empty_gap");
+        let size = segment_capacity_size(8);
+        let mut idx = TimeIndex::new(&sub, size, size, true, 0).unwrap();
+
+        // A reversed range publishes nothing and does not initialize the base.
+        idx.cursor_lookups = 0;
+        idx.push_filler_range(101, 100, 5_000).unwrap();
+        assert_eq!(idx.cursor_lookups, 0);
+        assert!(idx.index_segments.is_empty());
+        assert_eq!(idx.base_timestamp, None);
+
+        // A single-slot range still publishes exactly one filler.
+        idx.push_filler_range(100, 100, 5_000).unwrap();
+        assert_eq!(segment_wrote_count(&idx, 100), 1);
+        assert!(idx.find_entry(100).unwrap().unwrap().is_filler());
+    }
+
+    #[test]
+    fn test_continuous_filler_range_reuses_single_segment_location() {
+        let size = segment_capacity_size(8);
+
+        // Legacy per-slot fillers relocate the open segment for every slot.
+        let old_sub = fresh_subdir("continuous_filler_range_old_work");
+        let mut old = TimeIndex::new(&old_sub, size, size, true, 0).unwrap();
+        old.add_sparse_continuous_entry(None, 100, 4_000, 0)
+            .unwrap();
+        old.cursor_lookups = 0;
+        for ts in 101..=106 {
+            old.add_filler_entry(ts, 5_000).unwrap();
+        }
+        assert_eq!(
+            old.cursor_lookups, 6,
+            "legacy per-slot fillers must resolve the open segment once per slot"
+        );
+        assert_eq!(segment_wrote_count(&old, 100), 7);
+
+        // The single-segment range resolves the segment once for all slots.
+        let new_sub = fresh_subdir("continuous_filler_range_new_work");
+        let mut new = TimeIndex::new(&new_sub, size, size, true, 0).unwrap();
+        new.add_sparse_continuous_entry(None, 100, 4_000, 0)
+            .unwrap();
+        new.cursor_lookups = 0;
+        new.push_filler_range(101, 106, 5_000).unwrap();
+        assert_eq!(
+            new.cursor_lookups, 1,
+            "a single-segment filler range must locate its segment once"
+        );
+        assert_eq!(segment_wrote_count(&new, 100), 7);
+
+        // Published order and filler sentinels match the legacy loop.
+        let old_entries = old.query(100, 106).unwrap();
+        let new_entries = new.query(100, 106).unwrap();
+        assert_eq!(old_entries, new_entries);
+        let timestamps: Vec<i64> = new_entries.iter().map(|entry| entry.timestamp).collect();
+        assert_eq!(timestamps, (100..=106).collect::<Vec<_>>());
+        assert_eq!(new_entries[0], IndexEntry::new(100, 4_000, 0));
+        for ts in 101..=106 {
+            assert_eq!(
+                new.find_entry(ts).unwrap().unwrap(),
+                IndexEntry::new(ts, BLOCK_OFFSET_FILLER, IN_BLOCK_OFFSET_FILLER)
+            );
+        }
+
+        // Creating a filler-only segment also locates it once (zero lookups),
+        // and keeps the triggering real entry's block offset as its base.
+        let create_old_sub = fresh_subdir("continuous_filler_range_create_old");
+        let mut create_old = TimeIndex::new(&create_old_sub, size, size, true, 0).unwrap();
+        create_old.ensure_base_timestamp(200).unwrap();
+        create_old.cursor_lookups = 0;
+        for ts in 200..=204 {
+            create_old.add_filler_entry(ts, 6_000).unwrap();
+        }
+        assert_eq!(create_old.cursor_lookups, 4);
+
+        let create_new_sub = fresh_subdir("continuous_filler_range_create_new");
+        let mut create_new = TimeIndex::new(&create_new_sub, size, size, true, 0).unwrap();
+        create_new.ensure_base_timestamp(200).unwrap();
+        create_new.cursor_lookups = 0;
+        create_new.push_filler_range(200, 204, 6_000).unwrap();
+        assert_eq!(create_new.cursor_lookups, 0);
+        assert_eq!(
+            create_new.query(200, 204).unwrap(),
+            create_old.query(200, 204).unwrap()
+        );
+        match create_new.index_segments.get(&200).unwrap() {
+            IndexSegmentEntryState::Open(seg) => assert_eq!(seg.base_block_offset, 6_000),
+            IndexSegmentEntryState::Closed(_) => panic!("expected open filler segment"),
+        }
+    }
+
+    #[test]
+    fn test_continuous_filler_range_across_segment_boundary_falls_back() {
+        let sub = fresh_subdir("continuous_filler_range_cross_boundary");
+        let size = segment_capacity_size(5);
+        let mut idx = TimeIndex::new(&sub, size, size, true, 0).unwrap();
+        // Grid: [100, 104], [105, 109].
+        idx.add_sparse_continuous_entry(None, 100, 4_000, 0)
+            .unwrap();
+
+        idx.cursor_lookups = 0;
+        idx.push_filler_range(101, 107, 5_000).unwrap();
+        assert_eq!(segment_wrote_count(&idx, 100), 5);
+        assert_eq!(segment_wrote_count(&idx, 105), 3);
+        assert!(
+            idx.cursor_lookups > 1,
+            "a boundary-crossing range must keep the legacy per-slot loop"
+        );
+
+        let entries = idx.query(101, 107).unwrap();
+        let timestamps: Vec<i64> = entries.iter().map(|entry| entry.timestamp).collect();
+        assert_eq!(timestamps, vec![101, 102, 103, 104, 105, 106, 107]);
+        assert!(entries.iter().all(IndexEntry::is_filler));
+    }
+
+    #[test]
+    fn test_continuous_filler_range_expands_reused_segment() {
+        let sub = fresh_subdir("continuous_filler_range_expand");
+        let size = segment_capacity_size(8);
+        let initial = segment_capacity_size(4);
+        let mut idx = TimeIndex::new(&sub, size, initial, true, 0).unwrap();
+        idx.add_sparse_continuous_entry(None, 100, 4_000, 0)
+            .unwrap();
+        assert_eq!(segment_entries_capacity(&idx, 100), 4);
+
+        // The range fills the rest of the grid segment and expands the reused
+        // open handle in place.
+        idx.cursor_lookups = 0;
+        idx.push_filler_range(101, 107, 5_000).unwrap();
+        assert_eq!(idx.cursor_lookups, 1);
+        assert_eq!(segment_entries_capacity(&idx, 100), 8);
+        assert_eq!(segment_wrote_count(&idx, 100), 8);
+
+        let entries = idx.query(101, 107).unwrap();
+        assert_eq!(entries.len(), 7);
+        assert!(entries.iter().all(IndexEntry::is_filler));
+    }
+
+    #[test]
+    fn test_continuous_filler_range_near_i64_max_boundary() {
+        let sub = fresh_subdir("continuous_filler_range_i64_max");
+        let capacity = 5usize;
+        let size = segment_capacity_size(capacity);
+        let mut idx = TimeIndex::new(&sub, size, size, true, 0).unwrap();
+        let base = i64::MAX - (capacity as i64 - 1);
+        idx.add_sparse_continuous_entry(None, base, 4_000, 0)
+            .unwrap();
+
+        idx.cursor_lookups = 0;
+        idx.push_filler_range(base + 1, i64::MAX, 5_000).unwrap();
+        assert_eq!(idx.cursor_lookups, 1);
+        assert_eq!(segment_wrote_count(&idx, base), capacity);
+
+        let entries = idx.query(base, i64::MAX).unwrap();
+        assert_eq!(entries.len(), capacity);
+        assert_eq!(entries.first().unwrap().timestamp, base);
+        assert_eq!(entries.last().unwrap().timestamp, i64::MAX);
+        assert!(entries[1..].iter().all(IndexEntry::is_filler));
+    }
+
+    #[test]
+    fn test_continuous_filler_range_near_i64_min_boundary() {
+        let sub = fresh_subdir("continuous_filler_range_i64_min");
+        let capacity = 5usize;
+        let size = segment_capacity_size(capacity);
+        let mut idx = TimeIndex::new(&sub, size, size, true, 0).unwrap();
+        idx.add_sparse_continuous_entry(None, i64::MIN, 4_000, 0)
+            .unwrap();
+
+        idx.cursor_lookups = 0;
+        idx.push_filler_range(i64::MIN + 1, i64::MIN + 4, 5_000)
+            .unwrap();
+        assert_eq!(idx.cursor_lookups, 1);
+        assert_eq!(segment_wrote_count(&idx, i64::MIN), capacity);
+
+        let entries = idx.query(i64::MIN, i64::MIN + 4).unwrap();
+        assert_eq!(entries.len(), capacity);
+        assert_eq!(entries.first().unwrap().timestamp, i64::MIN);
+        assert_eq!(entries.last().unwrap().timestamp, i64::MIN + 4);
+        assert!(entries[1..].iter().all(IndexEntry::is_filler));
+    }
+
+    #[test]
+    fn test_continuous_filler_range_partial_failure_keeps_published_prefix() {
+        // Clamp the physical max below the configured grid so a range that is
+        // still inside one logical segment runs out mid-way.
+        fn seeded(name: &str) -> TimeIndex {
+            let size = segment_capacity_size(8);
+            let initial = segment_capacity_size(4);
+            let mut idx = TimeIndex::new(&fresh_subdir(name), size, initial, true, 0).unwrap();
+            idx.add_sparse_continuous_entry(None, 100, 4_000, 0)
+                .unwrap();
+            let seg = idx.open_index_segment(100).unwrap();
+            seg.max_file_size = segment_capacity_size(4);
+            idx
+        }
+
+        let mut new = seeded("continuous_filler_partial_new");
+        new.cursor_lookups = 0;
+        let err = new.push_filler_range(101, 105, 5_000).unwrap_err();
+        assert!(matches!(err, TmslError::InvalidData(_)), "err: {err}");
+        assert!(
+            format!("{err}").contains("full before timestamp 104"),
+            "err: {err}"
+        );
+        assert_eq!(segment_wrote_count(&new, 100), 4);
+        let new_entries = new.query(100, 105).unwrap();
+        let timestamps: Vec<i64> = new_entries.iter().map(|entry| entry.timestamp).collect();
+        assert_eq!(timestamps, vec![100, 101, 102, 103]);
+        assert!(new_entries[1..].iter().all(IndexEntry::is_filler));
+        assert!(new.find_entry(104).unwrap().is_none());
+
+        // The legacy per-slot loop leaves the same published prefix and error.
+        let mut old = seeded("continuous_filler_partial_old");
+        old.cursor_lookups = 0;
+        let mut old_err = None;
+        for ts in 101..=105 {
+            if let Err(error) = old.add_filler_entry(ts, 5_000) {
+                old_err = Some(error);
+                break;
+            }
+        }
+        let old_err = old_err.expect("legacy per-slot fillers must fail at the clamped max");
+        assert_eq!(format!("{old_err}"), format!("{err}"));
+        assert_eq!(
+            segment_wrote_count(&old, 100),
+            segment_wrote_count(&new, 100)
+        );
+        assert_eq!(old.query(100, 105).unwrap(), new_entries);
+    }
+
+    #[test]
+    fn test_continuous_filler_cross_segment_write_keeps_archive_order() {
+        let sub = fresh_subdir("continuous_filler_cross_segment_order");
+        let size = segment_capacity_size(5);
+        let mut idx = TimeIndex::new(&sub, size, size, true, 0).unwrap();
+        idx.add_sparse_continuous_entry(None, 100, 4_000, 0)
+            .unwrap();
+
+        // Fill the previous grid tail, then the target prefix, then publish the
+        // real entry. The previous edge is archived before the new segment.
+        idx.add_sparse_continuous_entry(Some(100), 112, 9_000, 4)
+            .unwrap();
+
+        assert_eq!(idx.segment_start_for(112).unwrap(), 110);
+        assert_eq!(segment_wrote_count(&idx, 100), 5);
+        assert_eq!(segment_wrote_count(&idx, 110), 3);
+        match idx.index_segments.get(&100).unwrap() {
+            IndexSegmentEntryState::Open(seg) => assert!(seg.is_flushed),
+            IndexSegmentEntryState::Closed(_) => panic!("expected open previous edge"),
+        }
+        match idx.index_segments.get(&110).unwrap() {
+            IndexSegmentEntryState::Open(seg) => assert!(!seg.is_flushed),
+            IndexSegmentEntryState::Closed(_) => panic!("expected open target segment"),
+        }
+        assert_eq!(
+            idx.index_segments.keys().copied().collect::<Vec<_>>(),
+            vec![100, 110]
+        );
+
+        // The middle grid segment stays a logical hole (no file, no fillers).
+        let entries = idx.query(100, 112).unwrap();
+        let timestamps: Vec<i64> = entries.iter().map(|entry| entry.timestamp).collect();
+        assert_eq!(timestamps, vec![100, 101, 102, 103, 104, 110, 111, 112]);
+        assert!(entries[1..7].iter().all(IndexEntry::is_filler));
+        assert_eq!(entries[7], IndexEntry::new(112, 9_000, 4));
     }
 
     #[test]
