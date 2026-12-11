@@ -2425,6 +2425,44 @@ impl DataSetInner {
         )
     }
 
+    fn project_entry_record(
+        segments: &mut DataSegmentSet,
+        runtime_context: &DataSetRuntimeContext,
+        identifier: u64,
+        entry: &IndexEntry,
+        hot_block: &mut HotBlockCache,
+        scratch: &mut ScanBlockCache,
+    ) -> Result<Option<(i64, Vec<u8>)>> {
+        if entry.block_offset == BLOCK_OFFSET_FILLER {
+            return Ok(None);
+        }
+        let key = segments.cache_key_for_absolute_offset(entry.block_offset);
+        if let Some(block_data) = hot_block.hit_data(
+            key.cache_scope_id,
+            key.segment_file_offset,
+            key.block_offset,
+        ) {
+            let record =
+                HotBlockCache::extract_record_from(block_data.as_slice(), entry.in_block_offset)?;
+            Self::ensure_entry_record_timestamp(entry, record.0)?;
+            return Ok(Some(record));
+        }
+        let cache = Self::scoped_block_cache_from(identifier, runtime_context);
+        let re = ReadIndexEntry {
+            timestamp: entry.timestamp,
+            block_offset: entry.block_offset,
+            in_block_offset: entry.in_block_offset,
+        };
+        let record = segments.read_at_index_with_hot_cache_after_probe(
+            &re,
+            cache.as_deref(),
+            hot_block,
+            Some(scratch),
+        )?;
+        Self::ensure_entry_record_timestamp(entry, record.0)?;
+        Ok(Some(record))
+    }
+
     /// Query records in the time range [start_ts, end_ts].
     /// Filler entries (sentinel block_offset) are skipped.
     pub fn query(&mut self, start_ts: i64, end_ts: i64) -> Result<Vec<(i64, Vec<u8>)>> {
@@ -2435,22 +2473,48 @@ impl DataSetInner {
         let mut result = Vec::new();
         let mut hot_block = HotBlockCache::new();
         let mut scratch = ScanBlockCache::new();
-        let mut cursor = None;
-        let mut next_ts = start_ts;
-        while let Some(entry) = self.next_query_entry(end_ts, &mut cursor, &mut next_ts)? {
-            if entry.block_offset == BLOCK_OFFSET_FILLER {
-                continue;
+        if start_ts == end_ts {
+            let mut cursor = None;
+            let mut next_ts = start_ts;
+            while let Some(entry) = self.next_query_entry(end_ts, &mut cursor, &mut next_ts)? {
+                if entry.block_offset == BLOCK_OFFSET_FILLER {
+                    continue;
+                }
+                if let Some(record) = self.try_read_entry_from_hot_cache(&entry, &hot_block)? {
+                    result.push(record);
+                    continue;
+                }
+                if let Some(record) =
+                    self.read_entry_with_hot_cache(&entry, &mut hot_block, Some(&mut scratch))?
+                {
+                    result.push(record);
+                }
             }
-            if let Some(record) = self.try_read_entry_from_hot_cache(&entry, &hot_block)? {
-                result.push(record);
-                continue;
-            }
-            if let Some(record) =
-                self.read_entry_with_hot_cache(&entry, &mut hot_block, Some(&mut scratch))?
-            {
-                result.push(record);
-            }
+            return Ok(result);
         }
+        let Self {
+            time_index,
+            segments,
+            last_used_at,
+            identifier,
+            runtime_context,
+            ..
+        } = self;
+        let identifier = *identifier;
+        time_index.for_each_visible_entry_in_range(start_ts, end_ts, |entry| {
+            if let Some(record) = Self::project_entry_record(
+                segments,
+                runtime_context,
+                identifier,
+                &entry,
+                &mut hot_block,
+                &mut scratch,
+            )? {
+                *last_used_at = Instant::now();
+                result.push(record);
+            }
+            Ok(())
+        })?;
         Ok(result)
     }
 
@@ -2470,23 +2534,56 @@ impl DataSetInner {
         let mut result = Vec::new();
         let mut hot_block = HotBlockCache::new();
         let mut scratch = ScanBlockCache::new();
-        let mut cursor = None;
-        let mut next_ts = start_ts;
-        while let Some(entry) =
-            self.next_filtered_query_entry(end_ts, &mut cursor, &mut next_ts, index_filter)?
-        {
-            #[cfg(test)]
-            crate::query::test_hooks::record_projection_attempt();
-            if let Some(record) = self.try_read_entry_from_hot_cache(&entry, &hot_block)? {
-                result.push(record);
-                continue;
-            }
-            if let Some(record) =
-                self.read_entry_with_hot_cache(&entry, &mut hot_block, Some(&mut scratch))?
+        if start_ts == end_ts {
+            let mut cursor = None;
+            let mut next_ts = start_ts;
+            while let Some(entry) =
+                self.next_filtered_query_entry(end_ts, &mut cursor, &mut next_ts, index_filter)?
             {
-                result.push(record);
+                #[cfg(test)]
+                crate::query::test_hooks::record_projection_attempt();
+                if let Some(record) = self.try_read_entry_from_hot_cache(&entry, &hot_block)? {
+                    result.push(record);
+                    continue;
+                }
+                if let Some(record) =
+                    self.read_entry_with_hot_cache(&entry, &mut hot_block, Some(&mut scratch))?
+                {
+                    result.push(record);
+                }
             }
+            return Ok(result);
         }
+        let Self {
+            time_index,
+            segments,
+            last_used_at,
+            identifier,
+            runtime_context,
+            ..
+        } = self;
+        let identifier = *identifier;
+        time_index.for_each_visible_filtered_entry_in_range(
+            start_ts,
+            end_ts,
+            index_filter,
+            |entry, _index_data| {
+                #[cfg(test)]
+                crate::query::test_hooks::record_projection_attempt();
+                if let Some(record) = Self::project_entry_record(
+                    segments,
+                    runtime_context,
+                    identifier,
+                    &entry,
+                    &mut hot_block,
+                    &mut scratch,
+                )? {
+                    *last_used_at = Instant::now();
+                    result.push(record);
+                }
+                Ok(())
+            },
+        )?;
         Ok(result)
     }
 
@@ -3490,6 +3587,87 @@ mod tests {
         assert_eq!(cache_hooks::scan_fills(), 2);
         assert_eq!(segment_hooks::find_or_open_segment_calls(), 2);
         assert_eq!(data_hooks::block_header_reads(), 2);
+    }
+
+    #[test]
+    fn query_records_locate_each_segment_once() {
+        let stride = crate::config::index_entry_stride(4).unwrap() as u64;
+        let index_segment_size = crate::header::INDEX_HEADER_SIZE + stride * 3;
+        let (_id, _dir, mut ds) =
+            create_with_index_layout("query_records_segment_lookup", 4, 0, index_segment_size, 0);
+        for ts in 100..=107 {
+            ds.write_with_index_data(ts, b"abcd", &10u32.to_le_bytes())
+                .unwrap();
+        }
+        assert_eq!(ds.time_index.index_segments.len(), 3);
+
+        ds.time_index.reset_cursor_lookups();
+        let records = ds.query(100, 107).unwrap();
+        assert_eq!(
+            records.iter().map(|(ts, _)| *ts).collect::<Vec<_>>(),
+            (100..=107).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            ds.time_index.cursor_lookups(),
+            3,
+            "query must locate each overlapping segment once"
+        );
+
+        ds.time_index.reset_cursor_lookups();
+        let short = ds.query(100, 102).unwrap();
+        assert_eq!(
+            short.iter().map(|(ts, _)| *ts).collect::<Vec<_>>(),
+            vec![100, 101, 102]
+        );
+        assert_eq!(
+            ds.time_index.cursor_lookups(),
+            1,
+            "a 3-record short query must not locate the segment per entry"
+        );
+
+        let filter = CompiledIndexFilter::compile(
+            &vec![("<I0".to_string(), crate::IndexFilterValue::U64(10))],
+            4,
+        )
+        .unwrap();
+        ds.time_index.reset_cursor_lookups();
+        let filtered = ds.query_with_index_filter(100, 107, &filter).unwrap();
+        assert_eq!(filtered.len(), 8);
+        assert_eq!(
+            ds.time_index.cursor_lookups(),
+            3,
+            "filtered query must locate each overlapping segment once"
+        );
+    }
+
+    #[test]
+    fn query_filtered_skips_non_matching_payload_projection() {
+        use crate::query::test_hooks as query_hooks;
+
+        let (_id, _dir, mut ds) =
+            create_with_index_data_size("query_filtered_projection_attempts", 4, 0);
+        for ts in 100..=105 {
+            let value = if ts % 2 == 0 { 10u32 } else { 20u32 };
+            ds.write_with_index_data(ts, b"payload", &value.to_le_bytes())
+                .unwrap();
+        }
+        let filter = CompiledIndexFilter::compile(
+            &vec![("<I0".to_string(), crate::IndexFilterValue::U64(10))],
+            4,
+        )
+        .unwrap();
+
+        query_hooks::reset_projection_attempts();
+        let records = ds.query_with_index_filter(99, 106, &filter).unwrap();
+        assert_eq!(
+            records.iter().map(|(ts, _)| *ts).collect::<Vec<_>>(),
+            vec![100, 102, 104]
+        );
+        assert_eq!(
+            query_hooks::projection_attempts(),
+            3,
+            "non-matching candidates must not reach payload projection"
+        );
     }
 
     fn record_field_pos(seg: &crate::segment::data::DataSegment, entry: &IndexEntry) -> usize {
@@ -7422,6 +7600,63 @@ mod tests {
         assert_eq!(ds.count_with_index_filter(200, 206, &filter).unwrap(), 2);
     }
 
+    fn query_cursor_reference(
+        ds: &mut DataSetInner,
+        start_ts: i64,
+        end_ts: i64,
+    ) -> Result<Vec<(i64, Vec<u8>)>> {
+        let (start_ts, end_ts) = ds.clamp_query_range(start_ts, end_ts)?;
+        let mut result = Vec::new();
+        let mut hot_block = HotBlockCache::new();
+        let mut scratch = ScanBlockCache::new();
+        let mut cursor = None;
+        let mut next_ts = start_ts;
+        while let Some(entry) = ds.next_query_entry(end_ts, &mut cursor, &mut next_ts)? {
+            if entry.block_offset == BLOCK_OFFSET_FILLER {
+                continue;
+            }
+            if let Some(record) = ds.try_read_entry_from_hot_cache(&entry, &hot_block)? {
+                result.push(record);
+                continue;
+            }
+            if let Some(record) =
+                ds.read_entry_with_hot_cache(&entry, &mut hot_block, Some(&mut scratch))?
+            {
+                result.push(record);
+            }
+        }
+        Ok(result)
+    }
+
+    fn query_cursor_reference_with_index_filter(
+        ds: &mut DataSetInner,
+        start_ts: i64,
+        end_ts: i64,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<Vec<(i64, Vec<u8>)>> {
+        index_filter.validate_size(ds.config.index_data_size)?;
+        let (start_ts, end_ts) = ds.clamp_query_range(start_ts, end_ts)?;
+        let mut result = Vec::new();
+        let mut hot_block = HotBlockCache::new();
+        let mut scratch = ScanBlockCache::new();
+        let mut cursor = None;
+        let mut next_ts = start_ts;
+        while let Some(entry) =
+            ds.next_filtered_query_entry(end_ts, &mut cursor, &mut next_ts, index_filter)?
+        {
+            if let Some(record) = ds.try_read_entry_from_hot_cache(&entry, &hot_block)? {
+                result.push(record);
+                continue;
+            }
+            if let Some(record) =
+                ds.read_entry_with_hot_cache(&entry, &mut hot_block, Some(&mut scratch))?
+            {
+                result.push(record);
+            }
+        }
+        Ok(result)
+    }
+
     fn query_length_cursor_reference(
         ds: &mut DataSetInner,
         start_ts: i64,
@@ -7612,6 +7847,169 @@ mod tests {
     }
 
     #[test]
+    fn query_matches_cursor_reference_across_segments() {
+        let stride = crate::config::index_entry_stride(4).unwrap() as u64;
+        let index_segment_size = crate::header::INDEX_HEADER_SIZE + stride * 4;
+        let (_id, _dir, mut ds) = create_with_index_layout(
+            "query_record_reference_segments",
+            4,
+            0,
+            index_segment_size,
+            0,
+        );
+        for (ts, len) in [(100, 1usize), (101, 2), (102, 3), (103, 4), (105, 5)] {
+            let payload = vec![0x5A; len];
+            let value = if ts % 2 == 0 { 10u32 } else { 20u32 };
+            ds.write_with_index_data(ts, &payload, &value.to_le_bytes())
+                .unwrap();
+        }
+        ds.delete(102).unwrap();
+        assert!(
+            ds.time_index.index_segments.len() > 1,
+            "small index segments must roll over"
+        );
+
+        let filter = CompiledIndexFilter::compile(
+            &vec![("<I0".to_string(), crate::IndexFilterValue::U64(10))],
+            4,
+        )
+        .unwrap();
+        for (start, end) in [
+            (0, 200),
+            (100, 105),
+            (101, 104),
+            (102, 102),
+            (103, 105),
+            (99, 100),
+            (105, 105),
+            (104, 104),
+        ] {
+            let expected = query_cursor_reference(&mut ds, start, end).unwrap();
+            assert_eq!(
+                ds.query(start, end).unwrap(),
+                expected,
+                "range {start}..={end}"
+            );
+
+            let expected =
+                query_cursor_reference_with_index_filter(&mut ds, start, end, &filter).unwrap();
+            assert_eq!(
+                ds.query_with_index_filter(start, end, &filter).unwrap(),
+                expected,
+                "filtered range {start}..={end}"
+            );
+        }
+
+        assert_eq!(
+            ds.query(100, 105)
+                .unwrap()
+                .iter()
+                .map(|(ts, _)| *ts)
+                .collect::<Vec<_>>(),
+            vec![100, 101, 103, 105]
+        );
+    }
+
+    #[test]
+    fn query_matches_cursor_reference_for_continuous_fillers() {
+        let index_segment_size = crate::header::INDEX_HEADER_SIZE + 24 * 4;
+        let (_id, _dir, mut ds) = create_with_index_layout(
+            "query_record_reference_continuous",
+            4,
+            1,
+            index_segment_size,
+            0,
+        );
+        let payload = vec![0x33; 8];
+        for (ts, value) in [(200, 10u32), (201, 20), (205, 10), (206, 20)] {
+            ds.write_with_index_data(ts, &payload, &value.to_le_bytes())
+                .unwrap();
+        }
+        ds.delete(201).unwrap();
+
+        let filter = CompiledIndexFilter::compile(
+            &vec![("<I0".to_string(), crate::IndexFilterValue::U64(10))],
+            4,
+        )
+        .unwrap();
+        for (start, end) in [(200, 206), (201, 205), (202, 204), (203, 203)] {
+            let expected = query_cursor_reference(&mut ds, start, end).unwrap();
+            assert_eq!(
+                ds.query(start, end).unwrap(),
+                expected,
+                "continuous range {start}..={end}"
+            );
+
+            let expected =
+                query_cursor_reference_with_index_filter(&mut ds, start, end, &filter).unwrap();
+            assert_eq!(
+                ds.query_with_index_filter(start, end, &filter).unwrap(),
+                expected,
+                "continuous filtered range {start}..={end}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_exact_timestamp_matches_cursor_reference_across_segments() {
+        let stride = crate::config::index_entry_stride(4).unwrap() as u64;
+        let index_segment_size = crate::header::INDEX_HEADER_SIZE + stride * 4;
+        let (_id, _dir, mut ds) =
+            create_with_index_layout("query_record_exact_reference", 4, 0, index_segment_size, 0);
+        for (ts, len) in [(100i64, 1usize), (101, 2), (102, 3), (103, 4), (105, 5)] {
+            let payload = vec![0x5A; len];
+            let value = if ts % 2 == 0 { 10u32 } else { 20u32 };
+            ds.write_with_index_data(ts, &payload, &value.to_le_bytes())
+                .unwrap();
+        }
+        ds.delete(102).unwrap();
+        assert!(ds.time_index.index_segments.len() > 1);
+
+        let filter = CompiledIndexFilter::compile(
+            &vec![("<I0".to_string(), crate::IndexFilterValue::U64(10))],
+            4,
+        )
+        .unwrap();
+        for ts in 99..=106 {
+            let expected = query_cursor_reference(&mut ds, ts, ts).unwrap();
+            assert_eq!(ds.query(ts, ts).unwrap(), expected, "exact timestamp {ts}");
+
+            let expected =
+                query_cursor_reference_with_index_filter(&mut ds, ts, ts, &filter).unwrap();
+            assert_eq!(
+                ds.query_with_index_filter(ts, ts, &filter).unwrap(),
+                expected,
+                "filtered exact timestamp {ts}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_returns_max_timestamp_once() {
+        let stride = crate::config::index_entry_stride(4).unwrap() as u64;
+        let index_segment_size = crate::header::INDEX_HEADER_SIZE + stride * 4;
+        let (_id, _dir, mut ds) =
+            create_with_index_layout("query_record_max_timestamp", 4, 0, index_segment_size, 0);
+        ds.write_with_index_data(i64::MAX, b"last", &10u32.to_le_bytes())
+            .unwrap();
+
+        assert_eq!(
+            ds.query(i64::MAX, i64::MAX).unwrap(),
+            vec![(i64::MAX, b"last".to_vec())]
+        );
+        let filter = CompiledIndexFilter::compile(
+            &vec![("<I0".to_string(), crate::IndexFilterValue::U64(10))],
+            4,
+        )
+        .unwrap();
+        assert_eq!(
+            ds.query_with_index_filter(i64::MAX, i64::MAX, &filter)
+                .unwrap(),
+            vec![(i64::MAX, b"last".to_vec())]
+        );
+    }
+
+    #[test]
     fn test_query_length_clamps_retention_before_scanning() {
         let index_segment_size = crate::header::INDEX_HEADER_SIZE + 16 * 4;
         let (_id, _dir, mut ds) =
@@ -7723,6 +8121,52 @@ mod tests {
             scan_err.to_string(),
             data_err.to_string(),
             "filtered projection must keep the same error ordering"
+        );
+    }
+
+    #[test]
+    fn test_query_keeps_data_error_before_later_index_error() {
+        let stride = crate::config::index_entry_stride(4).unwrap() as u64;
+        let index_segment_size = crate::header::INDEX_HEADER_SIZE + stride * 8;
+        let (_id, _dir, mut ds) =
+            create_with_index_layout("query_record_error_order", 4, 0, index_segment_size, 0);
+        for ts in 100..=103 {
+            ds.write_with_index_data(ts, b"data", &10u32.to_le_bytes())
+                .unwrap();
+        }
+        let entries = ds.query_index_entries(100, 103).unwrap();
+        assert_eq!(entries.len(), 4);
+
+        {
+            let seg = ds.segments.open_segments_mut().last().unwrap();
+            let pos = record_field_pos(seg, &entries[0]);
+            seg.mmap.as_mut().unwrap()[pos..pos + 4].copy_from_slice(&0xFFFFu32.to_le_bytes());
+        }
+        match ds.time_index.index_segments.get_mut(&100).unwrap() {
+            crate::index::IndexSegmentEntryState::Open(seg) => seg.corrupt_alignment_padding_at(1),
+            crate::index::IndexSegmentEntryState::Closed(_) => panic!("segment must be open"),
+        }
+
+        let data_err = ds
+            .read_entry_with_hot_cache(&entries[0], &mut HotBlockCache::new(), None)
+            .unwrap_err();
+        let scan_err = ds.query(100, 103).unwrap_err();
+        assert_eq!(
+            scan_err.to_string(),
+            data_err.to_string(),
+            "reading entry 0's payload must fail before decoding entry 1's corrupt slot"
+        );
+
+        let filter = CompiledIndexFilter::compile(
+            &vec![("<I0".to_string(), crate::IndexFilterValue::U64(10))],
+            4,
+        )
+        .unwrap();
+        let scan_err = ds.query_with_index_filter(100, 103, &filter).unwrap_err();
+        assert_eq!(
+            scan_err.to_string(),
+            data_err.to_string(),
+            "filtered query must keep the same error ordering"
         );
     }
 
