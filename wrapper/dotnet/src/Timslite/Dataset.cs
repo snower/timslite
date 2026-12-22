@@ -190,6 +190,31 @@ public sealed class Dataset : IDisposable
         }
     }
 
+    /// <summary>Overwrite a subrange of the fixed-length custom index region.</summary>
+    /// <param name="timestamp">Exact business timestamp of an existing record.</param>
+    /// <param name="indexDataOffset">Signed byte offset into the custom-index region.</param>
+    /// <param name="indexData">
+    /// Replacement bytes. The range can stay within the dataset's <c>IndexDataSize</c>;
+    /// an empty patch validates the target and offset and changes nothing.
+    /// </param>
+    /// <exception cref="TmslException">
+    /// <see cref="TmslErrorCode.NotFound"/> for a missing or deleted record,
+    /// <see cref="TmslErrorCode.InvalidData"/> for an out-of-range offset or patch,
+    /// or <see cref="TmslErrorCode.Expired"/> for a retained-out timestamp.
+    /// </exception>
+    public void WriteIndexData(long timestamp, int indexDataOffset, byte[] indexData)
+    {
+        CheckNotClosed();
+        try
+        {
+            _bridge!.WriteIndexData(timestamp, indexDataOffset, indexData);
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
     public void Delete(long timestamp)
     {
         CheckNotClosed();
@@ -265,6 +290,46 @@ public sealed class Dataset : IDisposable
         {
             var result = _bridge!.ReadLatestWithIndexData();
             return result is null ? null : ConvertRecordWithIndexData(result);
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
+    /// <summary>Read only the fixed-length custom index bytes for an exact timestamp.</summary>
+    /// <remarks>
+    /// Returns <c>null</c> when the record is missing, deleted or expired. The timestamp is
+    /// exact; <c>-1</c> is not a latest shortcut. A matched zero-width slot returns a present
+    /// record with empty <see cref="IndexDataRecord.IndexData"/>. The business payload is not
+    /// read.
+    /// </remarks>
+    public IndexDataRecord? ReadIndexData(long timestamp)
+    {
+        CheckNotClosed();
+        try
+        {
+            var result = _bridge!.ReadIndexData(timestamp);
+            return result is null ? null : ConvertIndexDataRecord(result);
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
+    /// <summary>Read only the custom index bytes for the latest written timestamp.</summary>
+    /// <remarks>
+    /// Returns <c>null</c> on an empty dataset or when the latest written record is missing,
+    /// deleted or expired. It does not fall back to an earlier record.
+    /// </remarks>
+    public IndexDataRecord? ReadLatestIndexData()
+    {
+        CheckNotClosed();
+        try
+        {
+            var result = _bridge!.ReadLatestIndexData();
+            return result is null ? null : ConvertIndexDataRecord(result);
         }
         catch (uniffi.timslite.TmslException e)
         {
@@ -701,5 +766,10 @@ public sealed class Dataset : IDisposable
     private static RecordWithIndexData ConvertRecordWithIndexData(uniffi.timslite.RecordWithIndexData r)
     {
         return new RecordWithIndexData(r.Timestamp, r.Data, r.IndexData);
+    }
+
+    private static IndexDataRecord ConvertIndexDataRecord(uniffi.timslite.IndexDataRecord r)
+    {
+        return new IndexDataRecord(r.Timestamp, r.IndexData);
     }
 }

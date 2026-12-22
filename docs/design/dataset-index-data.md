@@ -1,6 +1,6 @@
 # DataSet 索引数据读写架构
 
-范围是 Rust `DataSet`、索引层和 Journal 事件；本次不新增语言 wrapper API，不迁移已有记录，不改变 dataset 槽位或 Journal 段存储格式。
+本设计定义 Rust `DataSet`、索引层和 Journal 事件的契约。C ABI、Python、Node.js、Java 和 .NET 绑定沿用同一契约；各语言的接口与返回值见 [Store 与 FFI](store-and-ffi.md)。无需迁移已有记录，dataset 槽位和 Journal 段存储格式不变。
 
 ## 数据模型与操作语义
 

@@ -272,6 +272,31 @@ public final class Dataset implements AutoCloseable {
     }
 
     /**
+     * Overwrites a subrange of the custom index data for an existing record.
+     *
+     * <p>The business payload is untouched. Offset is a signed 32-bit byte
+     * offset from the start of the custom index region; {@code offset +
+     * indexData.length} must not exceed the configured index data size.
+     * Negative offsets, out-of-range writes and writes to missing records are
+     * rejected. An empty slice is validated and leaves the record unchanged.</p>
+     *
+     * @param timestamp       exact signed 64-bit timestamp of an existing record
+     * @param indexDataOffset byte offset into the custom index region
+     * @param indexData       bytes to write into the index region
+     * @throws TmslException if the record is missing, the offset is out of
+     *                       range, or the write fails
+     */
+    public void writeIndexData(long timestamp, int indexDataOffset, byte[] indexData) {
+        checkNotClosed();
+        List<kotlin.UByte> kotlinIndexData = KotlinConversions.toUByteList(indexData);
+        try {
+            bridge.writeIndexData(timestamp, indexDataOffset, kotlinIndexData);
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
      * Reads the record at the given timestamp.
      *
      * @param timestamp signed 64-bit timestamp; pass {@code -1} to read the
@@ -344,6 +369,51 @@ public final class Dataset implements AutoCloseable {
             io.github.snower.timslite.uniffi.RecordWithIndexData kotlinRecord =
                     bridge.readLatestWithIndexData();
             return kotlinRecord != null ? new RecordWithIndexData(kotlinRecord) : null;
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
+     * Reads only the fixed-length index data at an exact timestamp.
+     *
+     * <p>The business payload is not loaded or validated. Timestamps are
+     * exact; {@code -1} is not treated as latest. A matching record with a
+     * zero-width index returns an empty byte array.</p>
+     *
+     * @param timestamp exact signed 64-bit timestamp
+     * @return the timestamp and index data, or {@code null} if absent, deleted,
+     *         or expired
+     * @throws TmslException if the read fails
+     */
+    public IndexDataRecord readIndexData(long timestamp) {
+        checkNotClosed();
+        try {
+            io.github.snower.timslite.uniffi.IndexDataRecord kotlinRecord =
+                    bridge.readIndexData(timestamp);
+            return kotlinRecord != null ? new IndexDataRecord(kotlinRecord) : null;
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
+     * Reads only the fixed-length index data at the latest written timestamp.
+     *
+     * <p>Returns the record at the exact latest written timestamp; if that
+     * record was deleted or expired the result is {@code null} without falling
+     * back to an earlier record. The business payload is not loaded.</p>
+     *
+     * @return the latest timestamp and index data, or {@code null} if the
+     *         dataset is empty or the latest record was deleted or expired
+     * @throws TmslException if the read fails
+     */
+    public IndexDataRecord readLatestIndexData() {
+        checkNotClosed();
+        try {
+            io.github.snower.timslite.uniffi.IndexDataRecord kotlinRecord =
+                    bridge.readLatestIndexData();
+            return kotlinRecord != null ? new IndexDataRecord(kotlinRecord) : null;
         } catch (io.github.snower.timslite.uniffi.TmslException e) {
             throw TmslException.fromUniFFI(e);
         }

@@ -332,6 +332,34 @@ class Dataset:
     def read_latest_with_index_data(self) -> tuple[int, bytes, bytes] | None:
         """Read the latest written timestamp with index data, without fallback."""
 
+    def read_index_data(self, timestamp: int) -> tuple[int, bytes] | None:
+        """Read only the fixed-length index data for an exact timestamp.
+
+        Returns ``(timestamp, index_data)`` or ``None`` when absent, deleted,
+        or expired. Negative timestamps are exact values (``-1`` is not latest).
+        A zero-width dataset returns ``(timestamp, b"")`` on a hit.
+        """
+
+    def read_latest_index_data(self) -> tuple[int, bytes] | None:
+        """Read only the latest written timestamp's index data, without fallback."""
+
+    def write_index_data(
+        self, timestamp: int, index_data_offset: int, index_data: bytes
+    ) -> None:
+        """Overwrite a subrange of an existing record's custom index data.
+
+        Args:
+            timestamp: Exact signed business timestamp of an existing record.
+            index_data_offset: Signed 32-bit byte offset into the custom region.
+            index_data: Replacement bytes; must fit within ``index_data_size``.
+
+        Raises:
+            TmslInvalidDataError: negative or out-of-range offset, or bytes that
+                overflow the custom index region.
+            TmslNotFoundError: no real record exists at that timestamp.
+            TmslExpiredError: the target timestamp is outside the retention window.
+        """
+
     def query(self, start_ts: int, end_ts: int) -> QueryIterator:
         """Query records in [start_ts, end_ts], returns a lazy iterator.
 

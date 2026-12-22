@@ -1060,6 +1060,177 @@ describe("dataset", () => {
     });
   });
 
+  describe("index-only data reads and patches", () => {
+    it("reads index bytes and patches a subrange without changing the body", () => {
+      withStore((store) => {
+        store.createDataset("indexed", "data", { indexDataSize: 4 });
+        const ds = store.openDataset("indexed", "data");
+        ds.writeWithIndexData(100n, Buffer.from("payload"), Buffer.from([1, 2, 3, 4]));
+
+        const before = ds.readIndexData(100n);
+        assert(before !== null);
+        assert.equal(before[0], 100n);
+        assert.deepEqual(Buffer.from(before[1]), Buffer.from([1, 2, 3, 4]));
+
+        ds.writeIndexData(100n, 1, Buffer.from([9, 8]));
+
+        const after = ds.readIndexData(100n);
+        assert(after !== null);
+        assert.equal(after[0], 100n);
+        assert.deepEqual(Buffer.from(after[1]), Buffer.from([1, 9, 8, 4]));
+
+        const latest = ds.readLatestIndexData();
+        assert(latest !== null);
+        assert.equal(latest[0], 100n);
+        assert.deepEqual(Buffer.from(latest[1]), Buffer.from([1, 9, 8, 4]));
+
+        const body = ds.read(100n);
+        assert(body !== null);
+        assert.deepEqual(Buffer.from(body[1]), Buffer.from("payload"));
+        const full = ds.readWithIndexData(100n);
+        assert(full !== null);
+        assert.deepEqual(Buffer.from(full[1]), Buffer.from("payload"));
+        assert.deepEqual(Buffer.from(full[2]), Buffer.from([1, 9, 8, 4]));
+
+        ds.writeIndexData(100n, 4, Buffer.alloc(0));
+        const unchanged = ds.readIndexData(100n);
+        assert(unchanged !== null);
+        assert.deepEqual(Buffer.from(unchanged[1]), Buffer.from([1, 9, 8, 4]));
+
+        ds.close();
+      });
+    });
+
+    it("returns null for missing, deleted, and non-falling-back latest records", () => {
+      withStore((store) => {
+        store.createDataset("indexed", "data", { indexDataSize: 2 });
+        const ds = store.openDataset("indexed", "data");
+        assert.equal(ds.readIndexData(1n), null);
+        assert.equal(ds.readLatestIndexData(), null);
+
+        ds.writeWithIndexData(-1n, Buffer.from("minus"), Buffer.from([1, 2]));
+        ds.writeWithIndexData(10n, Buffer.from("ten"), Buffer.from([3, 4]));
+        const exact = ds.readIndexData(-1n);
+        assert(exact !== null);
+        assert.equal(exact[0], -1n);
+        assert.deepEqual(Buffer.from(exact[1]), Buffer.from([1, 2]));
+        assert.equal(ds.readIndexData(11n), null);
+
+        ds.delete(10n);
+        assert.equal(ds.readIndexData(10n), null);
+        assert.equal(ds.readLatestIndexData(), null);
+
+        assert.throws(() => ds.writeIndexData(10n, 0, Buffer.alloc(0)), /TMSL_NOT_FOUND/);
+        assert.throws(() => ds.writeIndexData(999n, 0, Buffer.alloc(0)), /TMSL_NOT_FOUND/);
+
+        ds.close();
+      });
+    });
+
+    it("supports zero-width index data as a present empty value", () => {
+      withStore((store) => {
+        store.createDataset("zero", "data");
+        const ds = store.openDataset("zero", "data");
+        ds.write(7n, Buffer.from("body"));
+
+        const exact = ds.readIndexData(7n);
+        assert(exact !== null);
+        assert.equal(exact[0], 7n);
+        assert.equal(exact[1].length, 0);
+        const latest = ds.readLatestIndexData();
+        assert(latest !== null);
+        assert.equal(latest[0], 7n);
+        assert.equal(latest[1].length, 0);
+
+        ds.writeIndexData(7n, 0, Buffer.alloc(0));
+        assert.throws(() => ds.writeIndexData(7n, 1, Buffer.alloc(0)), /TMSL_INVALID_DATA/);
+        assert.throws(() => ds.writeIndexData(7n, 0, Buffer.from([1])), /TMSL_INVALID_DATA/);
+        ds.close();
+      });
+    });
+
+    it("rejects invalid and wrapping offsets without mutating index data", () => {
+      withStore((store) => {
+        store.createDataset("indexed", "data", { indexDataSize: 4 });
+        const ds = store.openDataset("indexed", "data");
+        ds.writeWithIndexData(100n, Buffer.from("body"), Buffer.from([1, 2, 3, 4]));
+
+        const invalidOffsets: Array<number | bigint> = [
+          -1,
+          -2147483648,
+          -2147483649,
+          1.5,
+          Number.NaN,
+          Number.POSITIVE_INFINITY,
+          4294967295,
+          4294967296,
+          2147483648,
+          2 ** 53,
+          4294967296n,
+          -2147483649n,
+        ];
+        for (const offset of invalidOffsets) {
+          assert.throws(
+            () => ds.writeIndexData(100n, offset, Buffer.from([9])),
+            /TMSL_INVALID_DATA/,
+            `offset ${String(offset)}`,
+          );
+        }
+
+        assert.throws(() => ds.writeIndexData(100n, 3, Buffer.from([9, 8])), /TMSL_INVALID_DATA/);
+        assert.throws(() => ds.writeIndexData(100n, 5, Buffer.alloc(0)), /TMSL_INVALID_DATA/);
+
+        const unchanged = ds.readIndexData(100n);
+        assert(unchanged !== null);
+        assert.deepEqual(Buffer.from(unchanged[1]), Buffer.from([1, 2, 3, 4]));
+        const body = ds.read(100n);
+        assert(body !== null);
+        assert.deepEqual(Buffer.from(body[1]), Buffer.from("body"));
+        ds.close();
+      });
+    });
+
+    it("read-only datasets allow index reads and reject patches", () => {
+      const dir = makeTmpDir();
+      try {
+        const store = Store.open(dir, { enableBackgroundThread: false });
+        store.createDataset("indexed", "data", { indexDataSize: 4 });
+        const writable = store.openDataset("indexed", "data");
+        writable.writeWithIndexData(100n, Buffer.from("body"), Buffer.from([1, 2, 3, 4]));
+        writable.close();
+        store.close();
+
+        const readOnly = Store.open(dir, {
+          enableBackgroundThread: false,
+          readOnly: true,
+        });
+        const ds = readOnly.openDataset("indexed", "data");
+        const read = ds.readIndexData(100n);
+        assert(read !== null);
+        assert.deepEqual(Buffer.from(read[1]), Buffer.from([1, 2, 3, 4]));
+        const latest = ds.readLatestIndexData();
+        assert(latest !== null);
+        assert.deepEqual(Buffer.from(latest[1]), Buffer.from([1, 2, 3, 4]));
+        assert.throws(() => ds.writeIndexData(100n, 1, Buffer.from([9, 8])), /TMSL_INVALID_DATA/);
+        ds.close();
+        readOnly.close();
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it("closed datasets reject index-only operations", () => {
+      withStore((store) => {
+        store.createDataset("indexed", "data", { indexDataSize: 2 });
+        const ds = store.openDataset("indexed", "data");
+        ds.close();
+        assert.throws(() => ds.readIndexData(1n));
+        assert.throws(() => ds.readLatestIndexData());
+        assert.throws(() => ds.writeIndexData(1n, 0, Buffer.from([1])));
+      });
+    });
+  });
+
   describe("closed dataset operations", () => {
     it("operations on closed dataset throw", () => {
       withStore((store) => {

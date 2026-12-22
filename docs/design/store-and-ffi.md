@@ -154,6 +154,7 @@ C wrapper 继续向 C 侧暴露 opaque store/dataset 指针和 queue/consumer �
 - Dataset lifecycle: `tmsl_dataset_create`, `tmsl_dataset_create_with_config`, `tmsl_dataset_open`, `tmsl_dataset_open_by_identifier`, `tmsl_dataset_close`, `tmsl_dataset_drop`
 - Dataset operations: `tmsl_dataset_write`, `tmsl_dataset_append`, `tmsl_dataset_delete`, `tmsl_dataset_read`, `tmsl_dataset_read_latest`, `tmsl_dataset_query`
 - Lightweight reads: `tmsl_dataset_read_exist`, `tmsl_dataset_query_exist`, `tmsl_dataset_read_length`, `tmsl_dataset_query_length`, `tmsl_dataset_query_length_iter`
+- Index-only I/O: `tmsl_dataset_read_index_data`, `tmsl_dataset_read_latest_index_data`, `tmsl_dataset_write_index_data`. Reads publish a timestamp and one index buffer; patches use a signed byte offset and the normal write status convention.
 - Index filtering: `tmsl_dataset_compile_index_filter`, `tmsl_compiled_index_filter_free`, filtered `tmsl_dataset_query_with_index_filter`, `tmsl_dataset_query_exist_with_index_filter`, `tmsl_dataset_query_length_with_index_filter`, `tmsl_dataset_query_length_iter_with_index_filter`; filtered `tmsl_dataset_read*_with_index_filter` point reads preserve the original result conventions. `tmsl_dataset_count` and `tmsl_dataset_count_with_index_filter` return a status and publish the index-only count through `size_t* out_count` on success.
 - Queue: `tmsl_queue_open`, `tmsl_queue_close`, `tmsl_queue_consumer_open`, `tmsl_queue_consumer_open_with_config`, `tmsl_queue_consumer_drop`, `tmsl_queue_push`, `tmsl_queue_poll`, `tmsl_queue_ack`, `tmsl_queue_consumer_poll_callback`
 - Journal: `tmsl_journal_latest_sequence`, `tmsl_journal_read`, `tmsl_journal_query`, `tmsl_journal_queue_open`, `tmsl_journal_queue_poll`, `tmsl_journal_queue_ack`
@@ -197,6 +198,7 @@ Python、Node.js、Java、.NET 和 C ABI wrapper 都应依赖 `timslite` 的公�
 - 创建 dataset 时可显式设置 `index_reserved_size`（字节）；省略时沿用核心默认值（稀疏 1024、连续 0），显式 0 禁用预留但不禁用稀疏补点。C ABI 通过 `tmsl_dataset_create_with_config_and_index_reserved_size` 传入此值，不扩大现有配置结构体。
 - 满段稀疏补点由核心按完整槽位扩容（每次至少 16 槽），不分裂。稀疏 `index_segment_size` 仍控制正序滚段，但实际索引文件可以更大；已越过原上限的文件不能由旧版核心打开。wrapper API 不变。
 - 固定长度索引数据通过独立的 `*_with_index_data` API 暴露，旧方法和记录类型不变。Python 和 Node.js 的点读返回三元组；Java 和 .NET 返回 `RecordWithIndexData`；C ABI 点读返回两个独立的缓冲区，由调用方按现有分配器约定释放。所有 wrapper 复用 [Rust DataSet 契约](dataset-operations.md#固定长度索引数据)，不在读取中增加过滤。
+- [索引专用 API](dataset-index-data.md)只返回时间戳和索引字节，沿用各语言原有的缺失结果约定，并区分“记录不存在”和“索引宽度为零”。独立 patch 按字节偏移原地覆盖，不读取或修改业务正文；写入验证、Journal 事件和失败语义由 Rust 核心负责。现有 Journal wrapper 仍提供原始事件字节，不新增结构化解析接口。
 - Store wrapper 可保留语言层自己的 object id, 但不得依赖主 crate 的 FFI handle registry。
 - Dataset wrapper 应直接持有 `DataSet` 或 `Arc<DataSet>`。
 - Queue wrapper 应通过 `DataSet::open_queue()` 打开普通 queue。

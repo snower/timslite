@@ -558,3 +558,55 @@ fn sparse_backfill_live_iterators_resume_without_duplicates() {
     assert_eq!(ds.read_latest().unwrap().unwrap().timestamp, 120);
     assert!(ds.append(110, b"not-tail".to_vec()).is_err());
 }
+
+#[test]
+fn index_only_data_bridge_patch_and_reads() {
+    let dir = temp_dir("index_only_data");
+    let store = StoreBridge::open(dir, StoreConfig::default()).unwrap();
+    store
+        .create_dataset(
+            "indexed".into(),
+            "io".into(),
+            CreateDatasetOptions {
+                config: Some(DatasetConfig {
+                    index_data_size: Some(4),
+                    ..Default::default()
+                }),
+            },
+        )
+        .unwrap();
+    let ds = store.open_dataset("indexed".into(), "io".into()).unwrap();
+
+    ds.write_with_index_data(100, b"body-100".to_vec(), vec![1, 2, 3, 4])
+        .unwrap();
+    ds.write_with_index_data(200, b"body-200".to_vec(), vec![5, 6, 7, 8])
+        .unwrap();
+
+    ds.write_index_data(100, 1, vec![9, 8]).unwrap();
+
+    let record = ds.read_index_data(100).unwrap().unwrap();
+    assert_eq!(record.timestamp, 100);
+    assert_eq!(record.index_data, vec![1, 9, 8, 4]);
+
+    let latest = ds.read_latest_index_data().unwrap().unwrap();
+    assert_eq!(latest.timestamp, 200);
+    assert_eq!(latest.index_data, vec![5, 6, 7, 8]);
+    assert_eq!(ds.read(100).unwrap().unwrap().data, b"body-100");
+
+    assert!(ds.read_index_data(50).unwrap().is_none());
+    assert!(matches!(
+        ds.write_index_data(50, 0, Vec::new()),
+        Err(TmslError::NotFound { .. })
+    ));
+    assert!(matches!(
+        ds.write_index_data(100, 4, vec![1]),
+        Err(TmslError::InvalidData { .. })
+    ));
+    assert_eq!(
+        ds.read_index_data(100).unwrap().unwrap().index_data,
+        vec![1, 9, 8, 4]
+    );
+
+    ds.delete(200).unwrap();
+    assert!(ds.read_latest_index_data().unwrap().is_none());
+}

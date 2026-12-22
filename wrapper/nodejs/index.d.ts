@@ -166,11 +166,14 @@ export class Dataset {
   appendWithIndexData(timestamp: bigint, data: Buffer | Uint8Array, indexData: Buffer | Uint8Array): void
   appendNow(data: Buffer | Uint8Array): void
   appendNowWithIndexData(data: Buffer | Uint8Array, indexData: Buffer | Uint8Array): void
+  writeIndexData(timestamp: bigint, indexDataOffset: number | bigint, indexData: Buffer | Uint8Array): void
   delete(timestamp: number | bigint): void
   read(timestamp: number | bigint): [bigint, Buffer] | null
   readWithIndexData(timestamp: bigint): [bigint, Buffer, Buffer] | null
   readLatest(): [bigint, Buffer] | null
   readLatestWithIndexData(): [bigint, Buffer, Buffer] | null
+  readIndexData(timestamp: bigint): [bigint, Buffer] | null
+  readLatestIndexData(): [bigint, Buffer] | null
   readExist(timestamp: number | bigint): boolean
   readLength(timestamp: number | bigint): number | null
   readWithIndexFilter(timestamp: number | bigint, indexFilter: CompiledIndexFilter): [bigint, Buffer] | null

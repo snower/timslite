@@ -322,6 +322,60 @@ impl PyDataset {
         wrap(self.inner.read_latest_with_index_data())
     }
 
+    /// Read only the custom index data for an exact timestamp.
+    ///
+    /// Args:
+    ///     timestamp: Exact signed business timestamp. Negative values are valid.
+    ///
+    /// Returns:
+    ///     Optional[tuple[int, bytes]]: (timestamp, index_data) if found, or
+    ///         None when absent, deleted, expired, or a sparse/filler gap.
+    ///         For a zero-width dataset a hit returns `(timestamp, b"")`.
+    fn read_index_data(&mut self, timestamp: i64) -> PyResult<Option<(i64, Vec<u8>)>> {
+        wrap(self.inner.read_index_data(timestamp))
+    }
+
+    /// Read only the custom index data for the latest written timestamp.
+    ///
+    /// Returns:
+    ///     Optional[tuple[int, bytes]]: (timestamp, index_data) if the latest
+    ///         written timestamp still exists, or None; never falls back.
+    fn read_latest_index_data(&mut self) -> PyResult<Option<(i64, Vec<u8>)>> {
+        wrap(self.inner.read_latest_index_data())
+    }
+
+    /// Overwrite a subrange of the custom index data for an existing record.
+    ///
+    /// Does not modify the business payload, index header, padding or adjacent
+    /// entries. An empty patch is validated and then acts as a no-op.
+    ///
+    /// Args:
+    ///     timestamp: Exact signed business timestamp of an existing record.
+    ///     index_data_offset: Signed 32-bit byte offset into the custom region.
+    ///     index_data: Replacement bytes; offset + len must fit `index_data_size`.
+    ///
+    /// Raises:
+    ///     TmslInvalidDataError: offset is negative/out of range or bytes exceed
+    ///         the custom index region.
+    ///     TmslNotFoundError: no real record exists at that timestamp.
+    ///     TmslExpiredError: the target timestamp is outside the retention window.
+    fn write_index_data(
+        &mut self,
+        timestamp: i64,
+        index_data_offset: i32,
+        index_data: Vec<u8>,
+    ) -> PyResult<()> {
+        if self.read_only {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "Dataset is read-only",
+            ));
+        }
+        wrap(
+            self.inner
+                .write_index_data(timestamp, index_data_offset, &index_data),
+        )
+    }
+
     /// Inspect dataset configuration and runtime state.
     ///
     /// Returns:

@@ -25,6 +25,12 @@ pub struct RecordWithIndexData {
 }
 
 #[derive(Debug, Clone)]
+pub struct IndexDataRecord {
+    pub timestamp: i64,
+    pub index_data: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
 pub struct LengthEntry {
     pub timestamp: i64,
     pub length: u32,
@@ -658,6 +664,17 @@ impl DatasetBridge {
         Ok(())
     }
 
+    pub fn write_index_data(
+        &self,
+        timestamp: i64,
+        index_data_offset: i32,
+        index_data: Vec<u8>,
+    ) -> Result<(), TmslError> {
+        self.inner
+            .write_index_data(timestamp, index_data_offset, &index_data)?;
+        Ok(())
+    }
+
     pub fn delete(&self, timestamp: i64) -> Result<(), TmslError> {
         self.inner.delete(timestamp)?;
         Ok(())
@@ -698,6 +715,22 @@ impl DatasetBridge {
         Ok(result.map(|(ts, data, index_data)| RecordWithIndexData {
             timestamp: ts,
             data,
+            index_data,
+        }))
+    }
+
+    pub fn read_index_data(&self, timestamp: i64) -> Result<Option<IndexDataRecord>, TmslError> {
+        let result = self.inner.read_index_data(timestamp)?;
+        Ok(result.map(|(timestamp, index_data)| IndexDataRecord {
+            timestamp,
+            index_data,
+        }))
+    }
+
+    pub fn read_latest_index_data(&self) -> Result<Option<IndexDataRecord>, TmslError> {
+        let result = self.inner.read_latest_index_data()?;
+        Ok(result.map(|(timestamp, index_data)| IndexDataRecord {
+            timestamp,
             index_data,
         }))
     }

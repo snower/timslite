@@ -584,6 +584,33 @@ int tmsl_dataset_append_now_with_index_data(void* dataset,
                                             char* err_buf, size_t err_buf_len);
 
 /**
+ * Overwrite a subrange of the custom index region for an existing record.
+ *
+ * The offset is a signed byte offset into the custom index region starting at
+ * zero. The patch range must fit within the dataset's configured
+ * index_data_size; negative offsets, overflow and out-of-range patches fail
+ * with InvalidData. The target timestamp must be an existing visible record
+ * and not expired or deleted, even when index_data_len is zero; missing,
+ * deleted and expired targets fail without creating or reviving records. An
+ * empty patch is a validated no-op. The business payload, index entry header,
+ * alignment padding, adjacent slots and latest timestamp are unchanged. Data
+ * validation and optional journaling follow the dataset configuration.
+ *
+ * @param dataset           Opaque dataset pointer.
+ * @param timestamp         Exact timestamp of the existing record.
+ * @param index_data_offset Signed byte offset within the custom index region.
+ * @param index_data        Patch bytes; may be NULL only when index_data_len is 0.
+ * @param index_data_len    Number of patch bytes.
+ * @param err_buf           Buffer for error message.
+ * @param err_buf_len       Length of error buffer.
+ * @return 0 on success, -1 on error.
+ */
+int tmsl_dataset_write_index_data(void* dataset, int64_t timestamp,
+                                  int32_t index_data_offset,
+                                  const unsigned char* index_data, size_t index_data_len,
+                                  char* err_buf, size_t err_buf_len);
+
+/**
  * Delete the record at the given timestamp.
  *
  * Marks the index entry as sentinel (block_offset = 0xFFFFFFFFFFFFFFFF,
@@ -690,6 +717,55 @@ int tmsl_dataset_read_latest_with_index_data(void* dataset,
                                              unsigned char** out_index_data,
                                              size_t* out_index_data_len,
                                              char* err_buf, size_t err_buf_len);
+
+/**
+ * Read only the fixed-length custom index data for an exact timestamp.
+ *
+ * The timestamp is exact; negative values are valid business timestamps and
+ * `-1` is not a latest shortcut. On success (record found): allocates
+ * `out_index_data` via malloc when non-empty, sets `out_ts` and
+ * `out_index_data_len`, and returns 0. An existing zero-width slot returns 0
+ * with `out_index_data` set to NULL and `out_index_data_len` set to 0; absence
+ * is represented only by return value 1. Missing, deleted and expired entries
+ * return 1 without modifying outputs or transferring ownership. Output slots
+ * are validated before a found result is published; on 1 or -1 they are left
+ * unchanged. The business payload and data segments are not read.
+ *
+ * @param dataset            Opaque dataset pointer.
+ * @param timestamp          Exact timestamp to read.
+ * @param out_ts             Output: actual timestamp of the record returned.
+ * @param out_index_data     Output: pointer to index data (malloc'd, free via tmsl_data_free).
+ * @param out_index_data_len Output: index data length in bytes.
+ * @param err_buf            Buffer for error message.
+ * @param err_buf_len        Length of error buffer.
+ * @return 0 = success, 1 = not found (or filler/deleted/expired), -1 = error.
+ */
+int tmsl_dataset_read_index_data(void* dataset, int64_t timestamp,
+                                 int64_t* out_ts,
+                                 unsigned char** out_index_data, size_t* out_index_data_len,
+                                 char* err_buf, size_t err_buf_len);
+
+/**
+ * Read only the fixed-length custom index data for the latest written timestamp.
+ *
+ * Matches tmsl_dataset_read_index_data output ownership and absence rules, and
+ * tmsl_dataset_read_latest absence behavior: does not search backward when the
+ * latest timestamp is empty or deleted. A present zero-width slot returns 0
+ * with NULL index data and length 0.
+ *
+ * @param dataset            Opaque dataset pointer.
+ * @param out_ts             Output: actual timestamp of the record returned.
+ * @param out_index_data     Output: pointer to index data (malloc'd, free via tmsl_data_free).
+ * @param out_index_data_len Output: index data length in bytes.
+ * @param err_buf            Buffer for error message.
+ * @param err_buf_len        Length of error buffer.
+ * @return 0 = success, 1 = no visible latest record, -1 = error.
+ */
+int tmsl_dataset_read_latest_index_data(void* dataset,
+                                        int64_t* out_ts,
+                                        unsigned char** out_index_data,
+                                        size_t* out_index_data_len,
+                                        char* err_buf, size_t err_buf_len);
 
 /**
  * Read a single record by exact timestamp only when its fixed-length index data
@@ -961,6 +1037,7 @@ int tmsl_iter_next(void* iter, int64_t* out_ts, unsigned char** out_data,
 /**
  * Free data returned by tmsl_dataset_read, tmsl_dataset_read_latest,
  * tmsl_dataset_read_with_index_data, tmsl_dataset_read_latest_with_index_data,
+ * tmsl_dataset_read_index_data, tmsl_dataset_read_latest_index_data,
  * tmsl_iter_next, tmsl_queue_poll, or tmsl_compiled_index_struct_encode.
  * Tagged value arrays from tmsl_compiled_index_struct_decode use
  * tmsl_index_struct_values_free instead.

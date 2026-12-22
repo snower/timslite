@@ -61,6 +61,21 @@ if (withIndex) {
 
 `readWithIndexData` and `readLatestWithIndexData` return `null` for missing records and keep the exact latest semantics. The ordinary `write`/`append`/`read`/`readLatest` methods are unchanged.
 
+Index-only reads and partial index patches avoid copying the business payload:
+
+```js
+const index = indexed.readIndexData(10n);
+if (index) {
+  const [timestamp, indexData] = index;
+  console.log(timestamp, indexData);
+}
+
+const latestIndex = indexed.readLatestIndexData();
+indexed.writeIndexData(10n, 1, Buffer.from([9, 8]));
+```
+
+`readIndexData` and `readLatestIndexData` return `[bigint, Buffer] | null` with only the timestamp and index bytes. Missing, deleted, or non-falling-back latest records return `null`; existing records with `indexDataSize: 0` return a present empty `Buffer`. `writeIndexData` validates the existing record and overwrites only the supplied subrange at `indexDataOffset` without changing the business payload; an empty patch is a validated no-op. The signed 32-bit offset accepts a safe integral `number` or `bigint` and rejects fractional, out-of-range, or wrapping values with `TMSL_INVALID_DATA`.
+
 Index filters compile once against the dataset's `indexDataSize` and can be reused by the filtered query variants:
 
 ```js

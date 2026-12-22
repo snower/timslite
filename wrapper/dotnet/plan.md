@@ -22,6 +22,7 @@
 | DOTNET-10 | 跨层文档同步 | ✅ 完成 | README/root design/plan references after implementation |
 | DOTNET-11 | Wall-clock retention timestamp units | ⏳ 待实现 | `TimestampUnitsPerSeconds` config mapping, tests, and docs |
 | DOTNET-12 | Fixed-length index data methods | ✅ 完成 | `RecordWithIndexData`, write/append/read index-data methods, tests |
+| DOTNET-13 | Index-only index data reads and partial patch | ✅ 完成 | `IndexDataRecord`, `IndexDataIoTests` |
 
 除 DOTNET-11 外所有阶段已完成。.NET wrapper 现已可用, 详见 [README.md](README.md)。
 
@@ -299,6 +300,33 @@ wrapper/dotnet/
 - [x] 添加 public `RecordWithIndexData` 和 `Dataset` facade 方法, 保持原有 `Record` 不变。
 - [x] 添加 roundtrip、缺失、latest、`_now`、长度校验无副作用测试。
 - [x] `cargo check`/`cargo build` native, `dotnet build`/`dotnet test` wrapper。
+
+---
+
+## Phase DOTNET-13: Index-only index data reads and partial patch
+
+文件:
+
+- Modify: `wrapper/dotnet/native/src/timslite.udl`
+- Modify: `wrapper/dotnet/native/src/bridge.rs`
+- Modify: `wrapper/dotnet/native/src/lib.rs`
+- Modify: `wrapper/dotnet/generated/timslite.cs`
+- Modify: `wrapper/dotnet/src/Timslite/Records.cs`
+- Modify: `wrapper/dotnet/src/Timslite/Dataset.cs`
+- Modify: `wrapper/dotnet/native/tests/bridge_tests.rs`
+- Create: `wrapper/dotnet/tests/Timslite.Tests/IndexDataIoTests.cs`
+- Modify: `wrapper/dotnet/README.md`
+- Modify: `wrapper/dotnet/design.md`
+- Modify: `wrapper/dotnet/plan.md`
+
+任务:
+
+- [x] 在 UDL 暴露 `IndexDataRecord` 以及 `read_index_data`、`read_latest_index_data`、`write_index_data`。
+- [x] 在 Rust bridge 直接转发 core `DataSet` 索引专用读写 API, 保持精确时间戳与 `i32` offset 语义。
+- [x] 用 `uniffi-bindgen-cs` 重新生成 tracked C# binding。
+- [x] 添加 public `IndexDataRecord` 和 `Dataset.ReadIndexData`、`ReadLatestIndexData`、`WriteIndexData`。
+- [x] 覆盖 `[1,2,3,4]` 在 offset `1` patch `[9,8]`、缺失、零宽、非法 offset、正文不变和 latest 不回退测试。
+- [x] 运行 focused native `cargo test`、`cargo check`/`cargo build` native 和 `dotnet test` wrapper。
 
 ---
 

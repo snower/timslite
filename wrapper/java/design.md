@@ -143,6 +143,7 @@ wrapper/java/
 │   ├── JournalQueueConsumer.java
 │   ├── Record.java
 │   ├── RecordWithIndexData.java
+│   ├── IndexDataRecord.java
 │   ├── CompiledIndexFilter.java
 │   ├── LengthEntry.java
 │   ├── InspectResult.java
@@ -256,12 +257,15 @@ public final class Dataset implements AutoCloseable {
     public void writeNowWithIndexData(byte[] data, byte[] indexData);
     public void appendWithIndexData(long timestamp, byte[] data, byte[] indexData);
     public void appendNowWithIndexData(byte[] data, byte[] indexData);
+    public void writeIndexData(long timestamp, int indexDataOffset, byte[] indexData);
     public void delete(long timestamp);
 
     public Record read(long timestamp);
     public Record readLatest();
     public RecordWithIndexData readWithIndexData(long timestamp);
     public RecordWithIndexData readLatestWithIndexData();
+    public IndexDataRecord readIndexData(long timestamp);
+    public IndexDataRecord readLatestIndexData();
 
     public QueryIterator query(long startTs, long endTs);
     public List<Record> queryAll(long startTs, long endTs);
@@ -317,6 +321,27 @@ public final class RecordWithIndexData {
 absence, deletion and retention rules as `Record`. Returned `byte[]` values
 must be owned by the caller; the facade defensively copies arrays at public
 boundaries unless tests prove a safe no-copy path.
+
+Index-only I/O is exposed additively through `readIndexData`,
+`readLatestIndexData` and `writeIndexData`:
+
+```java
+public final class IndexDataRecord {
+    public long timestamp();
+    public byte[] indexData();
+}
+```
+
+`readIndexData` takes an exact timestamp (`-1` is not a latest alias) and
+returns the matched timestamp plus index bytes only without loading the
+business payload. `readLatestIndexData` uses the same locking and exact lookup
+semantics and does not fall back when the latest record was deleted or expired.
+Both return `null` when absent and a present empty array for a zero-width
+index. `writeIndexData` takes a signed 32-bit offset and byte slice, patches
+only the specified range in place, validates offset/size and target existence
+even for an empty slice, and leaves the business payload, latest timestamp and
+adjacent bytes unchanged. Range and target validation are delegated to the
+Rust core.
 
 #### 5.4.1 Compiled index filters
 

@@ -1549,6 +1549,326 @@ fn cffi_dataset_with_index_data_roundtrip_and_ownership() {
     assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
 }
 
+fn raw_read_index_data(
+    dataset: *mut c_void,
+    timestamp: i64,
+    out_ts: *mut i64,
+    out_data: *mut *mut c_uchar,
+    out_len: *mut usize,
+    err: &mut [c_char],
+) -> i32 {
+    tmsl_dataset_read_index_data(
+        dataset,
+        timestamp,
+        out_ts,
+        out_data,
+        out_len,
+        err.as_mut_ptr(),
+        err.len(),
+    )
+}
+
+fn raw_read_latest_index_data(
+    dataset: *mut c_void,
+    out_ts: *mut i64,
+    out_data: *mut *mut c_uchar,
+    out_len: *mut usize,
+    err: &mut [c_char],
+) -> i32 {
+    tmsl_dataset_read_latest_index_data(
+        dataset,
+        out_ts,
+        out_data,
+        out_len,
+        err.as_mut_ptr(),
+        err.len(),
+    )
+}
+
+fn raw_write_index_data(
+    dataset: *mut c_void,
+    timestamp: i64,
+    offset: i32,
+    bytes: &[u8],
+    err: &mut [c_char],
+) -> i32 {
+    tmsl_dataset_write_index_data(
+        dataset,
+        timestamp,
+        offset,
+        bytes.as_ptr(),
+        bytes.len(),
+        err.as_mut_ptr(),
+        err.len(),
+    )
+}
+
+fn expect_index_read(
+    dataset: *mut c_void,
+    target_ts: i64,
+    expected: &[u8],
+    latest: bool,
+    err: &mut [c_char],
+) {
+    let mut out_ts = -1i64;
+    let mut out = ptr::null_mut();
+    let mut out_len = 0usize;
+    let rc = if latest {
+        raw_read_latest_index_data(dataset, &mut out_ts, &mut out, &mut out_len, err)
+    } else {
+        raw_read_index_data(
+            dataset,
+            target_ts,
+            &mut out_ts,
+            &mut out,
+            &mut out_len,
+            err,
+        )
+    };
+    assert_eq!(rc, 0, "index read failed: {}", error_text(err));
+    assert_eq!(out_ts, target_ts);
+    let bytes = if out.is_null() {
+        assert_eq!(out_len, 0, "NULL index data must have zero length");
+        Vec::new()
+    } else {
+        assert!(!expected.is_empty(), "non-empty index data published for empty slot");
+        unsafe { std::slice::from_raw_parts(out, out_len) }.to_vec()
+    };
+    assert_eq!(bytes, expected);
+    tmsl_data_free(out.cast::<c_void>());
+}
+
+fn expect_index_miss(dataset: *mut c_void, target_ts: Option<i64>, err: &mut [c_char]) {
+    let sentinel = 0xdead_beef as *mut c_uchar;
+    let mut out_ts = -7i64;
+    let mut out = sentinel;
+    let mut out_len = 9usize;
+    let rc = match target_ts {
+        Some(timestamp) => raw_read_index_data(
+            dataset,
+            timestamp,
+            &mut out_ts,
+            &mut out,
+            &mut out_len,
+            err,
+        ),
+        None => raw_read_latest_index_data(dataset, &mut out_ts, &mut out, &mut out_len, err),
+    };
+    assert_eq!(rc, 1);
+    assert_eq!((out_ts, out, out_len), (-7, sentinel, 9));
+}
+
+fn expect_index_patch_error(
+    dataset: *mut c_void,
+    timestamp: i64,
+    offset: i32,
+    bytes: &[u8],
+    needle: &str,
+    err: &mut [c_char],
+) {
+    err.fill(0);
+    assert_eq!(
+        raw_write_index_data(dataset, timestamp, offset, bytes, err),
+        -1,
+        "offset={offset} len={} should fail",
+        bytes.len()
+    );
+    assert!(
+        error_text(err).to_lowercase().contains(needle),
+        "unexpected error: {}",
+        error_text(err)
+    );
+}
+
+#[test]
+fn cffi_dataset_index_data_read_write_and_patch() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let config = index_filter_config(4);
+    let dataset = create_dataset(
+        store,
+        &kind,
+        "index-data-patch",
+        &config,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+
+    let body_100 = b"body-100";
+    let body_101 = b"body-101";
+    let index_100 = [1u8, 2, 3, 4];
+    let index_101 = [5u8, 6, 7, 8];
+    write_indexed(dataset, 100, body_100, &index_100, &mut err);
+    write_indexed(dataset, 101, body_101, &index_101, &mut err);
+
+    expect_index_read(dataset, 100, &index_100, false, &mut err);
+    expect_index_read(dataset, 101, &index_101, true, &mut err);
+
+    // Patch [1,2,3,4] at offset 1 with [9,8]; body and latest stay intact.
+    assert_eq!(
+        raw_write_index_data(dataset, 100, 1, &[9, 8], &mut err),
+        0,
+        "{}",
+        error_text(&err)
+    );
+    expect_index_read(dataset, 100, &[1, 9, 8, 4], false, &mut err);
+    expect_index_read(dataset, 101, &index_101, true, &mut err);
+
+    let mut body_ts = -1i64;
+    let mut body = ptr::null_mut();
+    let mut body_len = 0usize;
+    assert_eq!(
+        tmsl_dataset_read(
+            dataset,
+            100,
+            &mut body_ts,
+            &mut body,
+            &mut body_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0
+    );
+    assert_eq!(body_ts, 100);
+    assert_eq!(
+        unsafe { std::slice::from_raw_parts(body, body_len) },
+        body_100
+    );
+    tmsl_data_free(body.cast::<c_void>());
+
+    for (offset, bytes) in [
+        (-1i32, &[9u8][..]),
+        (-1, &[][..]),
+        (5, &[][..]),
+        (3, &[1, 2][..]),
+        (0, &[1, 2, 3, 4, 5][..]),
+    ] {
+        expect_index_patch_error(dataset, 100, offset, bytes, "index data", &mut err);
+    }
+    expect_index_read(dataset, 100, &[1, 9, 8, 4], false, &mut err);
+
+    // Empty patch is a validated no-op at N and 0.
+    assert_eq!(
+        tmsl_dataset_write_index_data(
+            dataset,
+            100,
+            4,
+            ptr::null(),
+            0,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0
+    );
+    assert_eq!(
+        raw_write_index_data(dataset, 100, 0, &[], &mut err),
+        0
+    );
+
+    // Missing target: reads keep sentinels; empty patch also fails.
+    expect_index_miss(dataset, Some(999), &mut err);
+    for bytes in [&[9u8][..], &[][..]] {
+        expect_index_patch_error(dataset, 999, 0, bytes, "not found", &mut err);
+    }
+
+    // Null and aliased output slots are rejected before publishing anything.
+    let mut sentinel_ts = -7i64;
+    let mut sentinel_len = 9usize;
+    assert_eq!(
+        raw_read_index_data(
+            dataset,
+            100,
+            &mut sentinel_ts,
+            ptr::null_mut(),
+            &mut sentinel_len,
+            &mut err,
+        ),
+        -1
+    );
+    assert_eq!((sentinel_ts, sentinel_len), (-7, 9));
+
+    let mut alias = [0u64; 3];
+    let before_alias = alias;
+    let base = alias.as_mut_ptr().cast::<u8>();
+    assert_eq!(
+        raw_read_index_data(
+            dataset,
+            100,
+            base.cast::<i64>(),
+            base.cast::<*mut c_uchar>(),
+            &mut sentinel_len,
+            &mut err,
+        ),
+        -1
+    );
+    assert!(
+        error_text(&err).contains("overlap"),
+        "err: {}",
+        error_text(&err)
+    );
+    assert_eq!(alias, before_alias);
+    assert_eq!(sentinel_len, 9);
+
+    // Deleting the latest timestamp keeps latest exact with no fallback.
+    assert_eq!(
+        tmsl_dataset_delete(dataset, 101, err.as_mut_ptr(), err.len()),
+        0,
+        "delete 101 failed: {}",
+        error_text(&err)
+    );
+    expect_index_miss(dataset, None, &mut err);
+
+    close_dataset(dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}
+
+#[test]
+fn cffi_dataset_zero_width_index_data_reads_and_patches() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let config = index_filter_config(0);
+    let dataset = create_dataset(
+        store,
+        &kind,
+        "index-data-zero-width",
+        &config,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+
+    expect_index_miss(dataset, None, &mut err);
+    write(dataset, 200, b"zero", &mut err);
+    expect_index_read(dataset, 200, &[], false, &mut err);
+    expect_index_read(dataset, 200, &[], true, &mut err);
+    expect_index_miss(dataset, Some(201), &mut err);
+
+    // Empty patch at offset 0 is accepted; other offsets or content fail.
+    assert_eq!(
+        tmsl_dataset_write_index_data(
+            dataset,
+            200,
+            0,
+            ptr::null(),
+            0,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0
+    );
+    for (offset, bytes) in [
+        (-1i32, &[][..]),
+        (1, &[][..]),
+        (0, &[1][..]),
+        (i32::MAX, &[][..]),
+    ] {
+        expect_index_patch_error(dataset, 200, offset, bytes, "index data", &mut err);
+    }
+    expect_index_read(dataset, 200, &[], false, &mut err);
+
+    close_dataset(dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}
+
 // ─── Compiled index filters ────────────────────────────────────────────────
 
 fn index_filter_config(index_data_size: u32) -> TmslDatasetConfigFFI {

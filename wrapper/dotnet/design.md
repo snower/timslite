@@ -94,7 +94,7 @@ Native library 名称固定为:
 - Store lifecycle: open / close / read-only config / manual background tick。
 - Dataset lifecycle: create / open / open by identifier / drop / inspect。
 - Dataset data operations: write / write now / append / append now / delete / read / read latest / flush。
-- Dataset index data operations: write / write now / append / append now with index data, read / read latest with index data。
+- Dataset index data operations: write / write now / append / append now with index data, read / read latest with index data, index-only read / read latest, and partial index data patch。
 - Query operations: query iterator / query all / read exist / query exist / read length / query length。
 - DatasetQueue: open queue / push / open consumer / list consumer groups / drop consumer / close。
 - DatasetQueueConsumer: blocking poll / async poll facade / ack / flush / inspect。
@@ -293,12 +293,15 @@ public sealed class Dataset : IDisposable
     public void WriteNowWithIndexData(byte[] data, byte[] indexData);
     public void AppendWithIndexData(long timestamp, byte[] data, byte[] indexData);
     public void AppendNowWithIndexData(byte[] data, byte[] indexData);
+    public void WriteIndexData(long timestamp, int indexDataOffset, byte[] indexData);
     public void Delete(long timestamp);
 
     public Record? Read(long timestamp);
     public Record? ReadLatest();
     public RecordWithIndexData? ReadWithIndexData(long timestamp);
     public RecordWithIndexData? ReadLatestWithIndexData();
+    public IndexDataRecord? ReadIndexData(long timestamp);
+    public IndexDataRecord? ReadLatestIndexData();
 
     public QueryIterator Query(long startTimestamp, long endTimestamp);
     public IReadOnlyList<Record> QueryAll(long startTimestamp, long endTimestamp);
@@ -327,9 +330,17 @@ public sealed class Dataset : IDisposable
 ```csharp
 public sealed record Record(long Timestamp, byte[] Data);
 public sealed record RecordWithIndexData(long Timestamp, byte[] Data, byte[] IndexData);
+public sealed record IndexDataRecord(long Timestamp, byte[] IndexData);
 public sealed record LengthEntry(long Timestamp, uint Length);
 public sealed record JournalRecord(long Sequence, byte[] Data);
 ```
+
+`ReadIndexData` / `ReadLatestIndexData` return only the timestamp and fixed-length
+index bytes: `null` is the absence representation, a matched zero-width slot is a
+present record with an empty `IndexData` array, and latest never falls back to an
+earlier record. `WriteIndexData` forwards the signed 32-bit byte offset and patch to
+the Rust core; missing or deleted targets fail with `NotFound`, invalid offsets or
+ranges fail with `InvalidData`, and the business payload is never touched.
 
 Returned `byte[]` must be owned by the caller. The facade should defensively copy arrays at public boundaries unless implementation tests prove generated UniFFI already provides independent ownership.
 
@@ -538,7 +549,7 @@ Each integration test must use an isolated temporary directory.
 | Config | defaults, options objects, read-only tri-state |
 | Lifecycle | create/open/drop/recreate datasets, open by identifier |
 | Dataset IO | write, write now, append, append now, delete, read, read latest, flush |
-| Dataset index data IO | write/append with index data, read/read latest with index data |
+| Dataset index data IO | write/append with index data, read/read latest with index data, index-only reads and partial patches |
 | Query | iterator, query all, exist bitmap, read length, query length, sparse backfill ordering and live iterator resumption |
 | Persistence | close/reopen and data survives |
 | Inspect | dataset info/state nullability and numeric fields |

@@ -24,6 +24,8 @@ timslite 仍处于 0.x 早期发布阶段。已发布到 crates.io、PyPI、npm�
 - Node.js wrapper 位于 [wrapper/nodejs](wrapper/nodejs)。
 - Java wrapper 位于 [wrapper/java](wrapper/java)。
 - .NET wrapper 位于 [wrapper/dotnet](wrapper/dotnet)。
+
+这些绑定均支持[索引专用点读与部分写入](docs/design/dataset-index-data.md)：可单独读取指定记录（或最新已写记录）的索引字节，也可原地覆盖索引字节的一段，无需读取或重写业务正文。
 - 官方包已覆盖 Rust、Python、Node.js、Java 和 .NET 生态。
 - CI 已覆盖 Rust format、clippy、unit/integration tests 和 Python wrapper tests。
 - 性能基准仍在后续完善中；`benches/` 目录已存在，但 benchmark target 还不是必过验证项。

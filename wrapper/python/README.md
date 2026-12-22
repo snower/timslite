@@ -94,6 +94,26 @@ mismatches raise `TmslInvalidDataError`. The write/append variants are
 `write_with_index_data`, `write_now_with_index_data`,
 `append_with_index_data` and `append_now_with_index_data`.
 
+Index-only reads and partial patches avoid loading the business payload:
+
+```python
+ds.write_with_index_data(100, b"reading", b"\x01\x02\x03\x04")
+assert ds.read_index_data(100) == (100, b"\x01\x02\x03\x04")
+assert ds.read_latest_index_data() == (100, b"\x01\x02\x03\x04")
+
+ds.write_index_data(100, 1, b"\x09\x08")
+assert ds.read_index_data(100) == (100, b"\x01\x09\x08\x04")
+assert ds.read(100) == (100, b"reading")  # business payload is unchanged
+```
+
+`read_index_data(timestamp)` and `read_latest_index_data()` return
+`(timestamp, index_data)` or `None`; the latest read never falls back to an
+earlier timestamp, and a zero-width dataset returns `(timestamp, b"")` on a hit.
+`write_index_data(timestamp, offset, index_data)` overwrites a subrange of an
+existing record's custom index bytes; invalid offsets raise
+`TmslInvalidDataError` and missing or deleted targets raise `TmslNotFoundError`.
+On a read-only store both reads work and `write_index_data` is rejected.
+
 ### Filtered Queries
 
 Compile a reusable filter against the dataset's fixed-length index data and pass

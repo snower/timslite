@@ -22,6 +22,7 @@
 | NODE-10 | 集成测试 | ✅ 完成 | 77 tests, 6 test files |
 | NODE-11 | 稀疏索引预留与乱序补点 | ✅ 完成 | `indexReservedSize`, backfill 回归 |
 | NODE-12 | 索引过滤查询 | ✅ 完成 | `compileIndexFilter`, filtered query/bitmap/length/iterators |
+| NODE-13 | 索引专用读写 | ✅ 完成 | `readIndexData`, `readLatestIndexData`, `writeIndexData` |
 
 实现与集成测试完成。
 
@@ -525,6 +526,47 @@ wrapper/nodejs/
 
 - Node 用户可直接用原生对象/数组构造过滤器, 不丢失 64 位整数精度。
 - 过滤查询与未过滤查询共享相同的投影类型和生命周期语义。
+
+---
+
+## Phase NODE-13: 索引专用读写
+
+文件:
+
+- Modify: `wrapper/nodejs/src/dataset.rs`
+- Modify: `wrapper/nodejs/src/types.rs`
+- Modify: `wrapper/nodejs/index.d.ts`
+- Modify: `wrapper/nodejs/auto-generated.d.ts`
+- Modify: `wrapper/nodejs/tests/dataset.test.ts`
+- Modify: `wrapper/nodejs/README.md`
+- Modify: `wrapper/nodejs/design.md`
+
+任务:
+
+- [x] 实现 `Dataset.readIndexData(timestamp)`。
+  - 返回 `[bigint, Buffer] | null`, 不读取业务正文。
+  - 不存在、已删除或 latest 无值时返回 `null`; 零宽索引返回空 `Buffer`。
+- [x] 实现 `Dataset.readLatestIndexData()`。
+  - 读取 `latest_written_timestamp` 对应索引数据, 不回退。
+- [x] 实现 `Dataset.writeIndexData(timestamp, indexDataOffset, indexData)`。
+  - 将 `number | bigint` 偏移按 safe integral / `i32` 范围转换为有符号 32 位整数, 拒绝回绕、越界和负值。
+  - 权限、范围、retention、目标校验与 Journal 由 Rust 核心负责; 空 patch 校验后 no-op。
+- [x] 添加测试:
+  - `[1, 2, 3, 4]` 在 offset `1` patch `[9, 8]` 后返回 `[1, 9, 8, 4]`, 正文不变。
+  - 缺失、删除和 latest 不回退返回 `null`。
+  - 零宽索引返回存在空值。
+  - 负值、越界、回绕、分数及只读/关闭状态报错且不修改数据。
+- [x] 验证:
+  - `npm run build --prefix wrapper/nodejs`
+  - `npm test --prefix wrapper/nodejs`
+  - `cargo check --manifest-path wrapper/nodejs/Cargo.toml --all-targets`
+  - `cargo test --manifest-path wrapper/nodejs/Cargo.toml -- --test-threads=1`
+  - `cargo fmt --manifest-path wrapper/nodejs/Cargo.toml -- --check`
+
+验收标准:
+
+- Node 用户可直接索引专用读取和部分 patch, 语义与 Rust 核心一致。
+- 索引专用读写不读取或修改业务正文。
 
 ---
 

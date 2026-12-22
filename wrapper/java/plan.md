@@ -22,8 +22,9 @@
 | JAVA-10 | 跨层文档同步 | ✅ 完成 | root README/design/plan, wrapper design/plan updates |
 | JAVA-11 | Index filter 查询 | ✅ 完成 | `compileIndexFilter` + 5 filtered queries, 123 tests |
 | JAVA-12 | Index struct codec | ✅ 完成 | `compileIndexStruct` + detached `CompiledIndexStruct`, `IndexStructTest` |
+| JAVA-13 | Index data partial I/O | ✅ 完成 | `readIndexData` / `readLatestIndexData` / `writeIndexData`, `IndexDataRecord` |
 
-当前所有阶段已完成。`IndexStructTest` 覆盖 boxed/BigInteger 映射、字节序、生命周期与错误路径；完整测试集由发布流程统一运行。
+当前所有阶段已完成。`IndexStructTest` 覆盖 boxed/BigInteger 映射、字节序、生命周期与错误路径；`IndexDataTest` 覆盖只读索引读取、部分覆盖、零宽索引与错误路径；完整测试集由发布流程统一运行。
 
 ---
 
@@ -585,6 +586,34 @@ wrapper/java/
 - `cargo test --manifest-path wrapper/java/native/Cargo.toml` 通过。
 - `mvn -f wrapper/java/pom.xml javadoc:javadoc` 通过。
 - 旧查询签名与返回类型保持不变。
+
+---
+
+## Phase JAVA-13: Index data partial I/O
+
+文件:
+
+- Create: `src/main/java/io/github/snower/timslite/IndexDataRecord.java`
+- Modify: `src/main/java/io/github/snower/timslite/Dataset.java`
+- Modify: `native/src/timslite.udl`
+- Modify: `native/src/bridge.rs`
+- Modify: `native/src/lib.rs`
+- Regenerate: `generated/uniffi/**`
+- Modify: `src/test/java/io/github/snower/timslite/IndexDataTest.java`
+- Modify: `design.md`, `plan.md`, `README.md`
+
+任务:
+
+- [x] 先写失败测试: 索引 `[1,2,3,4]` 偏移 1 写入 `[9,8]`，覆盖三种 API、缺失、零宽、无效偏移和正文不变。
+- [x] UDL/bridge 暴露 `read_index_data`、`read_latest_index_data`、`write_index_data` 和 `IndexDataRecord`。
+- [x] Java facade 增加 `readIndexData`、`readLatestIndexData`、`writeIndexData` 与 `IndexDataRecord`。
+- [x] 校验和日志等行为委托给 Rust core，保持现有方法与类型不变。
+- [x] 更新本地 API 文档。
+
+验收标准:
+
+- 三个索引专用 API 的 Java 测试通过。
+- 旧公开签名保持不变。
 
 ---
 

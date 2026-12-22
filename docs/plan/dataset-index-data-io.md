@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- 不改变磁盘段格式、普通写入语义或 wrapper API；没有审核确认不提交 Git。
+- 核心阶段不改变磁盘段格式、普通写入语义或 wrapper API；绑定由[独立实施清单](../superpowers/plans/2026-12-22-wrapper-index-data-io.md)追踪。没有审核确认不提交 Git。
 - 文件系统测试以 `--test-threads=1` 运行。三个公开方法必须使用架构文档中的签名。
 
 ## Review Focus

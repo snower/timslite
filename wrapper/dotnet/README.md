@@ -96,6 +96,36 @@ Index data length must match `IndexDataSize` (including `0`), and a mismatch
 fails before mutating the dataset. Missing reads return `null`, matching the
 ordinary point-read convention.
 
+For index-only access, use `ReadIndexData` / `ReadLatestIndexData` to read just the
+timestamp and fixed-length index bytes without touching record bodies, and
+`WriteIndexData` to patch a subrange in place:
+
+```csharp
+using Timslite;
+
+using var store = Store.Open("/path/to/data");
+store.CreateDataset("indexed", "io", new CreateDatasetOptions
+{
+    Config = new DatasetConfig { IndexDataSize = 4 },
+});
+
+using var ds = store.OpenDataset("indexed", "io");
+ds.WriteWithIndexData(100, new byte[] { 0x01 }, new byte[] { 1, 2, 3, 4 });
+
+ds.WriteIndexData(100, 1, new byte[] { 9, 8 });
+var index = ds.ReadIndexData(100);
+// index.Timestamp == 100, index.IndexData == { 1, 9, 8, 4 }
+var latest = ds.ReadLatestIndexData();
+```
+
+`ReadIndexData` / `ReadLatestIndexData` return `null` when no visible record exists
+(including deleted or expired records); latest never falls back to an earlier record.
+A matched dataset with `IndexDataSize = 0` returns a present record with an empty
+`IndexData` array. `WriteIndexData` takes a signed 32-bit byte offset, validates the
+existing target record even for an empty patch, rejects out-of-range offsets or patches
+with `InvalidData` and missing/deleted targets with `NotFound`, and leaves the record
+body unchanged.
+
 ## Index Filtering
 
 Datasets with a fixed `IndexDataSize` can filter queries by predicates over the

@@ -129,6 +129,31 @@ convention as `writeNow` / `appendNow`. `Record` and the existing methods are
 unchanged; `readWithIndexData` / `readLatestWithIndexData` return `null` when
 the record is absent, deleted, or expired.
 
+To read or patch only the index region without loading the business payload,
+use the index-only methods:
+
+```java
+try (Dataset ds = store.openDataset("metrics", "indexed")) {
+    // Timestamp plus index bytes only; payload is not read.
+    IndexDataRecord index = ds.readIndexData(1700000000L);
+    if (index != null) {
+        long ts = index.getTimestamp();
+        byte[] bytes = index.getIndexData();
+    }
+    IndexDataRecord latestIndex = ds.readLatestIndexData(); // no fallback
+
+    // Overwrite a subrange in place; signed 32-bit offset, range checked.
+    ds.writeIndexData(1700000000L, 1, new byte[]{9, 8});
+}
+```
+
+`readIndexData` / `readLatestIndexData` return `null` when the exact timestamp
+is absent, deleted, or expired; the latest read does not fall back to an
+earlier record. A zero-width index returns a present empty array.
+`writeIndexData` validates that the target record exists and that
+`offset + indexData.length` stays within the configured index data size even
+for an empty slice. The business payload and other index bytes are untouched.
+
 ### Querying Data with Range
 
 ```java

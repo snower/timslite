@@ -104,6 +104,21 @@ impl Dataset {
     }
 
     #[napi]
+    pub fn write_index_data(
+        &self,
+        timestamp: BigInt,
+        index_data_offset: Either<BigInt, f64>,
+        index_data: Buffer,
+    ) -> napi::Result<()> {
+        if self.read_only {
+            return Err(errors::invalid_data("dataset is read-only"));
+        }
+        let ts = types::bigint_to_i64(&timestamp)?;
+        let offset = types::offset_to_i32(&index_data_offset, "indexDataOffset")?;
+        errors::wrap(self.inner.write_index_data(ts, offset, &index_data))
+    }
+
+    #[napi]
     pub fn delete(&self, timestamp: BigInt) -> napi::Result<()> {
         if self.read_only {
             return Err(errors::invalid_data("dataset is read-only"));
@@ -150,6 +165,23 @@ impl Dataset {
                 types::vec_to_buffer(data),
                 types::vec_to_buffer(index_data),
             )
+        }))
+    }
+
+    #[napi]
+    pub fn read_index_data(&self, timestamp: BigInt) -> napi::Result<Option<(BigInt, Buffer)>> {
+        let ts = types::bigint_to_i64(&timestamp)?;
+        let result = errors::wrap(self.inner.read_index_data(ts))?;
+        Ok(result.map(|(ts, index_data)| {
+            (types::i64_to_bigint(ts), types::vec_to_buffer(index_data))
+        }))
+    }
+
+    #[napi]
+    pub fn read_latest_index_data(&self) -> napi::Result<Option<(BigInt, Buffer)>> {
+        let result = errors::wrap(self.inner.read_latest_index_data())?;
+        Ok(result.map(|(ts, index_data)| {
+            (types::i64_to_bigint(ts), types::vec_to_buffer(index_data))
         }))
     }
 

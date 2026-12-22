@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.nio.file.Path;
 
 import io.github.snower.timslite.errors.InvalidDataException;
+import io.github.snower.timslite.errors.NotFoundException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -14,9 +15,13 @@ class IndexDataTest {
     Path tempDir;
 
     private Dataset openIndexedDataset(Store store, String name, String type) {
+        return openIndexedDataset(store, name, type, 3L);
+    }
+
+    private Dataset openIndexedDataset(Store store, String name, String type, long indexDataSize) {
         store.createDataset(name, type, CreateDatasetOptionsBuilder.builder()
                 .config(DatasetConfigBuilder.builder()
-                        .indexDataSize(3L)
+                        .indexDataSize(indexDataSize)
                         .build())
                 .build());
         return store.openDataset(name, type);
@@ -126,6 +131,103 @@ class IndexDataTest {
                     assertArrayEquals(new byte[]{3}, appended.getData());
                 }
                 assertArrayEquals(new byte[]{4, 5, 6}, appended.getIndexData());
+            } finally {
+                dataset.close();
+            }
+        } finally {
+            store.close();
+        }
+    }
+
+    @Test
+    void readIndexDataAndPatchSubrange() {
+        Store store = Store.open(tempDir.toString());
+        try {
+            Dataset dataset = openIndexedDataset(store, "idxio", "metrics", 4L);
+            try {
+                dataset.writeWithIndexData(100L, new byte[]{'b', 'o', 'd', 'y'},
+                        new byte[]{1, 2, 3, 4});
+
+                IndexDataRecord exact = dataset.readIndexData(100L);
+                assertNotNull(exact);
+                assertEquals(100L, exact.getTimestamp());
+                assertArrayEquals(new byte[]{1, 2, 3, 4}, exact.getIndexData());
+
+                IndexDataRecord latest = dataset.readLatestIndexData();
+                assertNotNull(latest);
+                assertEquals(100L, latest.getTimestamp());
+                assertArrayEquals(new byte[]{1, 2, 3, 4}, latest.getIndexData());
+
+                dataset.writeIndexData(100L, 1, new byte[]{9, 8});
+
+                assertArrayEquals(new byte[]{1, 9, 8, 4},
+                        dataset.readIndexData(100L).getIndexData());
+                assertArrayEquals(new byte[]{1, 9, 8, 4},
+                        dataset.readLatestIndexData().getIndexData());
+                Record body = dataset.read(100L);
+                assertNotNull(body);
+                assertArrayEquals(new byte[]{'b', 'o', 'd', 'y'}, body.getData());
+
+                // Empty patches are validated no-ops.
+                dataset.writeIndexData(100L, 2, new byte[0]);
+                assertArrayEquals(new byte[]{1, 9, 8, 4},
+                        dataset.readIndexData(100L).getIndexData());
+
+                assertNull(dataset.readIndexData(999L));
+                assertThrows(NotFoundException.class,
+                        () -> dataset.writeIndexData(999L, 0, new byte[]{1}));
+                assertThrows(InvalidDataException.class,
+                        () -> dataset.writeIndexData(100L, -1, new byte[]{9}));
+                assertThrows(InvalidDataException.class,
+                        () -> dataset.writeIndexData(100L, 3, new byte[]{9, 8}));
+                assertThrows(InvalidDataException.class,
+                        () -> dataset.writeIndexData(100L, 4, new byte[]{9}));
+                assertThrows(InvalidDataException.class,
+                        () -> dataset.writeIndexData(100L, Integer.MAX_VALUE, new byte[]{9}));
+                assertArrayEquals(new byte[]{1, 9, 8, 4},
+                        dataset.readIndexData(100L).getIndexData());
+                assertArrayEquals(new byte[]{'b', 'o', 'd', 'y'}, dataset.read(100L).getData());
+
+                dataset.delete(100L);
+                assertNull(dataset.readIndexData(100L));
+                assertNull(dataset.readLatestIndexData());
+            } finally {
+                dataset.close();
+            }
+        } finally {
+            store.close();
+        }
+    }
+
+    @Test
+    void zeroWidthIndexDataReadsAndPatchValidation() {
+        Store store = Store.open(tempDir.toString());
+        try {
+            Dataset dataset = openIndexedDataset(store, "idxzero", "metrics", 0L);
+            try {
+                assertNull(dataset.readIndexData(7L));
+                assertNull(dataset.readLatestIndexData());
+
+                dataset.write(7L, new byte[]{5, 6});
+
+                IndexDataRecord exact = dataset.readIndexData(7L);
+                assertNotNull(exact);
+                assertEquals(7L, exact.getTimestamp());
+                assertArrayEquals(new byte[0], exact.getIndexData());
+
+                IndexDataRecord latest = dataset.readLatestIndexData();
+                assertNotNull(latest);
+                assertEquals(7L, latest.getTimestamp());
+                assertArrayEquals(new byte[0], latest.getIndexData());
+
+                dataset.writeIndexData(7L, 0, new byte[0]);
+                assertThrows(InvalidDataException.class,
+                        () -> dataset.writeIndexData(7L, 1, new byte[0]));
+                assertThrows(InvalidDataException.class,
+                        () -> dataset.writeIndexData(7L, -1, new byte[0]));
+                assertThrows(InvalidDataException.class,
+                        () -> dataset.writeIndexData(7L, 0, new byte[]{1}));
+                assertArrayEquals(new byte[]{5, 6}, dataset.read(7L).getData());
             } finally {
                 dataset.close();
             }
