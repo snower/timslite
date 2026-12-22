@@ -1,4 +1,4 @@
-﻿//! Journal integration tests.
+//! Journal integration tests.
 
 use std::fs;
 use std::path::PathBuf;
@@ -61,6 +61,231 @@ fn create_journaled_dataset(
         dataset_type,
         Some(DataSetConfigBuilder::from_store(config).enable_journal(true)),
     )
+}
+
+#[test]
+fn journal_index_data_events_capture_explicit_full_values() {
+    let dir = temp_dir("index_full_events");
+    let config = test_config();
+    let mut store = Store::open(&dir, config.clone()).unwrap();
+    let dataset = store
+        .create_dataset_with_config(
+            "indexed",
+            "data",
+            Some(
+                DataSetConfigBuilder::from_store(&config)
+                    .index_data_size(4)
+                    .enable_journal(true),
+            ),
+        )
+        .unwrap();
+    dataset.write(1, b"plain").unwrap();
+    dataset.write_with_index_data(2, b"write", &[0; 4]).unwrap();
+    dataset
+        .append_with_index_data(2, b" append", &[1, 2, 3, 4])
+        .unwrap();
+    dataset.append_with_index_data(2, b"", &[5; 4]).unwrap();
+
+    let rows = store.journal_query(1, i64::MAX).unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(!rows[1].1.ends_with(&[0x13, 4, 0, 0, 0, 0, 0, 0, 0]));
+    assert!(rows[2].1.ends_with(&[0x13, 4, 0, 0, 0, 0, 0, 0, 0]));
+    assert!(rows[3].1.ends_with(&[0x13, 4, 0, 0, 0, 1, 2, 3, 4]));
+    dataset
+        .write_with_index_data(2, b"correction", &[5; 4])
+        .unwrap();
+    dataset
+        .write_with_index_data(1, b"out of order", &[6; 4])
+        .unwrap();
+    dataset
+        .append_with_index_data(3, b"forward", &[7; 4])
+        .unwrap();
+    let later = store.journal_query(1, i64::MAX).unwrap();
+    assert_eq!(&later[..4], &rows);
+    assert_eq!(later.len(), 7);
+    for (row, (kind, byte)) in later[4..].iter().zip([(0x11, 5), (0x11, 6), (0x13, 7)]) {
+        assert_eq!(row.1[0], kind);
+        assert!(row.1.ends_with(&[0x13, 4, 0, 0, 0, byte, byte, byte, byte]));
+    }
+    drop(dataset);
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn journal_index_data_events_reject_impossible_raw_record_before_mutation() {
+    let dir = temp_dir("index_preflight");
+    let config = StoreConfig::builder()
+        .enable_background_thread(false)
+        .data_segment_size(4096)
+        .initial_data_segment_size(4096)
+        .build();
+    let mut store = Store::open(&dir, config.clone()).unwrap();
+    let dataset = store
+        .create_dataset_with_config(
+            "indexed",
+            "data",
+            Some(
+                DataSetConfigBuilder::from_store(&config)
+                    .index_data_size(4096)
+                    .enable_journal(true),
+            ),
+        )
+        .unwrap();
+    dataset.write(1, b"original").unwrap();
+    let sequence = store.journal_latest_sequence().unwrap();
+    assert!(matches!(
+        dataset.write_with_index_data(1, b"modified", &[1; 4096]),
+        Err(timslite::TmslError::InvalidData(_))
+    ));
+    assert_eq!(dataset.read(1).unwrap(), Some((1, b"original".to_vec())));
+    assert_eq!(store.journal_latest_sequence().unwrap(), sequence);
+    drop(dataset);
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn journal_index_data_events_deliver_only_nonempty_patches() {
+    let dir = temp_dir("index_patch_events");
+    let config = test_config();
+    let mut store = Store::open(&dir, config.clone()).unwrap();
+    let dataset = store
+        .create_dataset_with_config(
+            "indexed",
+            "data",
+            Some(
+                DataSetConfigBuilder::from_store(&config)
+                    .index_data_size(4)
+                    .enable_journal(true),
+            ),
+        )
+        .unwrap();
+    dataset.write(1, b"payload").unwrap();
+    let queue = store.open_journal_queue().unwrap();
+    let consumer = queue.open_consumer("patches").unwrap();
+    let data_queue = dataset.open_queue().unwrap();
+    let data_consumer = data_queue.open_consumer("unchanged").unwrap();
+    dataset.write_index_data(1, 4, &[]).unwrap();
+    dataset.write_index_data(1, 1, &[9, 8]).unwrap();
+    let (sequence, bytes) = consumer.poll(Duration::ZERO).unwrap().unwrap();
+    assert_eq!(sequence, 3);
+    assert_eq!(bytes[0], 0x14);
+    assert_eq!(
+        &bytes[3..],
+        &[0x13, 2, 0, 0, 0, 9, 8, 0x14, 1, 0, 0, 0, 0, 0, 0, 0, 0x15, 1, 0, 0, 0]
+    );
+    assert!(data_consumer.poll(Duration::ZERO).unwrap().is_none());
+    assert_eq!(
+        dataset.read_index_data(1).unwrap(),
+        Some((1, vec![0, 9, 8, 0]))
+    );
+    assert_eq!(store.journal_latest_sequence().unwrap(), Some(3));
+    drop(data_consumer);
+    drop(data_queue);
+    drop(consumer);
+    drop(queue);
+    drop(dataset);
+    drop(store);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn journal_index_data_events_append_failure_keeps_commit_and_log_prefix() {
+    let dir = temp_dir("index_append_failure");
+    let config = StoreConfig::builder()
+        .enable_background_thread(false)
+        .data_segment_size(4096)
+        .initial_data_segment_size(4096)
+        .index_segment_size(512 * 1024)
+        .initial_index_segment_size(512 * 1024)
+        .build();
+    let mut store = Store::open(&dir, config.clone()).unwrap();
+    let dataset = store
+        .create_dataset_with_config(
+            "indexed",
+            "data",
+            Some(
+                DataSetConfigBuilder::from_store(&config)
+                    .index_data_size(300_000)
+                    .enable_journal(true),
+            ),
+        )
+        .unwrap();
+    dataset.write(1, b"original").unwrap();
+    let prefix = store.journal_query(1, 2).unwrap();
+    // Force SINGLE_RECORD to use actual compression before discovering that
+    // the encoded record cannot fit in a fresh journal segment.
+    let mut state = 123_456_789u64;
+    let patch: Vec<u8> = (0..300_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    assert!(matches!(
+        dataset.write_with_index_data(1, b"modified", &patch),
+        Err(timslite::TmslError::SegmentFull)
+    ));
+    assert_eq!(
+        dataset.read_with_index_data(1).unwrap(),
+        Some((1, b"modified".to_vec(), patch))
+    );
+    assert_eq!(store.journal_latest_sequence().unwrap(), Some(2));
+    assert_eq!(store.journal_query(1, 3).unwrap(), prefix);
+    dataset.flush().unwrap();
+    drop(dataset);
+    store.close().unwrap();
+    let reopened = Store::open(&dir, config).unwrap();
+    assert_eq!(reopened.journal_latest_sequence().unwrap(), Some(2));
+    assert_eq!(reopened.journal_query(1, 3).unwrap(), prefix);
+    assert!(reopened.journal_read(3).unwrap().is_none());
+    drop(reopened);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn journal_index_data_events_follow_both_enable_flags() {
+    for (store_enabled, dataset_enabled) in [(false, true), (true, false)] {
+        let dir = temp_dir("index_event_toggles");
+        let config = StoreConfig::builder()
+            .enable_background_thread(false)
+            .enable_journal(store_enabled)
+            .build();
+        let mut store = Store::open(&dir, config.clone()).unwrap();
+        let dataset = store
+            .create_dataset_with_config(
+                "indexed",
+                "data",
+                Some(
+                    DataSetConfigBuilder::from_store(&config)
+                        .index_data_size(4)
+                        .enable_journal(dataset_enabled),
+                ),
+            )
+            .unwrap();
+        dataset
+            .write_with_index_data(1, b"payload", &[1; 4])
+            .unwrap();
+        dataset.write_index_data(1, 2, &[8]).unwrap();
+        assert_eq!(
+            dataset.read_index_data(1).unwrap(),
+            Some((1, vec![1, 1, 8, 1]))
+        );
+        if store_enabled {
+            assert_eq!(store.journal_latest_sequence().unwrap(), None);
+        } else {
+            assert!(matches!(
+                store.journal_latest_sequence(),
+                Err(timslite::TmslError::NotFound(_))
+            ));
+        }
+        drop(dataset);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 fn write_with_mmap_release_retry(path: &std::path::Path, data: &[u8]) {

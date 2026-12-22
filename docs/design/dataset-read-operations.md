@@ -12,6 +12,8 @@
 | `read_latest()` | `Option<(i64, Vec<u8>)>` | 读取最大已写 timestamp 对应记录 | 是 |
 | `read_with_index_data(ts)` | `Option<(i64, Vec<u8>, Vec<u8>)>` | 读取精确 timestamp 的正文和固定长度索引数据 | 是 |
 | `read_latest_with_index_data()` | `Option<(i64, Vec<u8>, Vec<u8>)>` | 读取最大已写 timestamp 的正文和固定长度索引数据，不回退 | 是 |
+| `read_index_data(ts)` | `Option<(i64, Vec<u8>)>` | 只读取精确 timestamp 的固定长度索引数据 | 否 |
+| `read_latest_index_data()` | `Option<(i64, Vec<u8>)>` | 只读取最大已写 timestamp 的索引数据，不回退 | 否 |
 | `query(start, end)` | `Vec<(i64, Vec<u8>)>` | 范围查询完整记录 | 是 |
 | `query_iter(start, end)` | `QueryIterator` | 惰性范围查询迭代器 | 是 (按需) |
 | `read_exist(ts)` | `bool` | 检查单个时间戳当前是否有可见数据 | **否** |
@@ -30,6 +32,8 @@
 两个 `*_with_index_data` 点读 API 的第三项恰好为 `index_data_size` 字节，不含对齐填充；它们不做过滤。四个 `*_with_index_filter` 点读 API 保留原返回类型，未命中时返回 `None` 或 `false`；过滤版 latest 不回退。详见[索引过滤设计](index-filter-query.md)。
 
 ---
+
+索引专用点读返回 `Result<Option<(i64, Vec<u8>)>>`。不存在、已删除、空洞或过期返回 `None`；命中零宽索引返回 `Some((ts, vec![]))`。它们不打开业务数据段、不解压或验证正文。详见[索引数据读写架构](dataset-index-data.md#索引专用点读)。
 
 ## 二、现有接口
 

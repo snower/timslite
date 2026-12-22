@@ -23,6 +23,7 @@ use crate::index::segment::{last_entry_timestamp, IndexEntry, IndexSegment, BLOC
 use crate::index::{
     ArchivedIndexTimestampRangeSink, IndexEntryPosition, PreparedIndexDataUpdate, TimeIndex,
 };
+use crate::journal::JournalRecordKind;
 use crate::meta::DataSetMeta;
 use crate::query::hot_block::HotBlockCache;
 use crate::query::iter::QueryIterator;
@@ -96,7 +97,18 @@ impl ArchivedIndexTimestampRangeSink for DatasetStateFile {
 }
 
 pub(crate) trait DataSetJournalSink: Send + Sync {
-    fn record_write(&self, identifier: u64, entry: IndexEntry) -> Result<()>;
+    fn preflight_index_event(
+        &self,
+        kind: JournalRecordKind,
+        identifier: u64,
+        index_data_len: usize,
+    ) -> Result<()>;
+    fn record_write(
+        &self,
+        identifier: u64,
+        entry: IndexEntry,
+        index_data: Option<&[u8]>,
+    ) -> Result<()>;
     fn record_delete(&self, identifier: u64, entry: IndexEntry) -> Result<()>;
     fn record_append(
         &self,
@@ -104,6 +116,14 @@ pub(crate) trait DataSetJournalSink: Send + Sync {
         entry: IndexEntry,
         data_offset: u32,
         data_len: u32,
+        index_data: Option<&[u8]>,
+    ) -> Result<()>;
+    fn record_index_data_write(
+        &self,
+        identifier: u64,
+        timestamp: i64,
+        index_data_offset: u32,
+        index_data: &[u8],
     ) -> Result<()>;
 }
 
@@ -429,6 +449,18 @@ impl DataSet {
         })
     }
 
+    /// Overwrite a subrange of the custom index region for an existing record.
+    pub fn write_index_data(
+        &self,
+        timestamp: i64,
+        index_data_offset: i32,
+        index_data: &[u8],
+    ) -> Result<()> {
+        self.with_open_inner(|inner| {
+            inner.write_index_data(timestamp, index_data_offset, index_data)
+        })
+    }
+
     pub fn delete(&self, timestamp: i64) -> Result<()> {
         self.with_open_inner(|inner| inner.delete(timestamp))
     }
@@ -451,6 +483,16 @@ impl DataSet {
     #[allow(clippy::type_complexity)]
     pub fn read_latest_with_index_data(&self) -> Result<Option<(i64, Vec<u8>, Vec<u8>)>> {
         self.with_open_inner(|inner| inner.read_latest_with_index_data())
+    }
+
+    /// Read only the custom index data for an exact existing timestamp.
+    pub fn read_index_data(&self, timestamp: i64) -> Result<Option<(i64, Vec<u8>)>> {
+        self.with_open_inner(|inner| inner.read_index_data(timestamp))
+    }
+
+    /// Read the custom index data for the latest written timestamp.
+    pub fn read_latest_index_data(&self) -> Result<Option<(i64, Vec<u8>)>> {
+        self.with_open_inner(|inner| inner.read_latest_index_data())
     }
 
     pub fn read_exist(&self, timestamp: i64) -> Result<bool> {
@@ -1343,6 +1385,81 @@ impl DataSetInner {
         self.write_inner(timestamp, data, Some(index_data))
     }
 
+    /// Overwrite a subrange of the custom index region for an existing real
+    /// slot. An empty patch validates the target and is a no-op.
+    pub fn write_index_data(
+        &mut self,
+        timestamp: i64,
+        index_data_offset: i32,
+        index_data: &[u8],
+    ) -> Result<()> {
+        if self.runtime_context.read_only {
+            return Err(TmslError::InvalidData(
+                "read-only dataset cannot be written".into(),
+            ));
+        }
+        let wire_offset = u32::try_from(index_data_offset).map_err(|_| {
+            TmslError::InvalidData(format!(
+                "index data offset {} must be non-negative",
+                index_data_offset
+            ))
+        })?;
+        let offset = usize::try_from(wire_offset).map_err(|_| {
+            TmslError::InvalidData("index data offset exceeds addressable range".into())
+        })?;
+        let end = offset
+            .checked_add(index_data.len())
+            .ok_or_else(|| TmslError::InvalidData("index data patch range overflow".into()))?;
+        if end > self.config.index_data_size as usize {
+            return Err(TmslError::InvalidData(format!(
+                "index data patch [{}..{}) exceeds index_data_size {}",
+                offset, end, self.config.index_data_size
+            )));
+        }
+        self.ensure_not_expired(timestamp)?;
+        let journal = self.runtime_context.journal.as_ref();
+        let guard = match self
+            .time_index
+            .prepare_index_data_patch(timestamp, offset, index_data)?
+        {
+            PreparedIndexDataUpdate::Real(guard) => guard,
+            PreparedIndexDataUpdate::Filler => {
+                return Err(TmslError::NotFound(format!(
+                    "index entry at timestamp {} is deleted",
+                    timestamp
+                )));
+            }
+            PreparedIndexDataUpdate::Missing => {
+                return Err(TmslError::NotFound(format!(
+                    "index entry at timestamp {} not found",
+                    timestamp
+                )));
+            }
+        };
+        if !index_data.is_empty() {
+            if let Some(journal) = journal {
+                journal.preflight_index_event(
+                    JournalRecordKind::IndexDataWrite,
+                    self.identifier,
+                    index_data.len(),
+                )?;
+            }
+        }
+        guard.commit();
+        if !index_data.is_empty() {
+            self.last_used_at = Instant::now();
+            if let Some(journal) = journal {
+                journal.record_index_data_write(
+                    self.identifier,
+                    timestamp,
+                    wire_offset,
+                    index_data,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn write_inner(
         &mut self,
         timestamp: i64,
@@ -1356,10 +1473,19 @@ impl DataSetInner {
         }
         let cache = self.scoped_block_cache();
         let journal = self.runtime_context.journal.clone();
+        if let (Some(journal), Some(bytes)) =
+            (journal.as_ref(), index_data.filter(|b| !b.is_empty()))
+        {
+            journal.preflight_index_event(
+                JournalRecordKind::DataWrite,
+                self.identifier,
+                bytes.len(),
+            )?;
+        }
         let outcome =
             self.write_with_cache_outcome_inner(timestamp, data, index_data, cache.as_deref())?;
         if let Some(journal) = journal.as_ref() {
-            journal.record_write(self.identifier, outcome.index_entry)?;
+            journal.record_write(self.identifier, outcome.index_entry, index_data)?;
         }
         Ok(())
     }
@@ -1491,6 +1617,17 @@ impl DataSetInner {
         }
         let cache = self.scoped_block_cache();
         let journal = self.runtime_context.journal.clone();
+        if !data.is_empty() {
+            if let (Some(journal), Some(bytes)) =
+                (journal.as_ref(), index_data.filter(|b| !b.is_empty()))
+            {
+                journal.preflight_index_event(
+                    JournalRecordKind::DataAppend,
+                    self.identifier,
+                    bytes.len(),
+                )?;
+            }
+        }
         let outcome =
             self.append_with_cache_outcome_inner(timestamp, data, index_data, cache.as_deref())?;
         if let (Some(outcome), Some(journal)) = (outcome, journal.as_ref()) {
@@ -1499,6 +1636,7 @@ impl DataSetInner {
                 outcome.index_entry,
                 outcome.data_offset,
                 outcome.data_len,
+                index_data,
             )?;
         }
         Ok(())
@@ -1926,6 +2064,29 @@ impl DataSetInner {
             return Ok(None);
         };
         self.read_with_index_data(timestamp)
+    }
+
+    /// Read only a copy of the custom index data for an exact timestamp.
+    pub fn read_index_data(&mut self, timestamp: i64) -> Result<Option<(i64, Vec<u8>)>> {
+        if self.is_timestamp_expired(timestamp)? {
+            return Ok(None);
+        }
+        let Some((entry, index_data)) = self
+            .time_index
+            .find_visible_entry_with_index_data(timestamp)?
+        else {
+            return Ok(None);
+        };
+        self.last_used_at = Instant::now();
+        Ok(Some((entry.timestamp, index_data)))
+    }
+
+    /// Read the latest written timestamp's custom index data; no fallback.
+    pub fn read_latest_index_data(&mut self) -> Result<Option<(i64, Vec<u8>)>> {
+        let Some(timestamp) = self.latest_written_timestamp else {
+            return Ok(None);
+        };
+        self.read_index_data(timestamp)
     }
 
     /// Check if index entry exists for the given timestamp.
@@ -7204,6 +7365,472 @@ mod tests {
         assert!(read_only
             .append_with_index_data(100, b"x", &[0, 0, 0, 0, 0])
             .is_err());
+    }
+
+    fn stale_instant() -> Instant {
+        Instant::now()
+            .checked_sub(std::time::Duration::from_secs(60))
+            .unwrap()
+    }
+
+    fn mark_dataset_stale(ds: &DataSet) -> Instant {
+        let stale = stale_instant();
+        ds.inner.lock().unwrap().last_used_at = stale;
+        stale
+    }
+
+    fn index_data_filter_4(bytes: [u8; 4]) -> CompiledIndexFilter {
+        CompiledIndexFilter::compile(
+            &vec![(
+                "<I0".to_string(),
+                crate::IndexFilterValue::U64(u32::from_le_bytes(bytes) as u64),
+            )],
+            4,
+        )
+        .unwrap()
+    }
+
+    fn create_index_data_only_io_layout(
+        name: &str,
+        index_data_size: u32,
+        continuous: u8,
+        retention_window: u64,
+    ) -> (DataSetKey, PathBuf, DataSetInner) {
+        let stride = crate::config::index_entry_stride(index_data_size).unwrap() as u64;
+        let index_segment_size = crate::header::INDEX_HEADER_SIZE + stride * 2;
+        create_with_index_layout(
+            name,
+            index_data_size,
+            continuous,
+            index_segment_size,
+            retention_window,
+        )
+    }
+
+    fn assert_index_data_write_not_found(ds: &DataSet, timestamp: i64) {
+        for bytes in [&[9][..], &[][..]] {
+            assert!(matches!(
+                ds.write_index_data(timestamp, 0, bytes),
+                Err(TmslError::NotFound(_))
+            ));
+        }
+    }
+
+    fn assert_index_data_missing(ds: &DataSet, timestamp: i64) {
+        assert!(ds.read_index_data(timestamp).unwrap().is_none());
+        assert_index_data_write_not_found(ds, timestamp);
+    }
+
+    #[test]
+    fn index_data_only_io_patch_and_filter() {
+        for continuous in [0u8, 1] {
+            let name = format!("index_data_only_io_patch_c{continuous}");
+            let (_id, _dir, inner) = create_index_data_only_io_layout(&name, 4, continuous, 0);
+            let ds = DataSet::new(inner);
+            ds.write_with_index_data(100, b"body-100", &[1, 2, 3, 4])
+                .unwrap();
+            ds.write_with_index_data(101, b"body-101", &[5, 6, 7, 8])
+                .unwrap();
+
+            let old_filter = index_data_filter_4([1, 2, 3, 4]);
+            let new_filter = index_data_filter_4([1, 9, 8, 4]);
+            assert!(ds.read_exist_with_index_filter(100, &old_filter).unwrap());
+
+            let stale = mark_dataset_stale(&ds);
+            ds.write_index_data(100, 1, &[9, 8]).unwrap();
+            assert!(ds.last_used_at() > stale);
+
+            let (ts, patched) = ds.read_index_data(100).unwrap().unwrap();
+            assert_eq!(ts, 100);
+            assert_eq!(patched, vec![1, 9, 8, 4]);
+            assert_eq!(ds.read(100).unwrap().unwrap().1, b"body-100");
+            assert_eq!(
+                ds.read_index_data(101).unwrap().unwrap().1,
+                vec![5, 6, 7, 8]
+            );
+            assert_eq!(ds.latest_written_timestamp(), Some(101));
+            assert!(!ds.read_exist_with_index_filter(100, &old_filter).unwrap());
+            assert!(ds.read_exist_with_index_filter(100, &new_filter).unwrap());
+            assert_eq!(
+                ds.read_with_index_filter(100, &new_filter)
+                    .unwrap()
+                    .unwrap()
+                    .1,
+                b"body-100"
+            );
+        }
+    }
+
+    #[test]
+    fn index_data_only_io_reads_and_access_time() {
+        for continuous in [0u8, 1] {
+            let name = format!("index_data_only_io_reads_c{continuous}");
+            let (_id, _dir, inner) = create_index_data_only_io_layout(&name, 4, continuous, 0);
+            let ds = DataSet::new(inner);
+            ds.write_with_index_data(100, b"body-100", &[1, 2, 3, 4])
+                .unwrap();
+            ds.write_with_index_data(101, b"body-101", &[5, 6, 7, 8])
+                .unwrap();
+
+            let stale = mark_dataset_stale(&ds);
+            let (ts, bytes) = ds.read_index_data(100).unwrap().unwrap();
+            assert_eq!((ts, bytes), (100, vec![1, 2, 3, 4]));
+            assert!(ds.last_used_at() > stale);
+
+            let stale = mark_dataset_stale(&ds);
+            let (ts, bytes) = ds.read_latest_index_data().unwrap().unwrap();
+            assert_eq!((ts, bytes), (101, vec![5, 6, 7, 8]));
+            assert!(ds.last_used_at() > stale);
+        }
+    }
+
+    #[test]
+    fn index_data_only_io_boundaries_and_empty_patch() {
+        for continuous in [0u8, 1] {
+            let name = format!("index_data_only_io_boundaries_c{continuous}");
+            let (_id, _dir, inner) = create_index_data_only_io_layout(&name, 4, continuous, 0);
+            let ds = DataSet::new(inner);
+            ds.write_with_index_data(100, b"body", &[1, 2, 3, 4])
+                .unwrap();
+
+            ds.write_index_data(100, 0, &[0xAA]).unwrap();
+            ds.write_index_data(100, 3, &[0xBB]).unwrap();
+            assert_eq!(
+                ds.read_index_data(100).unwrap().unwrap().1,
+                vec![0xAA, 2, 3, 0xBB]
+            );
+            assert!(ds
+                .inner
+                .lock()
+                .unwrap()
+                .time_index
+                .open_index_segments()
+                .any(|seg| !seg.is_flushed));
+
+            for (offset, bytes) in [
+                (-1, &[][..]),
+                (4, &[1][..]),
+                (5, &[][..]),
+                (3, &[1, 2][..]),
+                (0, &[1, 2, 3, 4, 5][..]),
+                (i32::MAX, &[][..]),
+            ] {
+                let err = ds.write_index_data(100, offset, bytes).unwrap_err();
+                assert!(
+                    matches!(err, TmslError::InvalidData(_)),
+                    "offset={offset} len={} err={err}",
+                    bytes.len()
+                );
+            }
+            assert_eq!(
+                ds.read_index_data(100).unwrap().unwrap().1,
+                vec![0xAA, 2, 3, 0xBB]
+            );
+
+            ds.flush().unwrap();
+            let stale = mark_dataset_stale(&ds);
+            ds.write_index_data(100, 4, &[]).unwrap();
+            ds.write_index_data(100, 0, &[]).unwrap();
+            assert_eq!(ds.last_used_at(), stale);
+            assert!(ds
+                .inner
+                .lock()
+                .unwrap()
+                .time_index
+                .open_index_segments()
+                .all(|seg| seg.is_flushed));
+            assert_eq!(
+                ds.read_index_data(100).unwrap().unwrap().1,
+                vec![0xAA, 2, 3, 0xBB]
+            );
+        }
+    }
+
+    #[test]
+    fn index_data_only_io_missing_deleted_and_latest_no_fallback() {
+        for continuous in [0u8, 1] {
+            let name = format!("index_data_only_io_missing_c{continuous}");
+            let (_id, _dir, inner) = create_index_data_only_io_layout(&name, 4, continuous, 0);
+            let ds = DataSet::new(inner);
+            ds.write_with_index_data(100, b"first", &[1, 2, 3, 4])
+                .unwrap();
+            ds.write_with_index_data(102, b"latest", &[5, 6, 7, 8])
+                .unwrap();
+
+            assert_index_data_missing(&ds, 50);
+            assert_index_data_missing(&ds, 999);
+
+            ds.delete(102).unwrap();
+            assert_eq!(ds.latest_written_timestamp(), Some(102));
+            assert_index_data_missing(&ds, 102);
+            assert!(ds.read_latest_index_data().unwrap().is_none());
+            assert_eq!(
+                ds.read_index_data(100).unwrap().unwrap().1,
+                vec![1, 2, 3, 4]
+            );
+
+            ds.delete(100).unwrap();
+            assert_index_data_missing(&ds, 100);
+            assert!(ds.read_latest_index_data().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn index_data_only_io_continuous_logical_holes() {
+        let (_id, _dir, inner) =
+            create_index_data_only_io_layout("index_data_only_io_holes", 4, 1, 0);
+        let ds = DataSet::new(inner);
+        ds.write_with_index_data(100, b"a", &[1, 2, 3, 4]).unwrap();
+        ds.write_with_index_data(110, b"b", &[5, 6, 7, 8]).unwrap();
+
+        assert_index_data_missing(&ds, 104);
+        assert_index_data_missing(&ds, 111);
+        ds.write_index_data(100, 1, &[9, 8]).unwrap();
+        assert_eq!(
+            ds.read_index_data(100).unwrap().unwrap().1,
+            vec![1, 9, 8, 4]
+        );
+        assert_eq!(
+            ds.read_index_data(110).unwrap().unwrap().1,
+            vec![5, 6, 7, 8]
+        );
+    }
+
+    #[test]
+    fn index_data_only_io_zero_width() {
+        for continuous in [0u8, 1] {
+            let name = format!("index_data_only_io_zero_c{continuous}");
+            let (_id, _dir, inner) = create_with_index_data_size(&name, 0, continuous);
+            let ds = DataSet::new(inner);
+            ds.write(7, b"zero-body").unwrap();
+
+            assert_eq!(ds.read_index_data(7).unwrap(), Some((7, Vec::<u8>::new())));
+            assert_eq!(
+                ds.read_latest_index_data().unwrap(),
+                Some((7, Vec::<u8>::new()))
+            );
+            ds.write_index_data(7, 0, &[]).unwrap();
+            assert!(ds.read_index_data(8).unwrap().is_none());
+            assert!(matches!(
+                ds.write_index_data(8, 0, &[]),
+                Err(TmslError::NotFound(_))
+            ));
+            assert!(matches!(
+                ds.write_index_data(7, 1, &[]),
+                Err(TmslError::InvalidData(_))
+            ));
+            assert!(matches!(
+                ds.write_index_data(7, 0, &[9]),
+                Err(TmslError::InvalidData(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn index_data_only_io_read_only_and_closed_handles() {
+        for continuous in [0u8, 1] {
+            let name = format!("index_data_only_io_ro_c{continuous}");
+            let (id, dir, inner) = create_index_data_only_io_layout(&name, 4, continuous, 0);
+            let ds = DataSet::new(inner);
+            ds.write_with_index_data(7, b"body-7", &[1, 2, 3, 4])
+                .unwrap();
+            ds.flush().unwrap();
+            drop(ds);
+
+            let mut ro_inner = DataSetInner::open_read_only(id.clone(), dir.clone()).unwrap();
+            ro_inner.set_runtime_context(DataSetRuntimeContext::read_only());
+            let ro = DataSet::new(ro_inner);
+            assert_eq!(ro.read_index_data(7).unwrap().unwrap().1, vec![1, 2, 3, 4]);
+            assert_eq!(
+                ro.read_latest_index_data().unwrap().unwrap().1,
+                vec![1, 2, 3, 4]
+            );
+            for bytes in [&[][..], &[0][..]] {
+                let err = ro.write_index_data(7, 0, bytes).unwrap_err();
+                assert!(matches!(err, TmslError::InvalidData(_)), "err={err}");
+            }
+            drop(ro);
+
+            let inner = DataSetInner::open(id, dir).unwrap();
+            let closed = DataSet::new(inner);
+            closed.close().unwrap();
+            for err in [
+                closed.read_index_data(7).unwrap_err(),
+                closed.read_latest_index_data().unwrap_err(),
+                closed.write_index_data(7, 0, &[]).unwrap_err(),
+            ] {
+                assert!(matches!(err, TmslError::InvalidData(_)), "err={err}");
+            }
+        }
+    }
+
+    #[test]
+    fn index_data_only_io_historical_flush_reopen_and_closed_segment() {
+        for continuous in [0u8, 1] {
+            let name = format!("index_data_only_io_history_c{continuous}");
+            let (id, dir, inner) = create_index_data_only_io_layout(&name, 4, continuous, 0);
+            let ds = DataSet::new(inner);
+            ds.write_with_index_data(100, b"body-100", &[1, 2, 3, 4])
+                .unwrap();
+            ds.write_with_index_data(101, b"body-101", &[5, 6, 7, 8])
+                .unwrap();
+            ds.write_with_index_data(102, b"body-102", &[10, 20, 30, 40])
+                .unwrap();
+            ds.write_with_index_data(103, b"body-103", &[11, 12, 13, 14])
+                .unwrap();
+            ds.write_index_data(100, 1, &[9, 8]).unwrap();
+            ds.flush().unwrap();
+            drop(ds);
+
+            let inner = DataSetInner::open(id.clone(), dir.clone()).unwrap();
+            let ds = DataSet::new(inner);
+            assert_eq!(
+                ds.read_index_data(100).unwrap().unwrap().1,
+                vec![1, 9, 8, 4]
+            );
+            assert_eq!(ds.read(100).unwrap().unwrap().1, b"body-100");
+            assert_eq!(
+                ds.read_index_data(101).unwrap().unwrap().1,
+                vec![5, 6, 7, 8]
+            );
+            assert_eq!(
+                ds.read_latest_index_data().unwrap().unwrap().1,
+                vec![11, 12, 13, 14]
+            );
+            let reopened_filter = index_data_filter_4([1, 9, 8, 4]);
+            assert!(ds
+                .read_exist_with_index_filter(100, &reopened_filter)
+                .unwrap());
+
+            ds.write_index_data(100, 3, &[0xEE]).unwrap();
+            assert_eq!(
+                ds.read_index_data(100).unwrap().unwrap().1,
+                vec![1, 9, 8, 0xEE]
+            );
+            ds.idle_close_segments().unwrap();
+            ds.write_index_data(100, 0, &[0xD0]).unwrap();
+            assert_eq!(
+                ds.read_index_data(100).unwrap().unwrap().1,
+                vec![0xD0, 9, 8, 0xEE]
+            );
+            assert_eq!(ds.read(100).unwrap().unwrap().1, b"body-100");
+            assert_eq!(
+                ds.read_index_data(101).unwrap().unwrap().1,
+                vec![5, 6, 7, 8]
+            );
+            let closed_filter = index_data_filter_4([0xD0, 9, 8, 0xEE]);
+            assert!(ds
+                .read_exist_with_index_filter(100, &closed_filter)
+                .unwrap());
+            ds.flush().unwrap();
+            drop(ds);
+
+            let inner = DataSetInner::open(id, dir).unwrap();
+            let ds = DataSet::new(inner);
+            assert_eq!(
+                ds.read_index_data(100).unwrap().unwrap().1,
+                vec![0xD0, 9, 8, 0xEE]
+            );
+            assert_eq!(ds.read(100).unwrap().unwrap().1, b"body-100");
+            assert_eq!(
+                ds.read_index_data(101).unwrap().unwrap().1,
+                vec![5, 6, 7, 8]
+            );
+            assert_eq!(
+                ds.read_latest_index_data().unwrap().unwrap().1,
+                vec![11, 12, 13, 14]
+            );
+            assert!(ds
+                .read_exist_with_index_filter(100, &closed_filter)
+                .unwrap());
+        }
+    }
+
+    #[test]
+    fn index_data_only_io_read_does_not_require_body() {
+        for continuous in [0u8, 1] {
+            let name = format!("index_data_only_io_body_c{continuous}");
+            let (id, dir, inner) = create_index_data_only_io_layout(&name, 4, continuous, 0);
+            let ds = DataSet::new(inner);
+            ds.write_with_index_data(7, b"body-7", &[1, 2, 3, 4])
+                .unwrap();
+            ds.flush().unwrap();
+            drop(ds);
+
+            let inner = DataSetInner::open(id, dir.clone()).unwrap();
+            let ds = DataSet::new(inner);
+            ds.idle_close_segments().unwrap();
+            let data_dir = dir.join("data");
+            for entry in std::fs::read_dir(&data_dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_file() {
+                    std::fs::remove_file(path).unwrap();
+                }
+            }
+            assert_eq!(ds.read_index_data(7).unwrap().unwrap().1, vec![1, 2, 3, 4]);
+            assert_eq!(
+                ds.read_latest_index_data().unwrap().unwrap().1,
+                vec![1, 2, 3, 4]
+            );
+            assert!(ds.read(7).is_err());
+            assert!(ds.read_with_index_data(7).is_err());
+        }
+    }
+
+    #[test]
+    fn index_data_only_io_negative_timestamps() {
+        for continuous in [0u8, 1] {
+            let name = format!("index_data_only_io_negative_c{continuous}");
+            let (_id, _dir, inner) = create_with_index_data_size(&name, 4, continuous);
+            let ds = DataSet::new(inner);
+            ds.write_with_index_data(-1, b"neg", &[1, 2, 3, 4]).unwrap();
+            ds.write_with_index_data(100, b"pos", &[5, 6, 7, 8])
+                .unwrap();
+
+            assert_eq!(
+                ds.read_index_data(-1).unwrap(),
+                Some((-1, vec![1, 2, 3, 4]))
+            );
+            assert!(ds.read_index_data(-2).unwrap().is_none());
+            assert_eq!(
+                ds.read_latest_index_data().unwrap(),
+                Some((100, vec![5, 6, 7, 8]))
+            );
+            ds.write_index_data(-1, 1, &[9, 8]).unwrap();
+            assert_eq!(
+                ds.read_index_data(-1).unwrap(),
+                Some((-1, vec![1, 9, 8, 4]))
+            );
+            assert_eq!(ds.read(-1).unwrap().unwrap().1, b"neg");
+            assert!(matches!(
+                ds.write_index_data(-2, 0, &[9]),
+                Err(TmslError::NotFound(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn index_data_only_io_retention_expiry() {
+        for continuous in [0u8, 1] {
+            let name = format!("index_data_only_io_retention_c{continuous}");
+            let (_id, _dir, inner) = create_index_data_only_io_layout(&name, 3, continuous, 10);
+            let ds = DataSet::new(inner);
+            ds.write_with_index_data(100, b"old", &[1, 2, 3]).unwrap();
+            ds.write_with_index_data(200, b"new", &[4, 5, 6]).unwrap();
+
+            assert!(ds.read_index_data(100).unwrap().is_none());
+            assert_eq!(
+                ds.read_latest_index_data().unwrap(),
+                Some((200, vec![4, 5, 6]))
+            );
+            for bytes in [&[9][..], &[][..]] {
+                let err = ds.write_index_data(100, 0, bytes).unwrap_err();
+                assert!(matches!(err, TmslError::Expired(_)), "err={err}");
+            }
+            ds.write_index_data(200, 1, &[9]).unwrap();
+            assert_eq!(ds.read_index_data(200).unwrap().unwrap().1, vec![4, 9, 6]);
+            assert_eq!(ds.read(200).unwrap().unwrap().1, b"new");
+        }
     }
 
     // ── Lane D regressions (unique tempfile dirs; safe to run standalone) ──

@@ -346,7 +346,9 @@ DataSet::write(timestamp, data):
 
 Rust `DataSet` 提供 `write_with_index_data(ts, data, index_data)`、`write_now_with_index_data(data, index_data)`、`append_with_index_data(ts, data, index_data)`、`append_now_with_index_data(data, index_data)`，返回 `Result<()>`。`index_data: &[u8]` 必须恰好为创建 dataset 时配置的 `index_data_size` 字节；长度错误在修改数据前返回 `InvalidData`。配置为零时只接受空切片。
 
-显式写入和非空追加会替换整个扩展区，不拼接索引数据。空追加仍是 no-op，但显式 API 仍校验索引数据长度。旧 API 新建时填零，更新已有记录时保留扩展区。delete 清零；删除后重写视为新建。队列通知、缓存失效和 Journal 语义不变；Journal 不记录扩展字节。
+显式写入和非空追加会替换整个扩展区，不拼接索引数据。空追加仍是 no-op，但显式 API 仍校验索引数据长度。普通 API 新建时填零，更新已有记录时保留扩展区。delete 清零；删除后重写视为新建。启用 Journal 时，显式写入非零宽度扩展区的完整字节放在同一条 [`0x11` / `0x13` 事件](journal.md#索引写事件与兼容性)中，不额外发 `0x14`。
+
+`DataSet::write_index_data(timestamp: i64, index_data_offset: i32, index_data: &[u8]) -> Result<()>` 只原地更新已存在、未过期记录的扩展区，不新建或复活记录。偏移从扩展区首字节开始，写入不越过 `index_data_size`。非空更新走索引段 dirty/flush，可写独立的 `0x14` Journal 事件，但不改变 latest、不通知普通 dataset queue、不失效业务数据缓存。详见[索引数据读写架构](dataset-index-data.md#索引专用部分写入)。
 > - **连续模式**: 先用 `base_timestamp` 计算逻辑 `seg_start_ts` 和 `entry_index`; 如果 segment 不存在或 `entry_index >= wrote_count`, 该位置是逻辑空洞
 > - **非连续模式**: 段内二分查找，命中才原地覆盖；未命中时的插入行为见下方「稀疏索引补点」。
 > - **崩溃边界**: 索引条目不是原子事务写入。本库不保证 crash 后保留该次更新; reopen/query 必须依靠 entry 边界、padding zero 校验、filler sentinel 和 record timestamp 校验避免返回错位数据。

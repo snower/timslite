@@ -14,6 +14,8 @@ Journal 不提供事务语义:
 - journal append 成功但 flush 前 crash: journal record 可能丢失。
 - journal append 失败不回滚已完成的主操作。
 
+[索引数据读写扩展](dataset-index-data.md)只内联自定义索引字节，不改变业务正文仍依赖源 dataset 的边界。
+
 ### 25.2 存储模型
 
 Journal 不再复用标准 `DataSet`。底层使用专用 append log, 仅保留 data segment / block / 压缩 / 扩容 / idle-close / queue 中适合 journal 的能力, 删除 TimeIndex / IndexSegment:
@@ -47,7 +49,7 @@ const JOURNAL_DATASET_TYPE: &str = "logs";
 - 普通 dataset 扫描始终跳过 `.journal`。
 - `StoreConfig.enable_journal=false` 时不创建、不打开、不追加 journal, 专用 journal API 返回 `NotFound`。
 - In Store read-only mode with journal enabled, `JournalManager` opens existing `.journal/logs` read-only and supports latest/read/query only. If `.journal/logs` does not exist, the read-only journal view is empty and no directory or file is created. `open_journal_queue` is not supported in read-only mode.
-- 普通 dataset 还拥有自己的不可变 `DataSetConfig.enable_journal` 创建参数, 默认 `false`。只有 `StoreConfig.enable_journal && DataSetConfig.enable_journal` 同时为 true 时, 该 dataset 的 create/drop/write/delete/append 才写 journal。
+- 普通 dataset 还拥有自己的不可变 `DataSetConfig.enable_journal` 创建参数, 默认 `false`。只有 `StoreConfig.enable_journal && DataSetConfig.enable_journal` 同时为 true 时, 该 dataset 的 create/drop/write/delete/append 及非空索引 patch 才写 journal。
 
 ### 25.3 Journal Sequence
 
@@ -98,7 +100,7 @@ Journal record payload 不再包含 outer `length:u16`。底层 `JournalSegment`
 约束:
 
 - parser 必须先读取 `log_type`, 再按该 `log_type` 的 schema 解析后续字段。
-- 字符串和 metadata 字段在 type 后自带 `u16 LE` length; 固定字段直接使用 schema 定义的固定字节数。
+- 字符串和 metadata 字段在 type 后自带 `u16 LE` length；`INDEX_DATA` 自带 `u32 LE` length；固定字段直接使用 schema 定义的固定字节数。
 - field order 使用 canonical 顺序: identifier 在前, 其它字段按本节列出的 type 递增顺序写入。
 - encoder 必须使用 canonical 顺序; decoder 必须拒绝缺失字段、重复字段、字段顺序错误和当前 `log_type` schema 外的字段。
 - 所有多字节整数使用 Little Endian。
@@ -125,15 +127,16 @@ schema 外的未知 type 不能安全跳过, 因为 TV 没有统一 length。当
 
 ### 25.5 日志类型
 
-Journal v1 记录五类事件:
+Journal 记录六类事件：
 
 | 日志类型 | 含义 | 触发操作 |
 |----------|------|----------|
 | `0x01` | 创建 dataset | `Store::create_dataset*` 成功创建普通 dataset |
 | `0x02` | 删除 dataset | `Store::drop_dataset*` 成功删除普通 dataset |
-| `0x11` | dataset 写入数据 | `DataSet::write*` 成功发布/更新 index entry |
+| `0x11` | dataset 写入数据 | `DataSet::write` / `write_now` 及其 `*_with_index_data` 对应方法成功发布/更新 index entry |
 | `0x12` | dataset 删除数据 | `DataSet::delete*` 成功把 index entry 标记为 filler |
 | `0x13` | dataset append 数据 | `DataSet::append*` 成功创建或追加 record |
+| `0x14` | 独立修改自定义索引数据 | `DataSet::write_index_data` 成功提交非空 patch |
 
 #### 25.5.1 `0x01` 创建 dataset
 
@@ -216,6 +219,22 @@ Offset  Size  Type       Field
 
 `0x13` 不携带 `name`/`type` 或 append bytes。consumer 必须先解析 identifier, 再通过 `Store::read_journal_source_record(dataset_identifier, index_info)` 获取完整 record, 并用 `data_offset/data_len` 理解本次追加范围。
 
+#### 索引写事件与兼容性
+
+`0x11 DataWrite` 在 `index_info` 后、`0x13 DataAppend` 在 `append_info` 后可追加一次 `0x13 INDEX_DATA` 字段。这里的 `0x13` 是**字段 tag**，不是记录类型。编码为 `u32 LE length + bytes`。显式写入非零宽度索引时记录完整替换值（包括全零值），普通写入或零宽索引省略字段；空业务 append 不产生事件。
+
+```text
+log_type = 0x14
+TV（按下列顺序，每个字段恰好一次）:
+  0x01..0x04 identifier    : canonical dataset identifier
+  0x13 INDEX_DATA          : u32 LE length + non-empty bytes
+  0x14 timestamp           : i64 LE
+  0x15 index_data_offset   : u32 LE
+```
+
+`0x14` 按 dataset identifier 与业务 timestamp 定位逻辑记录，不含 `index_info` 或业务正文。空 patch 不产生事件；`0x11` / `0x13` 的完整替换也不额外产生 `0x14`。
+
+新 decoder 同时接受有扩展和无扩展的 `0x11` / `0x13`；无扩展记录的字节布局不变。decoder 拒绝缺失必填字段、乱序、重复、未知字段、零长度 `INDEX_DATA`、截断、溢出与尾随字节。完整替换宽度及 patch 末端相对 `index_data_size` 的校验在有 dataset 配置的一侧进行。旧 decoder 会拒绝新增字段和 `0x14`；先升级结构化消费者，再部署会产生新事件的生产者。原始字节读取 API 与段存储格式不变。
 ### 25.6 Store/DataSet 集成
 
 #### Store::open
@@ -254,14 +273,17 @@ Store 管理的业务 `DataSet` 持有 `DataSetRuntimeContext`。当该 dataset 
 
 ```rust
 trait DataSetJournalSink {
-    fn record_write(&self, identifier: u64, entry: IndexEntry) -> Result<()>;
+    fn preflight_index_event(&self, kind: JournalRecordKind, identifier: u64, index_data_len: usize) -> Result<()>;
+    fn record_write(&self, identifier: u64, entry: IndexEntry, index_data: Option<&[u8]>) -> Result<()>;
     fn record_delete(&self, identifier: u64, entry: IndexEntry) -> Result<()>;
-    fn record_append(&self, identifier: u64, entry: IndexEntry, data_offset: u32, data_len: u32) -> Result<()>;
+    fn record_append(&self, identifier: u64, entry: IndexEntry, data_offset: u32, data_len: u32, index_data: Option<&[u8]>) -> Result<()>;
+    fn record_index_data_write(&self, identifier: u64, timestamp: i64, index_data_offset: u32, index_data: &[u8]) -> Result<()>;
 }
 ```
 
 Store 管理的业务 `DataSet` 在执行 journal hook 前必须已经持有非零 identifier。低层 `DataSet::create/open` 是 crate-internal 路径, 没有 Store runtime context 时 journal hook 仍为 no-op。全局 journal disabled 或 dataset journal disabled 时 hook 均为 no-op。
 
+三种带索引字节的事件均在主操作前做可判定的编码/大小预检，在提交后追加 Journal；命中双开关才执行。追加失败不回滚主操作。详见[索引数据读写架构](dataset-index-data.md#journal-集成与失败边界)。
 ### 25.7 JournalManager API
 
 ```rust

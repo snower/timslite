@@ -10,6 +10,7 @@ const LOG_DROP_DATASET: u8 = 0x02;
 const LOG_DATA_WRITE: u8 = 0x11;
 const LOG_DATA_DELETE: u8 = 0x12;
 const LOG_DATA_APPEND: u8 = 0x13;
+const LOG_INDEX_DATA_WRITE: u8 = 0x14;
 
 const TV_ID_U8: u8 = 0x01;
 const TV_ID_U16: u8 = 0x02;
@@ -19,6 +20,12 @@ const TV_ID_U64: u8 = 0x04;
 const TV_NAME_OR_INDEX: u8 = 0x10;
 const TV_TYPE_OR_APPEND_INFO: u8 = 0x11;
 const TV_METADATA: u8 = 0x12;
+const TV_INDEX_DATA: u8 = 0x13;
+const TV_INDEX_DATA_TIMESTAMP: u8 = 0x14;
+const TV_INDEX_DATA_OFFSET: u8 = 0x15;
+
+const INDEX_INFO_LEN: usize = 18;
+const APPEND_INFO_LEN: usize = 8;
 
 pub(crate) const JOURNAL_FIELD_VALUE_MAX_LEN: usize = u16::MAX as usize;
 pub(crate) const JOURNAL_TEXT_MAX_LEN: usize = PATH_COMPONENT_MAX_LEN;
@@ -34,6 +41,7 @@ pub enum JournalRecordKind {
     DataWrite,
     DataDelete,
     DataAppend,
+    IndexDataWrite,
     Unknown(u8),
 }
 
@@ -45,6 +53,7 @@ impl JournalRecordKind {
             JournalRecordKind::DataWrite => LOG_DATA_WRITE,
             JournalRecordKind::DataDelete => LOG_DATA_DELETE,
             JournalRecordKind::DataAppend => LOG_DATA_APPEND,
+            JournalRecordKind::IndexDataWrite => LOG_INDEX_DATA_WRITE,
             JournalRecordKind::Unknown(t) => t,
         }
     }
@@ -56,8 +65,48 @@ impl JournalRecordKind {
             LOG_DATA_WRITE => JournalRecordKind::DataWrite,
             LOG_DATA_DELETE => JournalRecordKind::DataDelete,
             LOG_DATA_APPEND => JournalRecordKind::DataAppend,
+            LOG_INDEX_DATA_WRITE => JournalRecordKind::IndexDataWrite,
             other => JournalRecordKind::Unknown(other),
         }
+    }
+
+    /// Exact encoded payload length for records that may carry INDEX_DATA.
+    pub(crate) fn index_data_payload_len(
+        self,
+        identifier: u64,
+        index_data_len: usize,
+    ) -> Result<usize> {
+        if index_data_len == 0 {
+            return Err(TmslError::InvalidData(
+                "journal INDEX_DATA must not be empty".into(),
+            ));
+        }
+        let index_data_len = u32::try_from(index_data_len)
+            .map_err(|_| TmslError::InvalidData("journal INDEX_DATA length exceeds u32".into()))?
+            as usize;
+        let identifier_len = identifier_tv_len(identifier)?;
+        let fixed_overhead = match self {
+            JournalRecordKind::DataWrite => 1 + (1 + INDEX_INFO_LEN) + (1 + 4),
+            JournalRecordKind::DataAppend => {
+                1 + (1 + INDEX_INFO_LEN) + (1 + APPEND_INFO_LEN) + (1 + 4)
+            }
+            JournalRecordKind::IndexDataWrite => 1 + (1 + 4) + (1 + 8) + (1 + 4),
+            JournalRecordKind::CreateDataset
+            | JournalRecordKind::DropDataset
+            | JournalRecordKind::DataDelete
+            | JournalRecordKind::Unknown(_) => {
+                return Err(TmslError::InvalidData(
+                    "journal record kind does not support INDEX_DATA".into(),
+                ));
+            }
+        };
+        let payload_len = fixed_overhead
+            .checked_add(identifier_len)
+            .and_then(|v| v.checked_add(index_data_len))
+            .ok_or_else(|| TmslError::InvalidData("journal payload length overflow".into()))?;
+        u32::try_from(payload_len)
+            .map_err(|_| TmslError::InvalidData("journal payload length exceeds u32".into()))?;
+        Ok(payload_len)
     }
 }
 
@@ -93,6 +142,9 @@ pub struct JournalRecord {
     pub metadata: Option<Vec<u8>>,
     pub index_info: Option<JournalIndexInfo>,
     pub append_info: Option<JournalAppendInfo>,
+    pub index_data: Option<Vec<u8>>,
+    pub index_data_timestamp: Option<i64>,
+    pub index_data_offset: Option<u32>,
 }
 
 impl JournalRecord {
@@ -110,6 +162,9 @@ impl JournalRecord {
             metadata: Some(metadata),
             index_info: None,
             append_info: None,
+            index_data: None,
+            index_data_timestamp: None,
+            index_data_offset: None,
         }
     }
 
@@ -127,6 +182,9 @@ impl JournalRecord {
             metadata: Some(metadata),
             index_info: None,
             append_info: None,
+            index_data: None,
+            index_data_timestamp: None,
+            index_data_offset: None,
         }
     }
 
@@ -139,6 +197,9 @@ impl JournalRecord {
             metadata: None,
             index_info: Some(entry.into()),
             append_info: None,
+            index_data: None,
+            index_data_timestamp: None,
+            index_data_offset: None,
         }
     }
 
@@ -151,6 +212,9 @@ impl JournalRecord {
             metadata: None,
             index_info: Some(entry.into()),
             append_info: None,
+            index_data: None,
+            index_data_timestamp: None,
+            index_data_offset: None,
         }
     }
 
@@ -171,6 +235,29 @@ impl JournalRecord {
                 data_offset,
                 data_len,
             }),
+            index_data: None,
+            index_data_timestamp: None,
+            index_data_offset: None,
+        }
+    }
+
+    pub fn index_data_write(
+        dataset_identifier: u64,
+        timestamp: i64,
+        index_data_offset: u32,
+        index_data: Vec<u8>,
+    ) -> Self {
+        Self {
+            kind: JournalRecordKind::IndexDataWrite,
+            dataset_identifier,
+            name: None,
+            dataset_type: None,
+            metadata: None,
+            index_info: None,
+            append_info: None,
+            index_data: Some(index_data),
+            index_data_timestamp: Some(timestamp),
+            index_data_offset: Some(index_data_offset),
         }
     }
 
@@ -180,7 +267,9 @@ impl JournalRecord {
             JournalRecordKind::DataWrite
                 | JournalRecordKind::DataDelete
                 | JournalRecordKind::DataAppend
-        )
+        ) && self.index_data.is_none()
+            && self.index_data_timestamp.is_none()
+            && self.index_data_offset.is_none()
     }
 
     /// Encodes a fixed-layout data record into a caller-provided stack buffer.
@@ -188,25 +277,14 @@ impl JournalRecord {
     /// Only `DataWrite`, `DataDelete` and `DataAppend` records are supported;
     /// create/drop records stay on the variable-length `Vec` path. The shared
     /// field encoders keep the produced bytes identical to `encode`.
-    pub(crate) fn encode_fixed<'a>(
+    /// Writes the shared fixed data prefix (`log_type`, canonical identifier,
+    /// `index_info` and optional `append_info`) into the stack buffer.
+    fn write_data_prefix<'a>(
         &self,
         buf: &'a mut [u8; JOURNAL_FIXED_RECORD_MAX_LEN],
     ) -> Result<&'a [u8]> {
-        let kind = match self.kind {
-            JournalRecordKind::DataWrite
-            | JournalRecordKind::DataDelete
-            | JournalRecordKind::DataAppend => self.kind,
-            JournalRecordKind::CreateDataset
-            | JournalRecordKind::DropDataset
-            | JournalRecordKind::Unknown(_) => {
-                return Err(TmslError::InvalidData(
-                    "journal record is not a fixed-layout data record".into(),
-                ));
-            }
-        };
-
         let mut pos = 0;
-        buf[pos] = kind.to_log_type();
+        buf[pos] = self.kind.to_log_type();
         pos += 1;
         pos += write_identifier_tv(buf, pos, self.dataset_identifier)?;
 
@@ -215,20 +293,48 @@ impl JournalRecord {
             .ok_or_else(|| TmslError::InvalidData("journal index_info is missing".into()))?;
         buf[pos] = TV_NAME_OR_INDEX;
         pos += 1;
-        write_index_info(&mut buf[pos..pos + 18], &index);
-        pos += 18;
+        write_index_info(&mut buf[pos..pos + INDEX_INFO_LEN], &index);
+        pos += INDEX_INFO_LEN;
 
-        if kind == JournalRecordKind::DataAppend {
+        if self.kind == JournalRecordKind::DataAppend {
             let append = self
                 .append_info
                 .ok_or_else(|| TmslError::InvalidData("journal append_info is missing".into()))?;
             buf[pos] = TV_TYPE_OR_APPEND_INFO;
             pos += 1;
-            write_append_info(&mut buf[pos..pos + 8], &append);
-            pos += 8;
+            write_append_info(&mut buf[pos..pos + APPEND_INFO_LEN], &append);
+            pos += APPEND_INFO_LEN;
         }
 
         Ok(&buf[..pos])
+    }
+
+    pub(crate) fn encode_fixed<'a>(
+        &self,
+        buf: &'a mut [u8; JOURNAL_FIXED_RECORD_MAX_LEN],
+    ) -> Result<&'a [u8]> {
+        match self.kind {
+            JournalRecordKind::DataWrite
+            | JournalRecordKind::DataDelete
+            | JournalRecordKind::DataAppend => {}
+            JournalRecordKind::CreateDataset
+            | JournalRecordKind::DropDataset
+            | JournalRecordKind::IndexDataWrite
+            | JournalRecordKind::Unknown(_) => {
+                return Err(TmslError::InvalidData(
+                    "journal record is not a fixed-layout data record".into(),
+                ));
+            }
+        }
+        if self.index_data.is_some()
+            || self.index_data_timestamp.is_some()
+            || self.index_data_offset.is_some()
+        {
+            return Err(TmslError::InvalidData(
+                "journal record with index data requires variable-length encoding".into(),
+            ));
+        }
+        self.write_data_prefix(buf)
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
@@ -237,11 +343,19 @@ impl JournalRecord {
             return Ok(self.encode_fixed(&mut buf)?.to_vec());
         }
 
-        let mut out = Vec::new();
-        out.push(self.kind.to_log_type());
-        push_identifier_tv(&mut out, self.dataset_identifier)?;
         match self.kind {
             JournalRecordKind::CreateDataset | JournalRecordKind::DropDataset => {
+                let mut out = Vec::new();
+                out.push(self.kind.to_log_type());
+                push_identifier_tv(&mut out, self.dataset_identifier)?;
+                if self.index_data.is_some()
+                    || self.index_data_timestamp.is_some()
+                    || self.index_data_offset.is_some()
+                {
+                    return Err(TmslError::InvalidData(
+                        "journal create/drop record must not contain index data fields".into(),
+                    ));
+                }
                 let name = self
                     .name
                     .as_deref()
@@ -258,20 +372,77 @@ impl JournalRecord {
                 push_len_prefixed_tv(&mut out, TV_NAME_OR_INDEX, name.as_bytes())?;
                 push_len_prefixed_tv(&mut out, TV_TYPE_OR_APPEND_INFO, dataset_type.as_bytes())?;
                 push_len_prefixed_tv(&mut out, TV_METADATA, metadata)?;
+                u32::try_from(out.len()).map_err(|_| {
+                    TmslError::InvalidData("journal record payload exceeds u32".into())
+                })?;
+                Ok(out)
             }
             JournalRecordKind::DataWrite
             | JournalRecordKind::DataDelete
             | JournalRecordKind::DataAppend => {
-                unreachable!("fixed-layout records are encoded by encode_fixed")
+                validate_identifier(self.dataset_identifier)?;
+                if self.index_data_timestamp.is_some() || self.index_data_offset.is_some() {
+                    return Err(TmslError::InvalidData(
+                        "journal index_data target fields are only valid for 0x14 records".into(),
+                    ));
+                }
+                let mut prefix_buf = [0u8; JOURNAL_FIXED_RECORD_MAX_LEN];
+                let prefix = self.write_data_prefix(&mut prefix_buf)?;
+                let bytes = self.index_data.as_deref().ok_or_else(|| {
+                    TmslError::InvalidData("journal index_data is missing".into())
+                })?;
+                if self.kind == JournalRecordKind::DataDelete {
+                    return Err(TmslError::InvalidData(
+                        "journal INDEX_DATA is not supported for journal delete records".into(),
+                    ));
+                }
+                let expected_len = self
+                    .kind
+                    .index_data_payload_len(self.dataset_identifier, bytes.len())?;
+                let mut out = Vec::with_capacity(expected_len);
+                out.extend_from_slice(prefix);
+                push_index_data_tv(&mut out, bytes)?;
+                finish_new_payload(out, expected_len)
             }
-            JournalRecordKind::Unknown(_) => {
-                return Err(TmslError::InvalidData(
-                    "unknown journal log type cannot be encoded".into(),
-                ));
+            JournalRecordKind::IndexDataWrite => {
+                validate_identifier(self.dataset_identifier)?;
+                if self.name.is_some()
+                    || self.dataset_type.is_some()
+                    || self.metadata.is_some()
+                    || self.index_info.is_some()
+                    || self.append_info.is_some()
+                {
+                    return Err(TmslError::InvalidData(
+                        "journal 0x14 record contains fields outside its schema".into(),
+                    ));
+                }
+                let bytes = self.index_data.as_deref().ok_or_else(|| {
+                    TmslError::InvalidData("journal INDEX_DATA is missing".into())
+                })?;
+                let timestamp = self.index_data_timestamp.ok_or_else(|| {
+                    TmslError::InvalidData("journal index_data timestamp is missing".into())
+                })?;
+                let offset = self.index_data_offset.ok_or_else(|| {
+                    TmslError::InvalidData("journal index_data offset is missing".into())
+                })?;
+                validate_index_data_range(offset, bytes.len())?;
+                let expected_len = self
+                    .kind
+                    .index_data_payload_len(self.dataset_identifier, bytes.len())?;
+                let mut out = Vec::with_capacity(expected_len);
+                out.push(self.kind.to_log_type());
+                push_identifier_tv(&mut out, self.dataset_identifier)?;
+                push_index_data_tv(&mut out, bytes)?;
+                out.push(TV_INDEX_DATA_TIMESTAMP);
+                out.extend_from_slice(&timestamp.to_le_bytes());
+                out.push(TV_INDEX_DATA_OFFSET);
+                out.extend_from_slice(&offset.to_le_bytes());
+                finish_new_payload(out, expected_len)
             }
+            JournalRecordKind::Unknown(_) => Err(TmslError::InvalidData(
+                "unknown journal log type cannot be encoded".into(),
+            )),
         }
-
-        Ok(out)
     }
 
     pub fn decode(buf: &[u8]) -> Result<Self> {
@@ -286,6 +457,9 @@ impl JournalRecord {
         let mut metadata = None;
         let mut index_info = None;
         let mut append_info = None;
+        let mut index_data = None;
+        let mut index_data_timestamp = None;
+        let mut index_data_offset = None;
         match kind {
             JournalRecordKind::CreateDataset | JournalRecordKind::DropDataset => {
                 expect_field(buf, &mut off, TV_NAME_OR_INDEX)?;
@@ -303,7 +477,7 @@ impl JournalRecord {
             | JournalRecordKind::DataDelete
             | JournalRecordKind::DataAppend => {
                 expect_field(buf, &mut off, TV_NAME_OR_INDEX)?;
-                let bytes = read_fixed_bytes(buf, &mut off, 18, "journal index_info")?;
+                let bytes = read_fixed_bytes(buf, &mut off, INDEX_INFO_LEN, "journal index_info")?;
                 index_info = Some(JournalIndexInfo {
                     timestamp: i64::from_le_bytes(bytes[0..8].try_into().unwrap()),
                     block_offset: u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
@@ -311,12 +485,37 @@ impl JournalRecord {
                 });
                 if kind == JournalRecordKind::DataAppend {
                     expect_field(buf, &mut off, TV_TYPE_OR_APPEND_INFO)?;
-                    let append_bytes = read_fixed_bytes(buf, &mut off, 8, "journal append_info")?;
+                    let append_bytes =
+                        read_fixed_bytes(buf, &mut off, APPEND_INFO_LEN, "journal append_info")?;
                     append_info = Some(JournalAppendInfo {
                         data_offset: u32::from_le_bytes(append_bytes[0..4].try_into().unwrap()),
                         data_len: u32::from_le_bytes(append_bytes[4..8].try_into().unwrap()),
                     });
                 }
+                if matches!(
+                    kind,
+                    JournalRecordKind::DataWrite | JournalRecordKind::DataAppend
+                ) && off < buf.len()
+                    && buf[off] == TV_INDEX_DATA
+                {
+                    expect_field(buf, &mut off, TV_INDEX_DATA)?;
+                    index_data = Some(read_index_data_tv(buf, &mut off)?);
+                }
+            }
+            JournalRecordKind::IndexDataWrite => {
+                expect_field(buf, &mut off, TV_INDEX_DATA)?;
+                let bytes = read_index_data_tv(buf, &mut off)?;
+                expect_field(buf, &mut off, TV_INDEX_DATA_TIMESTAMP)?;
+                let timestamp_bytes =
+                    read_fixed_bytes(buf, &mut off, 8, "journal index_data timestamp")?;
+                let timestamp = i64::from_le_bytes(timestamp_bytes.try_into().unwrap());
+                expect_field(buf, &mut off, TV_INDEX_DATA_OFFSET)?;
+                let offset_bytes = read_fixed_bytes(buf, &mut off, 4, "journal index_data offset")?;
+                let offset = u32::from_le_bytes(offset_bytes.try_into().unwrap());
+                validate_index_data_range(offset, bytes.len())?;
+                index_data = Some(bytes);
+                index_data_timestamp = Some(timestamp);
+                index_data_offset = Some(offset);
             }
             JournalRecordKind::Unknown(_) => {
                 return Err(TmslError::InvalidData("unknown journal log type".into()));
@@ -336,8 +535,66 @@ impl JournalRecord {
             metadata,
             index_info,
             append_info,
+            index_data,
+            index_data_timestamp,
+            index_data_offset,
         })
     }
+}
+
+fn finish_new_payload(out: Vec<u8>, expected_len: usize) -> Result<Vec<u8>> {
+    if out.len() != expected_len {
+        return Err(TmslError::InvalidData(
+            "journal record payload length mismatch".into(),
+        ));
+    }
+    Ok(out)
+}
+
+fn push_index_data_tv(out: &mut Vec<u8>, value: &[u8]) -> Result<()> {
+    let len = u32::try_from(value.len())
+        .map_err(|_| TmslError::InvalidData("journal INDEX_DATA length exceeds u32".into()))?;
+    if len == 0 {
+        return Err(TmslError::InvalidData(
+            "journal INDEX_DATA must not be empty".into(),
+        ));
+    }
+    out.push(TV_INDEX_DATA);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(value);
+    Ok(())
+}
+
+fn read_index_data_tv(buf: &[u8], off: &mut usize) -> Result<Vec<u8>> {
+    let len = read_u32(buf, off)?;
+    if len == 0 {
+        return Err(TmslError::InvalidData(
+            "journal INDEX_DATA must not be empty".into(),
+        ));
+    }
+    Ok(read_fixed_bytes(buf, off, len as usize, "journal INDEX_DATA")?.to_vec())
+}
+
+fn validate_index_data_range(offset: u32, len: usize) -> Result<()> {
+    let len = u32::try_from(len)
+        .map_err(|_| TmslError::InvalidData("journal INDEX_DATA length exceeds u32".into()))?;
+    if offset.checked_add(len).is_none() {
+        return Err(TmslError::InvalidData(
+            "journal index_data range overflows u32".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn identifier_tv_len(identifier: u64) -> Result<usize> {
+    validate_identifier(identifier)?;
+    Ok(match identifier_type(identifier) {
+        TV_ID_U8 => 2,
+        TV_ID_U16 => 3,
+        TV_ID_U32 => 5,
+        TV_ID_U64 => 9,
+        _ => unreachable!(),
+    })
 }
 
 fn push_len_prefixed_tv(out: &mut Vec<u8>, t: u8, value: &[u8]) -> Result<()> {
@@ -483,12 +740,15 @@ fn read_fixed_bytes<'a>(
     len: usize,
     label: &str,
 ) -> Result<&'a [u8]> {
-    if *off + len > buf.len() {
+    let start = *off;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| TmslError::InvalidData(format!("{label} length overflow")))?;
+    if end > buf.len() {
         return Err(TmslError::InvalidData(format!("{label} truncated")));
     }
-    let bytes = &buf[*off..*off + len];
-    *off += len;
-    Ok(bytes)
+    *off = end;
+    Ok(&buf[start..end])
 }
 
 fn read_u8(buf: &[u8], off: &mut usize) -> Result<u8> {
@@ -917,5 +1177,275 @@ mod tests {
             record.encode().unwrap_err().to_string(),
             "invalid data: journal append_info is missing"
         );
+    }
+
+    #[test]
+    fn journal_index_data_codec() {
+        let old_write = [
+            0x11, 0x01, 0x01, 0x10, 42, 0, 0, 0, 0, 0, 0, 0, 0xd2, 0x04, 0, 0, 0, 0, 0, 0, 7, 0,
+        ];
+        let decoded = JournalRecord::decode(&old_write).unwrap();
+        assert_eq!(decoded.kind, JournalRecordKind::DataWrite);
+        assert_eq!(decoded.index_data, None);
+        assert_eq!(decoded.index_data_timestamp, None);
+        assert_eq!(decoded.index_data_offset, None);
+        assert_eq!(decoded.encode().unwrap(), old_write);
+
+        let old_append = [
+            0x13, 0x03, 0x00, 0x00, 0x01, 0x00, 0x10, 42, 0, 0, 0, 0, 0, 0, 0, 0xd2, 0x04, 0, 0, 0,
+            0, 0, 0, 7, 0, 0x11, 3, 0, 0, 0, 9, 0, 0, 0,
+        ];
+        let decoded = JournalRecord::decode(&old_append).unwrap();
+        assert_eq!(decoded.kind, JournalRecordKind::DataAppend);
+        assert_eq!(decoded.index_data, None);
+        assert_eq!(decoded.encode().unwrap(), old_append);
+
+        // A full replacement of all-zero bytes must still carry INDEX_DATA.
+        let all_zero_write = [
+            0x11, 0x01, 0xff, 0x10, 42, 0, 0, 0, 0, 0, 0, 0, 0xd2, 0x04, 0, 0, 0, 0, 0, 0, 7, 0,
+            0x13, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut record = JournalRecord::data_write(255, IndexEntry::new(42, 1234, 7));
+        assert_eq!(record.index_data, None);
+        assert!(record.is_fixed_layout());
+        record.index_data = Some(vec![0, 0]);
+        assert!(!record.is_fixed_layout());
+        assert_eq!(record.encode().unwrap(), all_zero_write);
+
+        let decoded = JournalRecord::decode(&all_zero_write).unwrap();
+        assert_eq!(decoded.index_data.as_deref(), Some(&[0u8, 0][..]));
+        assert_ne!(decoded.index_data, None);
+        assert_eq!(decoded.index_data_timestamp, None);
+        assert_eq!(decoded.index_data_offset, None);
+        assert_eq!(decoded.encode().unwrap(), all_zero_write);
+
+        let extended_append = [
+            0x13, 0x03, 0x00, 0x00, 0x01, 0x00, 0x10, 42, 0, 0, 0, 0, 0, 0, 0, 0xd2, 0x04, 0, 0, 0,
+            0, 0, 0, 7, 0, 0x11, 3, 0, 0, 0, 9, 0, 0, 0, 0x13, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut record = JournalRecord::data_append(65_536, IndexEntry::new(42, 1234, 7), 3, 9);
+        record.index_data = Some(vec![0, 0]);
+        assert_eq!(record.encode().unwrap(), extended_append);
+        let decoded = JournalRecord::decode(&extended_append).unwrap();
+        assert_eq!(decoded.kind, JournalRecordKind::DataAppend);
+        assert_eq!(decoded.index_data.as_deref(), Some(&[0u8, 0][..]));
+        assert_eq!(decoded.encode().unwrap(), extended_append);
+
+        let index_data_write = [
+            0x14, 0x01, 0x01, 0x13, 0x02, 0x00, 0x00, 0x00, 0x09, 0x08, 0x14, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0x15, 0x01, 0x00, 0x00, 0x00,
+        ];
+        let record = JournalRecord::index_data_write(1, -1, 1, vec![9, 8]);
+        assert!(!record.is_fixed_layout());
+        assert_eq!(record.encode().unwrap(), index_data_write);
+
+        let decoded = JournalRecord::decode(&index_data_write).unwrap();
+        assert_eq!(decoded.kind, JournalRecordKind::IndexDataWrite);
+        assert_eq!(decoded.dataset_identifier, 1);
+        assert_eq!(decoded.name, None);
+        assert_eq!(decoded.dataset_type, None);
+        assert_eq!(decoded.metadata, None);
+        assert_eq!(decoded.index_info, None);
+        assert_eq!(decoded.append_info, None);
+        assert_eq!(decoded.index_data.as_deref(), Some(&[9u8, 8][..]));
+        assert_eq!(decoded.index_data_timestamp, Some(-1));
+        assert_eq!(decoded.index_data_offset, Some(1));
+        assert_eq!(decoded.encode().unwrap(), index_data_write);
+
+        for (id, id_len) in [
+            (1u64, 2usize),
+            (255, 2),
+            (256, 3),
+            (65_535, 3),
+            (65_536, 5),
+            (u32::MAX as u64, 5),
+            (u32::MAX as u64 + 1, 9),
+            (u64::MAX, 9),
+        ] {
+            assert_eq!(
+                JournalRecordKind::DataWrite
+                    .index_data_payload_len(id, 2)
+                    .unwrap(),
+                25 + id_len + 2
+            );
+            assert_eq!(
+                JournalRecordKind::DataAppend
+                    .index_data_payload_len(id, 2)
+                    .unwrap(),
+                34 + id_len + 2
+            );
+            assert_eq!(
+                JournalRecordKind::IndexDataWrite
+                    .index_data_payload_len(id, 2)
+                    .unwrap(),
+                20 + id_len + 2
+            );
+        }
+        assert_eq!(
+            JournalRecordKind::DataWrite
+                .index_data_payload_len(1, 2)
+                .unwrap(),
+            all_zero_write.len()
+        );
+        assert_eq!(
+            JournalRecordKind::DataAppend
+                .index_data_payload_len(65_536, 2)
+                .unwrap(),
+            extended_append.len()
+        );
+        assert_eq!(
+            JournalRecordKind::IndexDataWrite
+                .index_data_payload_len(1, 2)
+                .unwrap(),
+            index_data_write.len()
+        );
+        for kind in [
+            JournalRecordKind::CreateDataset,
+            JournalRecordKind::DropDataset,
+            JournalRecordKind::DataDelete,
+            JournalRecordKind::Unknown(0x15),
+        ] {
+            assert!(matches!(
+                kind.index_data_payload_len(1, 2),
+                Err(TmslError::InvalidData(_))
+            ));
+        }
+        assert!(JournalRecordKind::DataWrite
+            .index_data_payload_len(0, 2)
+            .is_err());
+        assert!(JournalRecordKind::DataWrite
+            .index_data_payload_len(1, 0)
+            .is_err());
+        assert!(JournalRecordKind::IndexDataWrite
+            .index_data_payload_len(1, 0)
+            .is_err());
+        assert!(JournalRecordKind::DataWrite
+            .index_data_payload_len(1, u32::MAX as usize)
+            .is_err());
+        assert!(JournalRecordKind::DataWrite
+            .index_data_payload_len(1, usize::MAX)
+            .is_err());
+        let max_payload_len = u32::MAX as usize - (25 + 2);
+        assert_eq!(
+            JournalRecordKind::DataWrite
+                .index_data_payload_len(1, max_payload_len)
+                .unwrap(),
+            u32::MAX as usize
+        );
+
+        let entry = IndexEntry::new(42, 1234, 7);
+        let mut delete_with_data = JournalRecord::data_delete(255, entry);
+        delete_with_data.index_data = Some(vec![0, 0]);
+        assert!(!delete_with_data.is_fixed_layout());
+        assert!(matches!(
+            delete_with_data.encode(),
+            Err(TmslError::InvalidData(_))
+        ));
+
+        let mut empty_write = JournalRecord::data_write(1, entry);
+        empty_write.index_data = Some(Vec::new());
+        assert!(matches!(
+            empty_write.encode(),
+            Err(TmslError::InvalidData(_))
+        ));
+        assert!(matches!(
+            JournalRecord::index_data_write(1, 0, 0, Vec::new()).encode(),
+            Err(TmslError::InvalidData(_))
+        ));
+        assert!(matches!(
+            JournalRecord::index_data_write(0, 0, 0, vec![1]).encode(),
+            Err(TmslError::InvalidData(_))
+        ));
+        assert!(matches!(
+            JournalRecord::index_data_write(1, 0, u32::MAX, vec![1, 2]).encode(),
+            Err(TmslError::InvalidData(_))
+        ));
+        assert!(JournalRecord::index_data_write(1, 0, u32::MAX - 1, vec![1])
+            .encode()
+            .is_ok());
+
+        assert!(JournalRecord::decode(&all_zero_write[..23]).is_err());
+        assert!(JournalRecord::decode(&all_zero_write[..27]).is_err());
+        assert!(JournalRecord::decode(&all_zero_write[..28]).is_err());
+        assert!(JournalRecord::decode(&all_zero_write[..22]).is_ok());
+        for end in 0..index_data_write.len() {
+            assert!(
+                matches!(
+                    JournalRecord::decode(&index_data_write[..end]),
+                    Err(TmslError::InvalidData(_))
+                ),
+                "0x14 prefix length {end} must be rejected"
+            );
+        }
+        let mut zero_len_append = extended_append.to_vec();
+        zero_len_append[35..39].copy_from_slice(&[0; 4]);
+        assert!(matches!(
+            JournalRecord::decode(&zero_len_append),
+            Err(TmslError::InvalidData(_))
+        ));
+
+        assert!(matches!(
+            JournalRecord::decode(&[
+                0x11, 0x01, 0x01, 0x10, 42, 0, 0, 0, 0, 0, 0, 0, 0xd2, 0x04, 0, 0, 0, 0, 0, 0, 7,
+                0, 0x13, 0x00, 0x00, 0x00, 0x00,
+            ]),
+            Err(TmslError::InvalidData(_))
+        ));
+        assert!(matches!(
+            JournalRecord::decode(&[
+                0x14, 0x01, 0x01, 0x13, 0x00, 0x00, 0x00, 0x00, 0x14, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0x15, 0x01, 0x00, 0x00, 0x00,
+            ]),
+            Err(TmslError::InvalidData(_))
+        ));
+
+        let mut duplicate_index_data = index_data_write.to_vec();
+        duplicate_index_data.splice(10..10, [0x13, 0x01, 0x00, 0x00, 0x00, 0x09]);
+        assert!(matches!(
+            JournalRecord::decode(&duplicate_index_data),
+            Err(TmslError::InvalidData(_))
+        ));
+        let mut duplicate_write_index_data = all_zero_write.to_vec();
+        duplicate_write_index_data.extend_from_slice(&[0x13, 0x01, 0x00, 0x00, 0x00, 0x00]);
+        assert!(matches!(
+            JournalRecord::decode(&duplicate_write_index_data),
+            Err(TmslError::InvalidData(_))
+        ));
+
+        assert!(matches!(
+            JournalRecord::decode(&[
+                0x14, 0x01, 0x01, 0x14, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x13, 0x02,
+                0x00, 0x00, 0x00, 0x09, 0x08, 0x15, 0x01, 0x00, 0x00, 0x00,
+            ]),
+            Err(TmslError::InvalidData(_))
+        ));
+
+        let mut trailing_write = all_zero_write.to_vec();
+        trailing_write.push(0x16);
+        assert!(matches!(
+            JournalRecord::decode(&trailing_write),
+            Err(TmslError::InvalidData(_))
+        ));
+        let mut trailing_index_data = index_data_write.to_vec();
+        trailing_index_data.extend_from_slice(&[0x16, 0x00]);
+        assert!(matches!(
+            JournalRecord::decode(&trailing_index_data),
+            Err(TmslError::InvalidData(_))
+        ));
+
+        let mut extension_on_delete = old_write.to_vec();
+        extension_on_delete[0] = 0x12;
+        extension_on_delete.extend_from_slice(&[0x13, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        assert!(matches!(
+            JournalRecord::decode(&extension_on_delete),
+            Err(TmslError::InvalidData(_))
+        ));
+
+        let mut range_overflow = index_data_write.to_vec();
+        range_overflow[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            JournalRecord::decode(&range_overflow),
+            Err(TmslError::InvalidData(_))
+        ));
     }
 }

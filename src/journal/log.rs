@@ -21,6 +21,10 @@ pub(crate) struct JournalLog {
 }
 
 impl JournalLog {
+    pub(super) fn preflight_index_event(&self, payload_len: usize) -> Result<()> {
+        super::segment::validate_index_event_size(payload_len, self.segment_size)
+    }
+
     pub(crate) fn open_or_create(base_dir: PathBuf, config: &StoreConfig) -> Result<Self> {
         fs::create_dir_all(&base_dir)?;
         let data_dir = base_dir.join(JOURNAL_DATA_DIR);

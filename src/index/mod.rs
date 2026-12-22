@@ -105,6 +105,11 @@ pub(crate) enum PreparedIndexDataUpdate<'a> {
     Missing,
 }
 
+enum IndexDataUpdateInput<'a> {
+    Whole(Option<&'a [u8]>),
+    Patch { offset: usize, data: &'a [u8] },
+}
+
 fn validate_index_data(index_data: Option<&[u8]>, index_data_size: u32) -> Result<()> {
     if let Some(bytes) = index_data {
         if bytes.len() != index_data_size as usize {
@@ -114,6 +119,19 @@ fn validate_index_data(index_data: Option<&[u8]>, index_data_size: u32) -> Resul
                 index_data_size
             )));
         }
+    }
+    Ok(())
+}
+
+fn validate_index_data_patch(offset: usize, index_data: &[u8], index_data_size: u32) -> Result<()> {
+    let end = offset
+        .checked_add(index_data.len())
+        .ok_or_else(|| TmslError::InvalidData("index data patch range overflow".into()))?;
+    if end > index_data_size as usize {
+        return Err(TmslError::InvalidData(format!(
+            "index data patch [{}..{}) exceeds index_data_size {}",
+            offset, end, index_data_size
+        )));
     }
     Ok(())
 }
@@ -914,6 +932,33 @@ impl TimeIndex {
         index_data: Option<&'a [u8]>,
     ) -> Result<PreparedIndexDataUpdate<'a>> {
         validate_index_data(index_data, self.index_data_size)?;
+        self.prepare_index_data_update_inner(timestamp, IndexDataUpdateInput::Whole(index_data))
+    }
+
+    /// Prepare an in-place partial custom-region update for an existing real
+    /// slot. `Filler` and `Missing` are non-error outcomes so callers can
+    /// distinguish a deleted slot from an absent one.
+    pub(crate) fn prepare_index_data_patch<'a>(
+        &'a mut self,
+        timestamp: i64,
+        offset: usize,
+        index_data: &'a [u8],
+    ) -> Result<PreparedIndexDataUpdate<'a>> {
+        validate_index_data_patch(offset, index_data, self.index_data_size)?;
+        self.prepare_index_data_update_inner(
+            timestamp,
+            IndexDataUpdateInput::Patch {
+                offset,
+                data: index_data,
+            },
+        )
+    }
+
+    fn prepare_index_data_update_inner<'a>(
+        &'a mut self,
+        timestamp: i64,
+        input: IndexDataUpdateInput<'a>,
+    ) -> Result<PreparedIndexDataUpdate<'a>> {
         let ic = self.index_continuous;
         let segment_start = if ic {
             match self.segment_start_for(timestamp) {
@@ -941,7 +986,14 @@ impl TimeIndex {
         }
         // Reuse the slot decoded by the exact lookup; the guard borrows the
         // caller's custom bytes until `commit`.
-        let guard = seg.prepare_index_data_update(entry_index, old_entry, index_data)?;
+        let guard = match input {
+            IndexDataUpdateInput::Whole(index_data) => {
+                seg.prepare_index_data_update(entry_index, old_entry, index_data)?
+            }
+            IndexDataUpdateInput::Patch { offset, data } => {
+                seg.prepare_index_data_patch(entry_index, old_entry, offset, data)?
+            }
+        };
         Ok(PreparedIndexDataUpdate::Real(guard))
     }
 

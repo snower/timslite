@@ -297,7 +297,7 @@ poll(timeout):
 
 - producer 只能是 `JournalManager.append_*`。
 - 外部 push 始终返回 `InvalidData`。
-- 每条成功写入的 `0x01/0x02/0x11/0x12/0x13` 都 notify。
+- 每条成功追加的 Journal 记录都 notify，[`0x14`](journal.md#索引写事件与兼容性) 也不例外。事件 payload 扩展不改变 sequence、分段或队列状态格式。
 - ack/pending state 仍是 at-least-once 语义。
 
 ## Public API 边界

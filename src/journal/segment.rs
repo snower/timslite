@@ -276,6 +276,22 @@ fn checked_record_size(payload_len: usize) -> Result<usize> {
         .ok_or_else(|| TmslError::InvalidData("journal record size overflow".into()))
 }
 
+pub(super) fn validate_index_event_size(payload_len: usize, segment_size: u64) -> Result<()> {
+    let raw_size = checked_record_size(payload_len)?;
+    let raw_size = u32::try_from(raw_size)
+        .map_err(|_| TmslError::InvalidData("journal record with header exceeds u32".into()))?;
+    // Small records must fit uncompressed. Large records use a compressed
+    // single-record block; their physical size is only known at append.
+    if raw_size <= BLOCK_MAX_SIZE
+        && HEADER_SIZE + BLOCK_HEADER_SIZE + u64::from(raw_size) > segment_size
+    {
+        return Err(TmslError::InvalidData(
+            "journal index event cannot fit in an empty segment".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// A single journal data segment backed by a memory-mapped file.
 pub(crate) struct JournalSegment {
     pub(crate) base_sequence: i64,

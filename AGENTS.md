@@ -177,6 +177,8 @@ cargo test --manifest-path wrapper/cffi/Cargo.toml -- --test-threads=1
   - `0x11`: dataset write data
   - `0x12`: dataset delete data
   - `0x13`: dataset append data
+  - `0x14`: dataset custom index data patch
+- `0x11` / `0x13` 可携带显式替换的完整索引字节；`0x14` 携带非空 patch，以 dataset identifier、业务 timestamp 和偏移定位，不包含 `JournalIndexInfo`。先升级结构化消费者，再部署会写扩展事件的生产者。
 - Journal record payload 不再包含 outer `length:u16`；字符串和 metadata 字段自带 `u16` length。需要写 journal 的操作，应在主操作前校验 name/meta snapshot 是否可编码。
 - Journal v1 是辅助变更日志，不是严格 WAL 或事务日志。
 - 处理 `0x11`、`0x12`、`0x13` 的 consumer 必须在源数据仍存在时，用 `Store::read_journal_source_record(dataset_identifier, index_info)` 拉取或验证业务数据。

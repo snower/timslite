@@ -17,6 +17,7 @@
 | 4 | [数据段管理](docs/design/data-segment.md) | DataSegmentSet 路由、DataSegment Block 生命周期、Pending 恢复 | 数据写入/读取相关 |
 | 5 | [时间索引](docs/design/time-index.md) | TimeIndex 生命周期、IndexSegment 二分查找、16 字节核心 + 对齐扩展区、u48 block offset delta | 索引查询优化 |
 | 6 | [数据集操作](docs/design/dataset-operations.md) | DataSet create/open/close 生命周期、写入/读取/流程详解 | 数据集 API 行为 |
+| 6.1 | [索引数据读写架构](docs/design/dataset-index-data.md) | 固定扩展区、索引专用点读与部分写入、Journal 完整值与 patch | 索引字段更新与消费 |
 | 7 | [Store 与 C ABI Wrapper](docs/design/store-and-ffi.md) | Store/DataSet 公开 API、独立 `wrapper/cffi` C ABI 边界、C 侧调用示例 | Rust API/跨语言调用 |
 | 8 | [后台任务与缓存](docs/design/background-and-cache.md) | 统一执行器 (线程/手动双路径)、Flush/Idle-Close/Retention、外部手动 Execute、BlockCache LRU+Idle 回收 | 性能调优/后台行为/外部事件循环集成 |
 | 9 | [内存与并发](docs/design/memory-and-concurrency.md) | mmap 生命周期、并发控制、Crash 安全、Pending 恢复 | 稳定性保障 |

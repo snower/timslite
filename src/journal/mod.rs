@@ -144,8 +144,13 @@ impl JournalManager {
         &self,
         identifier: u64,
         entry: IndexEntry,
+        index_data: Option<&[u8]>,
     ) -> Result<Option<i64>> {
-        self.append(JournalRecord::data_write(identifier, entry))
+        let mut record = JournalRecord::data_write(identifier, entry);
+        record.index_data = index_data
+            .filter(|bytes| !bytes.is_empty())
+            .map(<[u8]>::to_vec);
+        self.append(record)
     }
 
     pub(crate) fn append_data_delete(
@@ -162,13 +167,13 @@ impl JournalManager {
         entry: IndexEntry,
         data_offset: u32,
         data_len: u32,
+        index_data: Option<&[u8]>,
     ) -> Result<Option<i64>> {
-        self.append(JournalRecord::data_append(
-            identifier,
-            entry,
-            data_offset,
-            data_len,
-        ))
+        let mut record = JournalRecord::data_append(identifier, entry, data_offset, data_len);
+        record.index_data = index_data
+            .filter(|bytes| !bytes.is_empty())
+            .map(<[u8]>::to_vec);
+        self.append(record)
     }
 
     pub(crate) fn flush(&self) -> Result<()> {
@@ -295,8 +300,34 @@ impl JournalManager {
 }
 
 impl DataSetJournalSink for JournalManager {
-    fn record_write(&self, identifier: u64, entry: IndexEntry) -> Result<()> {
-        self.append_data_write(identifier, entry).map(|_| ())
+    fn preflight_index_event(
+        &self,
+        kind: JournalRecordKind,
+        identifier: u64,
+        index_data_len: usize,
+    ) -> Result<()> {
+        match self {
+            Self::Enabled { log, .. } => {
+                let payload_len = kind.index_data_payload_len(identifier, index_data_len)?;
+                log.lock()
+                    .map_err(|_| TmslError::InvalidData("journal log mutex poisoned".into()))?
+                    .preflight_index_event(payload_len)
+            }
+            Self::Disabled => Ok(()),
+            Self::ReadOnly { .. } => Err(TmslError::InvalidData(
+                "read-only journal cannot append records".into(),
+            )),
+        }
+    }
+
+    fn record_write(
+        &self,
+        identifier: u64,
+        entry: IndexEntry,
+        index_data: Option<&[u8]>,
+    ) -> Result<()> {
+        self.append_data_write(identifier, entry, index_data)
+            .map(|_| ())
     }
 
     fn record_delete(&self, identifier: u64, entry: IndexEntry) -> Result<()> {
@@ -309,9 +340,26 @@ impl DataSetJournalSink for JournalManager {
         entry: IndexEntry,
         data_offset: u32,
         data_len: u32,
+        index_data: Option<&[u8]>,
     ) -> Result<()> {
-        self.append_data_append(identifier, entry, data_offset, data_len)
+        self.append_data_append(identifier, entry, data_offset, data_len, index_data)
             .map(|_| ())
+    }
+
+    fn record_index_data_write(
+        &self,
+        identifier: u64,
+        timestamp: i64,
+        index_data_offset: u32,
+        index_data: &[u8],
+    ) -> Result<()> {
+        self.append(JournalRecord::index_data_write(
+            identifier,
+            timestamp,
+            index_data_offset,
+            index_data.to_vec(),
+        ))
+        .map(|_| ())
     }
 }
 
@@ -360,7 +408,7 @@ mod tests {
 
         // append returns Ok(None) for Disabled
         let entry = IndexEntry::new(1, 100, 0);
-        assert_eq!(mgr.append_data_write(1, entry).unwrap(), None);
+        assert_eq!(mgr.append_data_write(1, entry, None).unwrap(), None);
 
         // read returns Err for Disabled
         assert!(mgr.read(1).is_err());
@@ -389,8 +437,8 @@ mod tests {
             let mgr = JournalManager::open_or_create(&dir, &journal_config(), None).unwrap();
             assert!(mgr.is_enabled());
             let entry = IndexEntry::new(1, 100, 0);
-            assert_eq!(mgr.append_data_write(1, entry).unwrap().unwrap(), 1);
-            assert_eq!(mgr.append_data_write(1, entry).unwrap().unwrap(), 2);
+            assert_eq!(mgr.append_data_write(1, entry, None).unwrap().unwrap(), 1);
+            assert_eq!(mgr.append_data_write(1, entry, None).unwrap().unwrap(), 2);
             mgr.flush_dirty().unwrap();
         }
 
@@ -413,7 +461,7 @@ mod tests {
 
         // append should fail for ReadOnly
         let entry = IndexEntry::new(3, 100, 0);
-        assert!(ro_mgr.append_data_write(1, entry).is_err());
+        assert!(ro_mgr.append_data_write(1, entry, None).is_err());
 
         // open_queue should fail for ReadOnly
         assert!(ro_mgr.open_queue().is_err());
@@ -480,10 +528,10 @@ mod tests {
 
         // Append data_write records
         let entry = IndexEntry::new(1, 100, 0);
-        assert_eq!(mgr.append_data_write(1, entry).unwrap().unwrap(), 1);
+        assert_eq!(mgr.append_data_write(1, entry, None).unwrap().unwrap(), 1);
 
         let entry2 = IndexEntry::new(1, 200, 0);
-        assert_eq!(mgr.append_data_write(1, entry2).unwrap().unwrap(), 2);
+        assert_eq!(mgr.append_data_write(1, entry2, None).unwrap().unwrap(), 2);
 
         // Read back
         let record = mgr.read(1).unwrap().unwrap();
@@ -548,7 +596,10 @@ mod tests {
         let mgr = JournalManager::open_or_create(&dir, &journal_config(), None).unwrap();
 
         let entry = IndexEntry::new(1, 100, 0);
-        let seq = mgr.append_data_append(1, entry, 10, 50).unwrap().unwrap();
+        let seq = mgr
+            .append_data_append(1, entry, 10, 50, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(seq, 1);
 
         let record = mgr.read(1).unwrap().unwrap();
@@ -564,7 +615,7 @@ mod tests {
 
         let entry = IndexEntry::new(1, 100, 0);
         for i in 1..=5 {
-            assert_eq!(mgr.append_data_write(1, entry).unwrap().unwrap(), i);
+            assert_eq!(mgr.append_data_write(1, entry, None).unwrap().unwrap(), i);
         }
 
         // flush_dirty should succeed
@@ -597,9 +648,12 @@ mod tests {
             .unwrap();
 
         let entry = IndexEntry::new(7, 100, 0);
-        assert_eq!(mgr.append_data_write(5, entry).unwrap(), Some(1));
+        assert_eq!(mgr.append_data_write(5, entry, None).unwrap(), Some(1));
         assert_eq!(mgr.append_data_delete(5, entry).unwrap(), Some(2));
-        assert_eq!(mgr.append_data_append(5, entry, 3, 9).unwrap(), Some(3));
+        assert_eq!(
+            mgr.append_data_append(5, entry, 3, 9, None).unwrap(),
+            Some(3)
+        );
         assert_eq!(notified.load(Ordering::SeqCst), 3);
 
         for expected in 1..=3 {

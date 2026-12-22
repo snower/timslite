@@ -1742,7 +1742,7 @@ impl IndexSegment {
         Ok(())
     }
 
-    /// Prepare an in-place custom-region update for an existing real slot.
+    /// Prepare an in-place whole custom-region update for an existing real slot.
     ///
     /// `old_entry` must be the already-decoded entry for `entry_index`; the
     /// caller's exact lookup has validated the slot, so this does not re-decode
@@ -1756,6 +1756,41 @@ impl IndexSegment {
         old_entry: IndexEntry,
         index_data: Option<&'a [u8]>,
     ) -> Result<IndexDataUpdateGuard<'a>> {
+        self.validate_prepared_target(entry_index, old_entry)?;
+        if let Some(bytes) = index_data {
+            if bytes.len() != self.index_data_size as usize {
+                return Err(TmslError::InvalidData(format!(
+                    "index custom bytes length {} does not match index_data_size {}",
+                    bytes.len(),
+                    self.index_data_size
+                )));
+            }
+        }
+        // `None` prepares a no-change guard; an empty explicit region has
+        // nothing to write either, so never mark dirty for it.
+        let data = index_data.unwrap_or(&[]);
+        self.prepare_custom_update(entry_index, old_entry, 0, data)
+    }
+
+    /// Prepare an in-place partial custom-region update for an existing real
+    /// slot.
+    ///
+    /// The slot bounds, subrange and physical write range are validated here
+    /// so [`IndexDataUpdateGuard::commit`] only copies the stored bytes into
+    /// the stored checked range. The guard still holds the exclusive segment
+    /// borrow until commit.
+    pub(crate) fn prepare_index_data_patch<'a>(
+        &'a mut self,
+        entry_index: usize,
+        old_entry: IndexEntry,
+        offset: usize,
+        index_data: &'a [u8],
+    ) -> Result<IndexDataUpdateGuard<'a>> {
+        self.validate_prepared_target(entry_index, old_entry)?;
+        self.prepare_custom_update(entry_index, old_entry, offset, index_data)
+    }
+
+    fn validate_prepared_target(&self, entry_index: usize, old_entry: IndexEntry) -> Result<()> {
         if entry_index >= self.wrote_count {
             return Err(TmslError::InvalidData(format!(
                 "entry index {} out of range [0, {})",
@@ -1768,32 +1803,73 @@ impl IndexSegment {
                 old_entry.timestamp
             )));
         }
-        if let Some(bytes) = index_data {
-            if bytes.len() != self.index_data_size as usize {
-                return Err(TmslError::InvalidData(format!(
-                    "index custom bytes length {} does not match index_data_size {}",
-                    bytes.len(),
-                    self.index_data_size
-                )));
-            }
+        Ok(())
+    }
+
+    fn prepare_custom_update<'a>(
+        &'a mut self,
+        entry_index: usize,
+        old_entry: IndexEntry,
+        offset: usize,
+        data: &'a [u8],
+    ) -> Result<IndexDataUpdateGuard<'a>> {
+        let relative_end = offset
+            .checked_add(data.len())
+            .ok_or_else(|| TmslError::InvalidData("index custom update range overflow".into()))?;
+        if relative_end > self.index_data_size as usize {
+            return Err(TmslError::InvalidData(format!(
+                "index custom update [{}..{}) exceeds index_data_size {}",
+                offset, relative_end, self.index_data_size
+            )));
         }
-        let pos = self.entry_pos(entry_index);
-        let mmap = self
+        let pos = usize::try_from(self.header_size)
+            .ok()
+            .and_then(|header| {
+                entry_index
+                    .checked_mul(self.entry_stride)?
+                    .checked_add(header)
+            })
+            .ok_or_else(|| TmslError::InvalidData("index entry slot start overflow".into()))?;
+        let slot_end = pos
+            .checked_add(self.entry_stride)
+            .ok_or_else(|| TmslError::InvalidData("index entry slot end overflow".into()))?;
+        let custom_start = pos
+            .checked_add(CUSTOM_OFFSET)
+            .ok_or_else(|| TmslError::InvalidData("index custom region start overflow".into()))?;
+        let custom_end = custom_start
+            .checked_add(self.index_data_size as usize)
+            .ok_or_else(|| TmslError::InvalidData("index custom region end overflow".into()))?;
+        if custom_end > slot_end {
+            return Err(TmslError::InvalidData(format!(
+                "index custom region exceeds slot stride at entry {entry_index}"
+            )));
+        }
+        let mmap_len = self
             .mmap
             .as_ref()
-            .ok_or_else(|| TmslError::MmapError("index segment closed".into()))?;
-        if pos + self.entry_stride > mmap.len() {
+            .ok_or_else(|| TmslError::MmapError("index segment closed".into()))?
+            .len();
+        if slot_end > mmap_len {
             return Err(TmslError::InvalidData(format!(
                 "index entry {entry_index} at {pos} is beyond file bounds"
             )));
         }
-        // `None` prepares a no-change guard; an empty explicit region has
-        // nothing to write either, so never mark dirty for it.
-        let custom = index_data.filter(|bytes| !bytes.is_empty());
+        let write_start = custom_start
+            .checked_add(offset)
+            .ok_or_else(|| TmslError::InvalidData("index custom write start overflow".into()))?;
+        let write_end = write_start
+            .checked_add(data.len())
+            .ok_or_else(|| TmslError::InvalidData("index custom write end overflow".into()))?;
+        if write_end > custom_end {
+            return Err(TmslError::InvalidData(format!(
+                "index custom write [{}..{}) exceeds custom region at entry {entry_index}",
+                offset, relative_end
+            )));
+        }
         Ok(IndexDataUpdateGuard {
             segment: self,
-            entry_index,
-            custom,
+            data,
+            range: write_start..write_end,
             old_entry,
         })
     }
@@ -2000,13 +2076,12 @@ impl IndexSegment {
 /// Exclusive, prepared in-place custom-region update for one index slot.
 ///
 /// Creation validates everything; [`commit`](Self::commit) cannot fail and
-/// takes no input, so the caller cannot supply a mismatched length. `None`
-/// means no-change (no allocation, no dirtying); an empty custom region is
-/// likewise a no-op. While the guard is alive the segment cannot be remapped.
+/// takes no input, so the caller cannot supply a mismatched length. Empty
+/// bytes are a no-op. While the guard is alive the segment cannot be remapped.
 pub(crate) struct IndexDataUpdateGuard<'a> {
     segment: &'a mut IndexSegment,
-    entry_index: usize,
-    custom: Option<&'a [u8]>,
+    data: &'a [u8],
+    range: std::ops::Range<usize>,
     old_entry: IndexEntry,
 }
 
@@ -2016,24 +2091,26 @@ impl<'a> IndexDataUpdateGuard<'a> {
         self.old_entry
     }
 
-    /// Write only the prepared custom bytes. Call only after the payload
-    /// mutation succeeded. No-change and zero-length updates do nothing.
+    /// Write only the prepared custom bytes into the checked physical range.
+    /// Call only after the payload mutation succeeded. Empty updates do
+    /// nothing and do not mark the segment dirty.
     pub(crate) fn commit(self) {
-        let Some(custom) = self.custom else {
-            return;
-        };
-        if custom.is_empty() {
+        let Self {
+            segment,
+            data,
+            range,
+            ..
+        } = self;
+        if data.is_empty() {
             return;
         }
-        let pos = self.segment.entry_pos(self.entry_index) + CUSTOM_OFFSET;
-        let mmap = self
-            .segment
+        let mmap = segment
             .mmap
             .as_mut()
             .expect("prepared index segment must stay mapped");
-        mmap[pos..pos + custom.len()].copy_from_slice(custom);
-        self.segment.last_accessed_at = Instant::now();
-        self.segment.mark_dirty();
+        mmap[range].copy_from_slice(data);
+        segment.last_accessed_at = Instant::now();
+        segment.mark_dirty();
     }
 }
 
