@@ -149,7 +149,7 @@ const {
 
 ### Functions
 
-- `version()` — Returns the native library version string (e.g., `"0.1.8"`)
+- `version()` — Returns the native library version string (e.g., `"0.1.9"`)
 
 ## Error Handling
 

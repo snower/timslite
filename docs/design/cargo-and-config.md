@@ -7,7 +7,7 @@
 ```toml
 [package]
 name = "timslite"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2021"
 
 [lib]

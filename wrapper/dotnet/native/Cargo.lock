@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "timslite"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "log",
  "memmap2",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "timslite-dotnet"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "thiserror 1.0.69",
  "timslite",
@@ -633,7 +633,7 @@ dependencies = [
 
 [[package]]
 name = "timslite-index-filter-json"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "timslite",
 ]

@@ -1,6 +1,6 @@
 [package]
 name = "timslitecffi"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2021"
 publish = false
 description = "C ABI wrapper for the timslite Rust time-series storage library."
@@ -19,7 +19,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 libc = "0.2"
-timslite = { path = "../..", version = "=0.1.8" }
+timslite = { path = "../..", version = "=0.1.9" }
 timslite-index-filter-json = { path = "../index-filter-json" }
 
 [dev-dependencies]

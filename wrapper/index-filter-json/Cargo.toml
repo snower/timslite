@@ -1,6 +1,6 @@
 [package]
 name = "timslite-index-filter-json"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2021"
 publish = false
 description = "Strict JSON parser for timslite index filter documents."
@@ -12,4 +12,4 @@ name = "timslite_index_filter_json"
 path = "src/lib.rs"
 
 [dependencies]
-timslite = { path = "../..", version = "=0.1.8" }
+timslite = { path = "../..", version = "=0.1.9" }
