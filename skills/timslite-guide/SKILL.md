@@ -110,9 +110,9 @@ Build the `timslitecffi` shared library with `cargo build --manifest-path wrappe
 | `flush_interval` | 15s | Background flush interval |
 | `idle_timeout` | 1800s (30min) | Segment idle-close timeout |
 | `data_segment_size` | 64 MiB | Default for new datasets |
-| `index_segment_size` | 4 MiB | Default for new datasets |
+| `index_segment_size` | 16 MiB | Default for new datasets |
 | `initial_data_segment_size` | 256 KiB | Lazy allocation initial size |
-| `initial_index_segment_size` | 4 KiB | Lazy allocation initial size |
+| `initial_index_segment_size` | 16 KiB | Lazy allocation initial size |
 | `compress_level` | 6 | Default compression level (0-9) |
 | `compress_type` | 0 (zstd) | Compression algorithm |
 | `cache_max_memory` | 256 MiB | Block cache memory limit (0=disabled) |
@@ -137,7 +137,7 @@ Build the `timslitecffi` shared library with `cargo build --manifest-path wrappe
 | `index_reserved_size` | 1024 bytes sparse; 0 continuous | Sparse tail space reserved for backfill; explicit `0` disables the reserve, not backfill. Continuous mode requires `0`. |
 | `retention_window` | 0 (no limit) | Retention in timestamp units |
 | `timestamp_units_per_seconds` | 0 | Dataset timestamp units per Unix second; 0 keeps legacy latest-written-timestamp retention, nonzero enables wall-clock retention |
-| `enable_journal` | true | Whether to journal this dataset |
+| `enable_journal` | false | Whether to journal this dataset; also requires `StoreConfig.enable_journal` |
 
 ## Fixed-Length Index Data
 
