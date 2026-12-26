@@ -14,8 +14,9 @@ pub use self::filter::{CompiledIndexFilter, IndexFilter, IndexFilterValue};
 
 use std::collections::{
     btree_map::{Entry, OccupiedEntry},
-    BTreeMap,
+    BTreeMap, VecDeque,
 };
+use std::ops::RangeInclusive;
 use std::path::Path;
 
 pub use self::segment::INDEX_ENTRY_SIZE;
@@ -1894,6 +1895,150 @@ impl TimeIndex {
         }
 
         Ok(())
+    }
+
+    /// Append adjacent in-range candidates from the same segment as `position`.
+    ///
+    /// Uses one segment lookup for the whole speculative scan. Decode or open
+    /// errors stop the prefetch without reporting them so the next normal seek
+    /// exposes the error in order after the already-prefetched prefix.
+    pub(crate) fn prefetch_query_entries_from_position(
+        &mut self,
+        position: &IndexEntryPosition,
+        range: RangeInclusive<i64>,
+        forward: bool,
+        index_filter: Option<&CompiledIndexFilter>,
+        max_slots: usize,
+        out: &mut VecDeque<(IndexEntryPosition, IndexEntry)>,
+    ) {
+        if max_slots == 0 {
+            return;
+        }
+        let start_ts = *range.start();
+        let end_ts = *range.end();
+        let segment_start_timestamp = position.segment_start_timestamp;
+        let Ok(Some(seg)) = self.try_open_index_segment(segment_start_timestamp) else {
+            return;
+        };
+        if seg.ensure_open().is_err() {
+            return;
+        }
+
+        let mut scanned = 0usize;
+        if forward {
+            let Some(mut entry_index) = position.entry_index.checked_add(1) else {
+                return;
+            };
+            let Some(mut min_ts) = position.timestamp.checked_add(1) else {
+                return;
+            };
+            while scanned < max_slots && entry_index < seg.wrote_count {
+                scanned += 1;
+                let entry = match index_filter {
+                    Some(filter) => match seg.read_entry_and_index_data_at(entry_index) {
+                        Ok((entry, index_data)) => {
+                            if entry.timestamp < min_ts {
+                                None
+                            } else if entry.timestamp > end_ts {
+                                break;
+                            } else if entry.is_filler()
+                                || !filter.matches(entry.timestamp, index_data)
+                            {
+                                None
+                            } else {
+                                Some(entry)
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                    None => match seg.read_entry_at_index(entry_index) {
+                        Ok(entry) => {
+                            if entry.timestamp < min_ts {
+                                None
+                            } else if entry.timestamp > end_ts {
+                                break;
+                            } else {
+                                Some(entry)
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                };
+                if let Some(entry) = entry {
+                    out.push_back((
+                        IndexEntryPosition {
+                            segment_start_timestamp,
+                            entry_index,
+                            timestamp: entry.timestamp,
+                        },
+                        entry,
+                    ));
+                    match entry.timestamp.checked_add(1) {
+                        Some(next) => min_ts = next,
+                        None => break,
+                    }
+                }
+                entry_index += 1;
+            }
+        } else {
+            let Some(mut entry_index) = position.entry_index.checked_sub(1) else {
+                return;
+            };
+            let Some(mut max_ts) = position.timestamp.checked_sub(1) else {
+                return;
+            };
+            while scanned < max_slots {
+                scanned += 1;
+                let entry = match index_filter {
+                    Some(filter) => match seg.read_entry_and_index_data_at(entry_index) {
+                        Ok((entry, index_data)) => {
+                            if entry.timestamp > max_ts {
+                                None
+                            } else if entry.timestamp < start_ts {
+                                break;
+                            } else if entry.is_filler()
+                                || !filter.matches(entry.timestamp, index_data)
+                            {
+                                None
+                            } else {
+                                Some(entry)
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                    None => match seg.read_entry_at_index(entry_index) {
+                        Ok(entry) => {
+                            if entry.timestamp > max_ts {
+                                None
+                            } else if entry.timestamp < start_ts {
+                                break;
+                            } else {
+                                Some(entry)
+                            }
+                        }
+                        Err(_) => break,
+                    },
+                };
+                if let Some(entry) = entry {
+                    out.push_back((
+                        IndexEntryPosition {
+                            segment_start_timestamp,
+                            entry_index,
+                            timestamp: entry.timestamp,
+                        },
+                        entry,
+                    ));
+                    match entry.timestamp.checked_sub(1) {
+                        Some(previous) => max_ts = previous,
+                        None => break,
+                    }
+                }
+                match entry_index.checked_sub(1) {
+                    Some(previous) => entry_index = previous,
+                    None => break,
+                }
+            }
+        }
     }
 
     pub(crate) fn next_query_entry_at_or_after(

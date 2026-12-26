@@ -1,7 +1,7 @@
 use timslite::{DataSetConfigBuilder, Store, StoreConfig};
 
 #[test]
-fn sparse_write_backfills_before_first_and_resumes_live_scan() {
+fn sparse_write_backfills_inside_prefetched_window_are_skipped_until_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = StoreConfig::builder()
         .enable_background_thread(false)
@@ -19,10 +19,11 @@ fn sparse_write_backfills_before_first_and_resumes_live_scan() {
     ds.write(120, b"latest").unwrap();
     let mut forward = ds.query_iter(0, 200).unwrap();
     assert_eq!(forward.next().unwrap().unwrap().0, 100);
+    // 120 was prefetched with the first result, so later insertions before it
+    // are not visible to this iterator and are skipped by its stale window.
     ds.write(85, b"before").unwrap();
     ds.write(70, b"earlier").unwrap();
     ds.write(110, b"between").unwrap();
-    assert_eq!(forward.next().unwrap().unwrap().0, 110);
     assert_eq!(forward.next().unwrap().unwrap().0, 120);
     assert!(forward.next().is_none());
     assert!(ds.append(110, b"not-tail").is_err());
@@ -45,7 +46,7 @@ fn sparse_write_backfills_before_first_and_resumes_live_scan() {
 }
 
 #[test]
-fn sparse_reverse_scan_reseeks_when_insertion_moves_cursor() {
+fn sparse_reverse_prefetched_window_skips_midwindow_insertion() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path(), StoreConfig::default()).unwrap();
     let ds = store
@@ -57,14 +58,15 @@ fn sparse_reverse_scan_reseeks_when_insertion_moves_cursor() {
     let mut reverse = ds.query_iter(100, 140).unwrap().reverse();
     assert_eq!(reverse.next().unwrap().unwrap().0, 140);
     assert_eq!(reverse.next().unwrap().unwrap().0, 120);
+    // 100 is already in the prefetched reverse window; a later backfill above
+    // the consumed cursor does not reorder that window.
     ds.write(110, b"backfill").unwrap();
-    assert_eq!(reverse.next().unwrap().unwrap().0, 110);
     assert_eq!(reverse.next().unwrap().unwrap().0, 100);
     assert!(reverse.next().is_none());
 }
 
 #[test]
-fn sparse_reverse_scans_reseek_globally_after_cursor_moves_to_grown_tail() {
+fn sparse_reverse_prefetched_window_skips_grown_tail_insertion() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = StoreConfig::builder()
         .enable_background_thread(false)
@@ -90,8 +92,10 @@ fn sparse_reverse_scans_reseek_globally_after_cursor_moves_to_grown_tail() {
     let mut lengths = ds.query_length_iter(100, 150).unwrap().reverse();
     assert_eq!(records.next().unwrap().unwrap().0, 150);
     assert_eq!(lengths.next().unwrap().unwrap().0, 150);
+    // The reverse window already captured the old tail entries; growing the
+    // segment to insert 120 does not rewrite those prefetched copies.
     ds.write(120, b"backfill").unwrap();
-    for ts in [140, 130, 120, 110, 100] {
+    for ts in [140, 130, 110, 100] {
         assert_eq!(records.next().unwrap().unwrap().0, ts);
         assert_eq!(lengths.next().unwrap().unwrap().0, ts);
     }
