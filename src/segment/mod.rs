@@ -8,7 +8,6 @@ use std::collections::{btree_map::Entry, BTreeMap};
 use std::path::Path;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
 
 use crate::bg::SegmentDirtySink;
 use crate::error::Result;
@@ -128,7 +127,6 @@ pub struct DataSegmentSet {
     pub compress_type: u8,
     pub(crate) segments: BTreeMap<u64, DataSegmentEntry>,
     pub next_offset: u64,
-    pub last_used_at: Instant,
     cache_scope_id: u64,
     dirty_sink: Option<SegmentDirtySink>,
 }
@@ -222,7 +220,6 @@ impl DataSegmentSet {
             compress_type,
             segments: BTreeMap::new(),
             next_offset: 0,
-            last_used_at: Instant::now(),
             cache_scope_id: 0,
             dirty_sink: None,
         })
@@ -369,7 +366,6 @@ impl DataSegmentSet {
                 .map(|meta| (meta.file_offset, DataSegmentEntry::Closed(meta)))
                 .collect(),
             next_offset,
-            last_used_at: Instant::now(),
             cache_scope_id: 0,
             dirty_sink: None,
         })
@@ -450,7 +446,6 @@ impl DataSegmentSet {
                 Err(e) => return Err(e),
             };
 
-        self.last_used_at = Instant::now();
         Ok((written_segment_offset, block_rel_off, in_block_off))
     }
 

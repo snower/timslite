@@ -64,6 +64,8 @@
 
 **批量记录查询**: [`query` 按段扫描](docs/superpowers/specs/2026-12-11-query-record-segment-scan-design.md)，精确时间戳范围保留原游标路径。
 
+**分段空闲关闭**: [后台任务](docs/design/background-and-cache.md)以 Dataset 最近使用时间为准；索引段、数据段与 Journal 段不记录各自的访问时间。
+
 ### 按功能查找
 - **写入数据**: [数据段管理](docs/design/data-segment.md) → [数据集操作·写入流程](docs/design/dataset-operations.md#九写入流程详解) → [压缩策略](docs/design/compression.md)
 - **Record 编码**: [数据模型·Block Payload 内部结构](docs/design/data-model.md#block-payload-内部结构-record-编码)

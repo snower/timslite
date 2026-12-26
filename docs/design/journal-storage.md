@@ -240,6 +240,7 @@ idle-close:
 
 - 与普通 data segment 一样, idle-close 前先 flush dirty mmap。
 - idle-close 不 seal、不压缩 pending block。
+- Journal segment 不维护逐段访问时间。
 - 重新打开时恢复 pending raw block。
 
 ## JournalQueue

@@ -117,7 +117,6 @@ struct IndexSegment {
     wrote_count: usize,          // 已物化 entry 数; wrote_count 之后为逻辑空洞
     mmap: Option<MmapMut>,       // None = closed/unmapped
     sealed: bool,
-    last_accessed_at: Instant,
     is_flushed: bool,             // 内存态: 当前 mmap 内容是否已 MS_SYNC
     queued_for_flush: bool,       // 内存态: dirty 后是否已进入 runtime flush 队列
     current_file_size: u64,      // 运行时文件实际大小 (随扩容增长)

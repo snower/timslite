@@ -1,6 +1,6 @@
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use memmap2::{Mmap, MmapMut};
 
@@ -311,7 +311,6 @@ pub(crate) struct JournalSegment {
     lifecycle: SegmentLifecycle,
     mmap: Option<JournalSegmentMmap>,
     read_only: bool,
-    last_accessed_at: Instant,
 }
 
 enum JournalSegmentMmap {
@@ -405,7 +404,6 @@ impl JournalSegment {
             lifecycle: SegmentLifecycle::OpenReady,
             mmap: Some(JournalSegmentMmap::ReadWrite(mmap)),
             read_only: false,
-            last_accessed_at: Instant::now(),
         })
     }
 
@@ -475,7 +473,6 @@ impl JournalSegment {
             lifecycle: SegmentLifecycle::OpenReady,
             mmap: Some(mmap),
             read_only,
-            last_accessed_at: Instant::now(),
         };
         segment.recover_visible_state()?;
         Ok(segment)
@@ -730,7 +727,6 @@ impl JournalSegment {
             JournalSegmentMmap::ReadWrite(unsafe { MmapMut::map_mut(&file)? })
         });
         self.lifecycle = SegmentLifecycle::OpenReady;
-        self.last_accessed_at = Instant::now();
         Ok(())
     }
 
@@ -928,7 +924,6 @@ impl JournalSegment {
 
     fn mark_dirty(&mut self) {
         self.is_flushed = false;
-        self.last_accessed_at = Instant::now();
     }
 
     #[cfg(test)]

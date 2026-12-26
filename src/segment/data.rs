@@ -10,7 +10,6 @@ use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
 
 use crate::bg::{SegmentDirtySink, SegmentFlushTarget};
 use crate::block::{
@@ -95,7 +94,6 @@ pub struct DataSegment {
     pub compress_type: u8,
     pub mmap: Option<MmapMut>,
     pub lifecycle: SegmentLifecycle,
-    pub last_accessed_at: Instant,
     pub is_flushed: bool,
     pub queued_for_flush: bool,
     dirty_sink: Option<SegmentDirtySink>,
@@ -184,7 +182,6 @@ impl DataSegment {
         metadata.write_to(&mut mmap);
         metadata.sync(&mut mmap)?;
 
-        let now = Instant::now();
         Ok(Self {
             path: path.to_path_buf(),
             file_offset: file_offset as u64,
@@ -200,7 +197,6 @@ impl DataSegment {
             compress_type,
             mmap: Some(mmap),
             lifecycle: SegmentLifecycle::OpenReady,
-            last_accessed_at: now,
             is_flushed: true,
             queued_for_flush: false,
             dirty_sink: None,
@@ -237,7 +233,6 @@ impl DataSegment {
             );
         }
 
-        let now = Instant::now();
         let mut seg = Self {
             path: path.to_path_buf(),
             file_offset,
@@ -253,7 +248,6 @@ impl DataSegment {
             compress_type: metadata.compress_type,
             mmap: Some(mmap),
             lifecycle: SegmentLifecycle::OpenReady,
-            last_accessed_at: now,
             is_flushed: true,
             queued_for_flush: false,
             dirty_sink: None,
@@ -348,7 +342,6 @@ impl DataSegment {
 
         self.mmap = Some(mmap);
         self.lifecycle = SegmentLifecycle::OpenReady;
-        self.last_accessed_at = Instant::now();
         self.is_flushed = true;
         self.queued_for_flush = false;
 
@@ -374,7 +367,6 @@ impl DataSegment {
         if let Some(ref mut m) = self.mmap {
             m.flush()?;
         }
-        self.last_accessed_at = Instant::now();
         self.is_flushed = true;
         self.queued_for_flush = false;
         Ok(())
@@ -589,7 +581,6 @@ impl DataSegment {
             // 4-byte units to match the index-entry on-disk semantics.
             let in_block_offset = in_block_bytes_to_units(self.pending_wrote_position)?;
             self.write_raw_record_to_pending(timestamp, data, record_size)?;
-            self.last_accessed_at = Instant::now();
             return Ok((self.pending_block_offset.unwrap(), in_block_offset));
         }
 
@@ -742,7 +733,6 @@ impl DataSegment {
         self.data_wrote_position += crate::block::BLOCK_HEADER_SIZE + rec_size;
         self.record_count += 1;
         self.total_uncompressed_size += logical_size;
-        self.last_accessed_at = Instant::now();
 
         // Update timestamp range
         if timestamp < self.min_timestamp {
@@ -882,7 +872,6 @@ impl DataSegment {
         self.data_wrote_position += crate::block::BLOCK_HEADER_SIZE + payload_len as u64;
         self.record_count += 1;
         self.total_uncompressed_size += prepared.rec_size as u64;
-        self.last_accessed_at = Instant::now();
 
         // Update timestamp range
         if prepared.timestamp < self.min_timestamp {
@@ -1034,7 +1023,6 @@ impl DataSegment {
         self.total_uncompressed_size += append_data.len() as u64;
         self.pending_wrote_position += delta_bytes as u64;
         self.update_file_header_for_pending(block_rel_offset)?;
-        self.last_accessed_at = Instant::now();
         u32::try_from(old_data_len)
             .map_err(|_| TmslError::InvalidData("old data_len exceeds u32".into()))
     }

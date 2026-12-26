@@ -17,7 +17,6 @@ pub struct DataSegment {
     created_at: i64,
     pub mmap: Option<MmapMut>,      // None = closed
     lifecycle: SegmentLifecycle,     // Closed / OpenReady
-    last_accessed_at: Instant,       // 最近读写时间
     // Pending Block 状态 (从 header state 读取)
     pending_block_offset: Option<u64>,  // u64::MAX = no pending
     pending_wrote_position: u64,

@@ -20,7 +20,6 @@ struct DataSegmentSet {
     compress_type: u8,
     segments: BTreeMap<u64, DataSegmentEntry>, // key = data segment file_offset
     next_offset: u64,
-    last_used_at: Instant,
 }
 ```
 
@@ -67,7 +66,6 @@ struct DataSegment {
     created_at: i64,
     mmap: Option<MmapMut>,       // None = closed/unmapped
     lifecycle: SegmentLifecycle,
-    last_accessed_at: Instant,
     is_flushed: bool,            // 内存态: 当前 mmap 内容是否已 MS_SYNC
     queued_for_flush: bool,      // 内存态: dirty 后是否已进入 runtime flush 队列
     // Pending Block 状态

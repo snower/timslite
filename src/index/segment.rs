@@ -8,7 +8,6 @@
 use memmap2::MmapMut;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use crate::bg::{SegmentDirtySink, SegmentFlushTarget};
 use crate::config::index_entry_stride;
@@ -350,8 +349,6 @@ pub struct IndexSegment {
     pub mmap: Option<MmapMut>,
     /// Whether this segment is sealed.
     pub sealed: bool,
-    /// Most recent access time.
-    pub last_accessed_at: Instant,
     pub is_flushed: bool,
     pub queued_for_flush: bool,
     /// Current actual file size (grows with expansion).
@@ -691,7 +688,6 @@ impl IndexSegment {
             wrote_count: 0,
             mmap: Some(mmap),
             sealed: false,
-            last_accessed_at: Instant::now(),
             is_flushed: true,
             queued_for_flush: false,
             current_file_size: file_size,
@@ -746,7 +742,6 @@ impl IndexSegment {
             wrote_count,
             mmap: Some(mmap),
             sealed: false,
-            last_accessed_at: Instant::now(),
             is_flushed: true,
             queued_for_flush: false,
             current_file_size: actual_file_size,
@@ -825,7 +820,6 @@ impl IndexSegment {
         let abs_pos = self.header_size + self.wrote_count as u64 * self.entry_stride as u64;
         write_index_wrote_position_at(mmap, wrote_position_offset, abs_pos);
 
-        self.last_accessed_at = Instant::now();
         self.mark_dirty();
         Ok(())
     }
@@ -946,7 +940,6 @@ impl IndexSegment {
         self.wrote_count += 1;
         let abs_pos = self.header_size + self.wrote_count as u64 * stride as u64;
         write_index_wrote_position_to_mmap(mmap, abs_pos)?;
-        self.last_accessed_at = Instant::now();
         self.mark_dirty();
         Ok(())
     }
@@ -1031,7 +1024,6 @@ impl IndexSegment {
         self.wrote_count += 1;
         let abs_pos = self.header_size + self.wrote_count as u64 * stride as u64;
         write_index_wrote_position_to_mmap(mmap, abs_pos)?;
-        self.last_accessed_at = Instant::now();
         self.mark_dirty();
         Ok(())
     }
@@ -1059,7 +1051,6 @@ impl IndexSegment {
         self.wrote_count += 1;
         let abs_pos = self.header_size + self.wrote_count as u64 * self.entry_stride as u64;
         write_index_wrote_position_to_mmap(mmap, abs_pos)?;
-        self.last_accessed_at = Instant::now();
         self.mark_dirty();
         Ok(())
     }
@@ -1737,7 +1728,6 @@ impl IndexSegment {
             self.index_data_size as usize,
         );
         // No header update needed — record_count stays the same
-        self.last_accessed_at = Instant::now();
         self.mark_dirty();
         Ok(())
     }
@@ -1898,7 +1888,6 @@ impl IndexSegment {
                 "index entry {entry_index} at {pos} is beyond file bounds"
             )));
         }
-        self.last_accessed_at = Instant::now();
         Ok(&mmap[pos..pos + entry_stride])
     }
 
@@ -2022,7 +2011,6 @@ impl IndexSegment {
         let file = OpenOptions::new().read(true).write(true).open(&self.path)?;
         let mmap = unsafe { MmapMut::map_mut(&file)? };
         self.mmap = Some(mmap);
-        self.last_accessed_at = Instant::now();
         self.is_flushed = true;
         self.queued_for_flush = false;
         Ok(())
@@ -2033,7 +2021,6 @@ impl IndexSegment {
             m.flush()?;
         }
         self.mmap = None;
-        self.last_accessed_at = Instant::now();
         self.is_flushed = true;
         self.queued_for_flush = false;
         Ok(())
@@ -2043,7 +2030,6 @@ impl IndexSegment {
         if let Some(ref mut m) = self.mmap {
             m.flush()?;
         }
-        self.last_accessed_at = Instant::now();
         self.is_flushed = true;
         self.queued_for_flush = false;
         Ok(())
@@ -2109,7 +2095,6 @@ impl<'a> IndexDataUpdateGuard<'a> {
             .as_mut()
             .expect("prepared index segment must stay mapped");
         mmap[range].copy_from_slice(data);
-        segment.last_accessed_at = Instant::now();
         segment.mark_dirty();
     }
 }
