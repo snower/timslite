@@ -85,8 +85,9 @@ impl IndexQueryIterator {
         let mut inner = dataset
             .lock()
             .map_err(|_| TmslError::InvalidData("dataset mutex poisoned".into()))?;
-
-        self.apply_pending_skips_locked(&mut inner)?;
+        if self.pending_skip_low > 0 || self.pending_skip_high > 0 {
+            self.apply_pending_skips_locked(&mut inner)?;
+        }
 
         loop {
             if self.done {

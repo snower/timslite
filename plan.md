@@ -104,6 +104,7 @@ DataSet 索引读写复用见[验证记录](docs/plan/dataset-index-work-reuse.m
 批量记录查询按段扫描及精确时间戳对照见[验证记录](docs/plan/query-record-segment-scan.md)。
 
 - [x] 移除索引段、数据段、Journal 段和数据段集合的未使用访问计时；保留 Dataset 空闲关闭和块缓存淘汰计时，不改变磁盘格式。见[后台设计](docs/design/background-and-cache.md)。
+- [x] 合并批量查询活动计时，跳过惰性迭代器局部热块命中的活动计时。验证热命中、空结果及部分读取后遇错的行为，见[查询设计](docs/design/query-iterator.md)。
 
 本轮跨模块修复与性能验证已完成，见 [实施 checklist](docs/plan/storage-hardening-performance.md) 与 [验收及性能对照](docs/review/storage-hardening-performance.md)：队列锁序与领取原子性、flush 失败重试、分段扩容、损坏读取/有界解压、raw 读取拷贝、缓存及查询热点优化。压缩缓存完整 read 路径仍有性能退化，后续需 profile。改动保留供审核，不自动提交。
 

@@ -97,7 +97,7 @@ Journal 不把 segment 写入加入 Store 级 `flush_queue`。Journal 是全局�
 
 ### 17.2 Idle-Close 行为
 
-普通 dataset 的 idle-close 只使用 `DataSet.last_used_at`。索引段、数据段和数据段集合不维护各自的访问计时；块缓存的 idle 淘汰使用独立的访问元数据。
+普通 dataset 的 idle-close 只使用 `DataSet.last_used_at`。索引段、数据段和数据段集合不维护各自的访问计时；块缓存的 idle 淘汰使用独立的访问元数据。批量查询只在结束时计入活动，惰性查询的迭代器局部热块命中不计入；具体规则见[查询迭代器](query-iterator.md)。
 
 ```
 idle-check (每 60s):

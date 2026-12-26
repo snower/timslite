@@ -2464,7 +2464,7 @@ impl DataSetInner {
     }
 
     pub(crate) fn try_read_entry_from_hot_cache(
-        &mut self,
+        &self,
         entry: &IndexEntry,
         hot_block: &HotBlockCache,
     ) -> Result<Option<(i64, Vec<u8>)>> {
@@ -2484,7 +2484,6 @@ impl DataSetInner {
         let record =
             HotBlockCache::extract_record_from(block_data.as_slice(), entry.in_block_offset)?;
         Self::ensure_entry_record_timestamp(entry, record.0)?;
-        self.last_used_at = Instant::now();
         Ok(Some(record))
     }
 
@@ -2551,16 +2550,11 @@ impl DataSetInner {
     }
 
     pub(crate) fn try_read_entry_data_len_from_hot_cache(
-        &mut self,
+        &self,
         entry: &IndexEntry,
         hot_block: &HotBlockCache,
     ) -> Result<Option<u32>> {
-        let result =
-            Self::try_read_entry_data_len_from_hot_cache_inner(&self.segments, entry, hot_block)?;
-        if result.is_some() {
-            self.last_used_at = Instant::now();
-        }
-        Ok(result)
+        Self::try_read_entry_data_len_from_hot_cache_inner(&self.segments, entry, hot_block)
     }
 
     fn project_entry_data_len(
@@ -2662,7 +2656,7 @@ impl DataSetInner {
             ..
         } = self;
         let identifier = *identifier;
-        time_index.for_each_visible_entry_in_range(start_ts, end_ts, |entry| {
+        let scan_result = time_index.for_each_visible_entry_in_range(start_ts, end_ts, |entry| {
             if let Some(record) = Self::project_entry_record(
                 segments,
                 runtime_context,
@@ -2671,11 +2665,14 @@ impl DataSetInner {
                 &mut hot_block,
                 &mut scratch,
             )? {
-                *last_used_at = Instant::now();
                 result.push(record);
             }
             Ok(())
-        })?;
+        });
+        if !result.is_empty() {
+            *last_used_at = Instant::now();
+        }
+        scan_result?;
         Ok(result)
     }
 
@@ -2724,7 +2721,7 @@ impl DataSetInner {
             ..
         } = self;
         let identifier = *identifier;
-        time_index.for_each_visible_filtered_entry_in_range(
+        let scan_result = time_index.for_each_visible_filtered_entry_in_range(
             start_ts,
             end_ts,
             index_filter,
@@ -2739,12 +2736,15 @@ impl DataSetInner {
                     &mut hot_block,
                     &mut scratch,
                 )? {
-                    *last_used_at = Instant::now();
                     result.push(record);
                 }
                 Ok(())
             },
-        )?;
+        );
+        if !result.is_empty() {
+            *last_used_at = Instant::now();
+        }
+        scan_result?;
         Ok(result)
     }
 
@@ -2927,7 +2927,7 @@ impl DataSetInner {
             ..
         } = self;
         let identifier = *identifier;
-        time_index.for_each_visible_entry_in_range(start_ts, end_ts, |entry| {
+        let scan_result = time_index.for_each_visible_entry_in_range(start_ts, end_ts, |entry| {
             if let Some(data_len) = Self::project_entry_data_len(
                 segments,
                 runtime_context,
@@ -2936,11 +2936,14 @@ impl DataSetInner {
                 &mut hot_block,
                 &mut scratch,
             )? {
-                *last_used_at = Instant::now();
                 result.push((entry.timestamp, data_len));
             }
             Ok(())
-        })?;
+        });
+        if !result.is_empty() {
+            *last_used_at = Instant::now();
+        }
+        scan_result?;
         Ok(result)
     }
 
@@ -2969,7 +2972,7 @@ impl DataSetInner {
             ..
         } = self;
         let identifier = *identifier;
-        time_index.for_each_visible_filtered_entry_in_range(
+        let scan_result = time_index.for_each_visible_filtered_entry_in_range(
             start_ts,
             end_ts,
             index_filter,
@@ -2984,12 +2987,15 @@ impl DataSetInner {
                     &mut hot_block,
                     &mut scratch,
                 )? {
-                    *last_used_at = Instant::now();
                     result.push((entry.timestamp, data_len));
                 }
                 Ok(())
             },
-        )?;
+        );
+        if !result.is_empty() {
+            *last_used_at = Instant::now();
+        }
+        scan_result?;
         Ok(result)
     }
 
@@ -3499,7 +3505,7 @@ mod tests {
 
     #[test]
     fn query_hot_cache_fast_path_reads_record_and_length() {
-        let mut ds = make_cache_dataset("query_hot_cache_fast_path_reads_record_and_length");
+        let ds = make_cache_dataset("query_hot_cache_fast_path_reads_record_and_length");
         let entry = IndexEntry::new(42, 0, 0);
         let key = ds
             .segments
@@ -7390,6 +7396,149 @@ mod tests {
         .unwrap()
     }
 
+    fn make_hot_cache_dataset(name: &str) -> DataSet {
+        let mut inner = make_cache_dataset(name);
+        attach_cache(&mut inner, Arc::new(BlockCache::new(1024 * 1024)));
+        let payload = [0xABu8; 20_000];
+        for ts in 1..=20 {
+            inner.write(ts, &payload).unwrap();
+        }
+        DataSet::new(inner)
+    }
+
+    fn make_index_data_dataset(name: &str) -> (DataSet, CompiledIndexFilter) {
+        let stride = crate::config::index_entry_stride(4).unwrap() as u64;
+        let index_segment_size = crate::header::INDEX_HEADER_SIZE + stride * 8;
+        let (_id, _dir, inner) = create_with_index_layout(name, 4, 0, index_segment_size, 0);
+        let ds = DataSet::new(inner);
+        for ts in 100..=103 {
+            ds.write_with_index_data(ts, b"data", &10u32.to_le_bytes())
+                .unwrap();
+        }
+        let filter = index_data_filter_4(10u32.to_le_bytes());
+        (ds, filter)
+    }
+
+    type BatchQueryOp<'a> = Box<dyn Fn(i64, i64) -> Result<usize> + 'a>;
+
+    fn batch_query_ops<'a>(
+        ds: &'a DataSet,
+        filter: &'a CompiledIndexFilter,
+    ) -> Vec<(&'static str, BatchQueryOp<'a>)> {
+        vec![
+            (
+                "query",
+                Box::new(move |start, end| ds.query(start, end).map(|v| v.len())),
+            ),
+            (
+                "query_length",
+                Box::new(move |start, end| ds.query_length(start, end).map(|v| v.len())),
+            ),
+            (
+                "query_filtered",
+                Box::new(move |start, end| {
+                    ds.query_with_index_filter(start, end, filter)
+                        .map(|v| v.len())
+                }),
+            ),
+            (
+                "query_length_filtered",
+                Box::new(move |start, end| {
+                    ds.query_length_with_index_filter(start, end, filter)
+                        .map(|v| v.len())
+                }),
+            ),
+        ]
+    }
+
+    fn corrupt_index_slot(ds: &DataSet, slot: usize) {
+        let mut inner = ds.inner.lock().unwrap();
+        match inner.time_index.index_segments.get_mut(&100).unwrap() {
+            crate::index::IndexSegmentEntryState::Open(seg) => {
+                seg.corrupt_alignment_padding_at(slot)
+            }
+            crate::index::IndexSegmentEntryState::Closed(_) => panic!("segment must be open"),
+        }
+    }
+
+    #[test]
+    fn query_iter_hot_cache_hit_does_not_refresh_last_used_at() {
+        use crate::segment::test_hooks as segment_hooks;
+
+        let ds = make_hot_cache_dataset("query_iter_hot_hit_no_refresh");
+        let mut iter = ds.query_iter(1, 2).unwrap();
+        let stale = mark_dataset_stale(&ds);
+        assert_eq!(iter.next_entry().unwrap().unwrap().0, 1);
+        assert!(ds.last_used_at() > stale);
+
+        let stale = mark_dataset_stale(&ds);
+        segment_hooks::reset_find_or_open_segment_calls();
+        assert_eq!(iter.next_entry().unwrap().unwrap().0, 2);
+        assert_eq!(segment_hooks::find_or_open_segment_calls(), 0);
+        assert_eq!(ds.last_used_at(), stale);
+    }
+
+    #[test]
+    fn query_length_iter_hot_cache_hit_does_not_refresh_last_used_at() {
+        use crate::segment::test_hooks as segment_hooks;
+
+        let ds = make_hot_cache_dataset("query_length_iter_hot_hit_no_refresh");
+        let mut iter = ds.query_length_iter(1, 2).unwrap();
+        let stale = mark_dataset_stale(&ds);
+        assert_eq!(iter.next_entry().unwrap(), Some((1, 20_000)));
+        assert!(ds.last_used_at() > stale);
+
+        let stale = mark_dataset_stale(&ds);
+        segment_hooks::reset_find_or_open_segment_calls();
+        assert_eq!(iter.next_entry().unwrap(), Some((2, 20_000)));
+        assert_eq!(segment_hooks::find_or_open_segment_calls(), 0);
+        assert_eq!(ds.last_used_at(), stale);
+    }
+
+    #[test]
+    fn batch_query_refreshes_last_used_at_only_after_successful_projection() {
+        let (ds, filter) = make_index_data_dataset("batch_query_refresh_activity");
+        let ops = batch_query_ops(&ds, &filter);
+
+        for (name, op) in &ops {
+            let stale = mark_dataset_stale(&ds);
+            assert_eq!(op(200, 300).unwrap(), 0, "{name} empty");
+            assert_eq!(ds.last_used_at(), stale, "{name} empty must not refresh");
+
+            let stale = mark_dataset_stale(&ds);
+            assert_eq!(op(100, 103).unwrap(), 4, "{name} batch");
+            assert!(ds.last_used_at() > stale, "{name} batch must refresh");
+
+            let stale = mark_dataset_stale(&ds);
+            assert_eq!(op(100, 100).unwrap(), 1, "{name} exact");
+            assert!(ds.last_used_at() > stale, "{name} exact must refresh");
+        }
+    }
+
+    #[test]
+    fn batch_query_error_refresh_depends_on_prior_projection() {
+        let (ds, filter) = make_index_data_dataset("batch_query_error_refresh");
+        let ops = batch_query_ops(&ds, &filter);
+
+        corrupt_index_slot(&ds, 1);
+        for (name, op) in &ops {
+            let stale = mark_dataset_stale(&ds);
+            assert!(op(100, 103).is_err(), "{name} late error");
+            assert!(ds.last_used_at() > stale, "{name} late error must refresh");
+        }
+
+        corrupt_index_slot(&ds, 0);
+        for (name, op) in &ops {
+            let stale = mark_dataset_stale(&ds);
+            assert!(op(100, 103).is_err(), "{name} early error");
+            assert_eq!(
+                ds.last_used_at(),
+                stale,
+                "{name} early error must not refresh"
+            );
+        }
+    }
+
     fn create_index_data_only_io_layout(
         name: &str,
         index_data_size: u32,
@@ -8030,7 +8179,7 @@ mod tests {
             name: "hot_len".into(),
             dataset_type: "data".into(),
         };
-        let mut ds = DataSetInner::create(
+        let ds = DataSetInner::create(
             key,
             dir.path().to_path_buf(),
             4096,
