@@ -848,7 +848,7 @@ fn query_length_iter_does_not_reuse_mutable_raw_hot_block_after_write() {
 }
 
 #[test]
-fn query_length_iter_prefetched_window_keeps_stale_entry_after_correction() {
+fn query_length_iter_reads_current_index_entry_after_correction() {
     use timslite::{Store, StoreConfig};
 
     let dir = temp_dir();
@@ -868,20 +868,15 @@ fn query_length_iter_prefetched_window_keeps_stale_entry_after_correction() {
 
     ds.write(2, b"corrected").unwrap();
 
-    // The prefetched window captured 2 and 3 before the correction, so this
-    // iterator keeps the old length while unaffected order is preserved.
-    assert_eq!(iter.next().unwrap().unwrap(), (2, 3));
+    assert_eq!(iter.next().unwrap().unwrap(), (2, 9));
     assert_eq!(iter.next().unwrap().unwrap(), (3, 5));
     assert!(iter.next().is_none());
-
-    let fresh = ds.query_length_iter(1, 3).unwrap().collect_all().unwrap();
-    assert_eq!(fresh, vec![(1, 3), (2, 9), (3, 5)]);
 
     store.close().unwrap();
 }
 
 #[test]
-fn query_length_iter_prefetched_window_keeps_stale_entry_after_delete() {
+fn query_length_iter_skips_entry_deleted_after_iterator_creation() {
     use timslite::{Store, StoreConfig};
 
     let dir = temp_dir();
@@ -901,14 +896,8 @@ fn query_length_iter_prefetched_window_keeps_stale_entry_after_delete() {
 
     ds.delete(2).unwrap();
 
-    // 2 and 3 were already prefetched, so the stale window still includes 2
-    // while unaffected record order is preserved.
-    assert_eq!(iter.next().unwrap().unwrap(), (2, 3));
     assert_eq!(iter.next().unwrap().unwrap(), (3, 5));
     assert!(iter.next().is_none());
-
-    let fresh = ds.query_length_iter(1, 3).unwrap().collect_all().unwrap();
-    assert_eq!(fresh, vec![(1, 3), (3, 5)]);
 
     store.close().unwrap();
 }

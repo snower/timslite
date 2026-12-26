@@ -6,7 +6,7 @@
 
 | 层级 | 当前状态 | 说明 |
 |------|---------|------|
-| `DataSet::query()` | 批量 API | 单次 dataset 锁内按段扫描（精确时间戳使用游标），不物化完整中间索引列表 |
+| `DataSet::query()` | 兼容便利 API | 单次 dataset 锁内按索引 cursor 读取，最终仍返回 `Vec<(i64, Vec<u8>)>`，不物化完整中间索引列表 |
 | `DataSet::query_iter()` | dataset-managed lazy iterator | `QueryIterator` 持有 `Arc<Mutex<DataSetInner>>`, `IndexQueryIterator`, `HotBlockCache` |
 | `DataSet::query_length_iter()` | dataset-managed lazy length iterator | `QueryLengthIterator` 复用 `IndexQueryIterator` 推进, 只读取 record header/data_len |
 | `TimeIndex` | mmap-backed index segments | `add_entry()` 直接写入 index segment; 不维护额外的待刷索引列表 |
@@ -15,7 +15,7 @@
 
 ## 二、当前流程
 
-批量查询在一次 dataset 锁内完成。lazy iterator 创建时固定有效范围；窗口为空时在一个索引段内预取最多 64 条候选（有过滤时按当时的索引内容匹配）。每次推进仍在一次 dataset 锁内读取记录。窗口只保存索引值与位置，不保存 mmap 借用、不检查版本，也不是 payload 快照。两次推进之间允许并发修改，旧候选可能仍返回，批内新增候选可能被跳过；回收和关闭不额外处理，沿用正常读取结果或错误。
+Vec 查询在一次 dataset 锁内完成，保留调用期间的一致性边界。lazy iterator 创建时固定有效查询范围，每次推进在一次 dataset 锁内完成索引定位和 record 读取；两次推进之间允许并发修改，不承诺创建时的完整数据快照。cursor 不保存 mmap 借用。`query_length` 返回每条可见 record 的长度，不等同于索引条数统计。
 
 `query_exist` 逐段扫描索引并直接设置位图，不物化中间索引条目列表。它保留原扫描的行为：打开索引段失败时返回错误，无法解码的槽位与 filler 不设置位；retention 只移动扫描起点，不改变位图的起始时间戳。带索引过滤的位图查询仍走过滤游标。
 
@@ -30,10 +30,11 @@ DataSet::query_iter(start_ts, end_ts)
 
 QueryIterator::next_entry()
     -> lock dataset
-    -> ensure dataset open; consume a buffered index entry or refill from TimeIndex
-    -> update consumed cursor and next_ts to entry.timestamp + 1
+    -> IndexQueryIterator 通过 DataSetInner/TimeIndex 按当前 segment position 查下一条 index entry
+    -> update cursor and next_ts to entry.timestamp + 1
+    -> lock dataset
     -> DataSetInner::read_entry_with_hot_cache(entry, hot_block)
-    -> skip filler entries
+    -> skip filler/deleted/expired entries
     -> return (timestamp, Vec<u8>)
 ```
 
@@ -68,7 +69,7 @@ dataset.query_iter(start_ts, end_ts)?
 ## 五、边界声明
 
 - Rust public iterator 生命周期受 dataset 管理; dataset 关闭后 iterator 继续读取会返回 dataset closed 类错误。
-- iterator 保存已消费位置和有限的索引窗口，不持有 `IndexSegment`、mmap 或文件句柄；补充窗口时才重新定位索引段，消费时仍持锁并检查是否关闭。
+- iterator 可保存当前 index segment `start_timestamp` 与 entry offset 作为推进提示, 但不持有 `IndexSegment`、mmap 或文件句柄; 每次推进仍通过 dataset 当前 `TimeIndex` 校验 dataset/segment 状态并读取下一条 index entry。
 - 后续 delete/out-of-order/correction 可能影响 iterator 之后的读取结果; iterator 不提供创建时 index snapshot 语义。
 - FFI iterator 仍以 wrapper 侧 public API 结果为边界, 不暴露 `IndexEntry`、`QueryIterator` 或 `HotBlockCache` 内部类型。
 
@@ -77,8 +78,8 @@ dataset.query_iter(start_ts, end_ts)?
 | 场景 | 当前实现口径 |
 |------|-------------|
 | `DataSet::query()` | collect 全部结果到 `Vec`, 内存随结果集增长 |
-| `DataSet::query_iter()` | 持有 dataset handle、游标、最多 64 条索引候选和当前 hot block |
-| `DataSet::query_length_iter()` | 同样有索引窗口和 hot block，只提取记录长度 |
+| `DataSet::query_iter()` | 持有 dataset handle、index position cursor、当前 hot block 和当前 record |
+| `DataSet::query_length_iter()` | 持有 dataset handle、index position cursor 和当前 hot block, 不读取 payload |
 | C ABI iterator | wrapper snapshot 语义, 内存上界由 wrapper 收集结果决定 |
 
 `skip()` 可避免被跳过记录的数据段读取、block 解压和重复 record materialization, 但仍需要扫描 index entry 来跳过 filler/deleted 条目。当前 index segment 不维护真实 entry prefix count, 因此 skip 不是无代价跳过所有 filler 的 O(1) 操作。
@@ -91,7 +92,7 @@ dataset.query_iter(start_ts, end_ts)?
 
 ## 七、稀疏索引结构变更
 
-补充窗口时验证旧槽位，再顺扫同一段。只有已消费的条目才推进逻辑边界；`reverse()` / `skip()` 丢弃未消费的窗口。扫完当前段才查相邻段。游标不保存结构版本。
+正常同段推进只按段键访问一次段注册表；旧槽位校验与后续读取复用该段。扫完当前段才查相邻段。游标不保存结构版本，段访问时间更新与空闲关闭语义不变。
 
 同段稀疏游标仍有效且相邻槽位的时间戳足以证明范围边界时，正向跳过下界二分搜索，反向跳过上界二分搜索。反向保留下界截止，避免解码范围外槽位。过滤扫描从同一个已校验槽位读取 entry 并借用扩展区，先排除 filler、匹配过滤条件，再访问数据段。
 

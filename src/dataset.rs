@@ -1090,7 +1090,7 @@ impl DataSetInner {
             .flatten()
     }
 
-    pub(crate) fn ensure_open(&self) -> Result<()> {
+    fn ensure_open(&self) -> Result<()> {
         if self.closed {
             return Err(TmslError::InvalidData(format!(
                 "dataset {}/{} is closed",
@@ -2309,35 +2309,6 @@ impl DataSetInner {
             cursor,
             index_filter,
         )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn reset_query_index_cursor_lookups(&mut self) {
-        self.time_index.reset_cursor_lookups();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn query_index_cursor_lookups(&self) -> usize {
-        self.time_index.cursor_lookups()
-    }
-
-    pub(crate) fn prefetch_query_index_entries_from_position(
-        &mut self,
-        cursor: &IndexEntryPosition,
-        range: std::ops::RangeInclusive<i64>,
-        forward: bool,
-        index_filter: Option<&CompiledIndexFilter>,
-        max_slots: usize,
-        out: &mut VecDeque<(IndexEntryPosition, IndexEntry)>,
-    ) {
-        self.time_index.prefetch_query_entries_from_position(
-            cursor,
-            range,
-            forward,
-            index_filter,
-            max_slots,
-            out,
-        );
     }
 
     pub(crate) fn skip_query_index_entries_forward(

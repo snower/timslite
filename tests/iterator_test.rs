@@ -663,7 +663,7 @@ fn t33_9_query_after_data_modification() {
 }
 
 #[test]
-fn public_query_iter_prefetched_window_keeps_stale_entry_after_correction() {
+fn public_query_iter_reads_current_index_entry_after_correction() {
     use timslite::{Store, StoreConfig};
 
     let dir = temp_dir();
@@ -683,28 +683,15 @@ fn public_query_iter_prefetched_window_keeps_stale_entry_after_correction() {
 
     ds.write(2, b"corrected").unwrap();
 
-    // The prefetched window captured the old index entry for 2 and 3 before
-    // the correction fell back to an out-of-order rewrite, so this iterator
-    // still yields the old record while unaffected order is preserved.
-    assert_eq!(iter.next().unwrap().unwrap(), (2, b"old".to_vec()));
+    assert_eq!(iter.next().unwrap().unwrap(), (2, b"corrected".to_vec()));
     assert_eq!(iter.next().unwrap().unwrap(), (3, b"three".to_vec()));
     assert!(iter.next().is_none());
-
-    let fresh = ds.query_iter(1, 3).unwrap().collect_all().unwrap();
-    assert_eq!(
-        fresh,
-        vec![
-            (1, b"one".to_vec()),
-            (2, b"corrected".to_vec()),
-            (3, b"three".to_vec()),
-        ]
-    );
 
     store.close().unwrap();
 }
 
 #[test]
-fn public_query_iter_prefetched_window_keeps_stale_entry_after_delete() {
+fn public_query_iter_skips_entry_deleted_after_iterator_creation() {
     use timslite::{Store, StoreConfig};
 
     let dir = temp_dir();
@@ -724,14 +711,8 @@ fn public_query_iter_prefetched_window_keeps_stale_entry_after_delete() {
 
     ds.delete(2).unwrap();
 
-    // 2 and 3 were already prefetched, so the stale window still returns 2's
-    // old index copy while unaffected record order is preserved.
-    assert_eq!(iter.next().unwrap().unwrap(), (2, b"two".to_vec()));
     assert_eq!(iter.next().unwrap().unwrap(), (3, b"three".to_vec()));
     assert!(iter.next().is_none());
-
-    let fresh = ds.query_iter(1, 3).unwrap().collect_all().unwrap();
-    assert_eq!(fresh, vec![(1, b"one".to_vec()), (3, b"three".to_vec())]);
 
     store.close().unwrap();
 }
