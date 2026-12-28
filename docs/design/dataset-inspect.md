@@ -213,7 +213,7 @@ enum SegmentFlushTarget {
 }
 ```
 
-state 文件变更后由当前写入、删除或 retention reclaim 路径立即执行 `mmap.flush()` / sync。`DataSet::flush()` 和 idle-close 仍会兜底同步当前 dataset state 文件，但后台 flush queue 只调度 data/index segment 和 queue state file target。
+state 文件变更后由当前写入、删除或 retention reclaim 路径立即执行 `mmap.flush()` / sync。后台 flush queue 只调度 data/index segment 和 queue state file target；逐段 idle-close 只同步准备解除映射的段。
 
 ## 五、API 设计
 

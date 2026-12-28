@@ -33,6 +33,9 @@ impl DataSegmentSet {
     /// idle-close 所有 data segment
     pub fn idle_close_all(&mut self) -> Result<()>;
 
+    /// 后台只关闭到期的 data segment
+    pub(crate) fn idle_close_expired(&mut self, now: Instant, timeout: Duration) -> Result<()>;
+
     /// 按需打开已关闭的 segment
     pub fn lazy_open(&mut self, file_offset: u64) -> Result<&mut DataSegment>;
 
@@ -45,7 +48,7 @@ impl DataSegmentSet {
 `compress_type` 是算法选择真源。append/seal/create single-record 路径使用当前 segment header / `DataSegmentSet.compress_type` 选择算法, `compress_level` 只表示该算法的级别。
 
 > `DataSet::sync_all()` 需要同时调用 `segments.sync_all()` + `time_index.sync_all()`。
-> `DataSet::idle_close_all()` 同理。
+> Dataset 显式关闭会处理全部段；后台 idle check 只处理到期段。
 
 ## 六、DataSegment: 单个数据段 (Block 管理核心)
 
@@ -378,7 +381,7 @@ impl DataSegment {
 
 - load-existing 扫描磁盘后插入 `Closed` entry。
 - lazy-open: 通过 `file_offset` 在 `BTreeMap` 中 O(log n) 命中, 若为 `Closed` 则打开文件并替换为 `Open`。
-- idle-close: 遍历 registry, 将 `Open` sync+unmap 后替换为 `Closed`。
+- idle-close: 后台按 `Open` 段自己的内存访问时间筛选；同步成功再解除映射并替换为 `Closed`，失败保留原 entry。显式关闭仍可关闭全部段。
 - 新建 segment: 以新 `file_offset` 插入 `Open` entry。
 
 最高 `file_offset` 的 data segment 是 inspect 统计中的 active tail segment。active tail 的判定只看 `file_offset`，不看 `Open` / `Closed` 生命周期状态；即使它已被 idle-close, 仍然是当前可能继续追加写入的尾段。`DataSegmentSet` 创建下一 data segment 前, 旧 active tail 才通过窄 state sink 进入 dataset state 文件的归档统计。

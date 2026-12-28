@@ -685,8 +685,7 @@ DataSet::reclaim_expired_segments():
       checked i128 计算 current Unix seconds * scale, 得到 candidate_floor
       threshold = max(persisted_retention_floor, candidate_floor)
       若 threshold 推进, 先写入并 flush mmap state 中的 persisted_retention_floor
-  3. old_last_used_at = self.last_used_at
-     self.flush()  -- 确保 dirty mmap segment 同步; flush 内部可能临时 touch
+  3. self.flush()  -- 确保 dirty mmap segment 同步，不更新活动时间
   4. self.time_index.idle_close_all()
      self.segments.idle_close_all()
      确保所有打开分段完成 sync + unmap, 但分段注册表仍保留统一 BTreeMap 条目
@@ -696,9 +695,7 @@ DataSet::reclaim_expired_segments():
   6. self.segments.reclaim_expired_segments(threshold)
      逐个检查 data segment meta 中的 max_timestamp < threshold → 删除
      删除已归档 data/index segment 时同步扣减或更新 dataset state 文件
-  7. self.last_used_at = old_last_used_at
-     retention 是维护任务, 不延长 dataset 热度或重置 idle 计时
-  8. return Ok(已删除总数)
+  7. return Ok(已删除总数)
 ```
 
 ### 11.4 读取与写入约束

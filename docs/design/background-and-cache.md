@@ -9,7 +9,7 @@
 | 任务 | 间隔 | 行为 |
 |------|------|------|
 | Flush | 可配置, 默认 15s | drain Store 级共享待 flush 队列同步普通 dataset dirty data/index/queue state; 直接调用 JournalManager 同步 dirty journal segment / journal queue state |
-| Idle Check | 60s | 扫描 dataset last_used_at, ≥30min → sync + unmmap + close |
+| Idle Check | 60s | 扫描普通 Dataset 中已打开的段，按段应用 `idle_timeout`（默认 30 分钟） |
 | Cache Eviction | 60s | 扫描缓存池, last_access_at ≥30min → 回收 + 释放内存 → LRU 检查 |
 | Retention Reclaim | 每日, 默认 0 点 | 扫描 retention_window > 0 的 dataset, 计算有效 floor 后回收过期分段 |
 
@@ -25,7 +25,7 @@ Read-only Store mode does not create `BackgroundTasks` at all, even when `StoreC
        - 收到信号 → break
        - 超时 → 继续执行到期任务
     4. 如果 now >= next_flush → 执行 flush
-    5. 如果 now >= next_idle → 执行 idle check (dataset idle-close)
+    5. 如果 now >= next_idle → 执行逐段 idle-close
     6. 如果 now >= next_cache_eviction → 执行缓存回收
     7. 如果 now >= next_retention → 执行 retention reclaim
 ```
@@ -97,22 +97,11 @@ Journal 不把 segment 写入加入 Store 级 `flush_queue`。Journal 是全局�
 
 ### 17.2 Idle-Close 行为
 
-普通 dataset 的 idle-close 只使用 `DataSet.last_used_at`。索引段、数据段和数据段集合不维护各自的访问计时；块缓存的 idle 淘汰使用独立的访问元数据。批量查询只在结束时计入活动，惰性查询的迭代器局部热块命中不计入；具体规则见[查询迭代器](query-iterator.md)。
+后台先快照 Dataset handle，释放 registry 读锁，再逐个取得 Dataset mutex。在同一次持锁期间检查已打开的数据段和索引段各自的内存访问时间，只关闭到期的段。最新写入段同样适用；关闭不 seal、不压缩 pending block。同步成功后释放映射并保留段元数据，后续按需重开；同步失败保留已打开状态供重试。不移除 Dataset handle，也不 flush 整个 Dataset。
 
-```
-idle-check (每 60s):
-  1. 读锁遍历 datasets
-     收集 last_used_at.elapsed() >= idle_timeout 的 dataset keys
-  2. 对每个 idle dataset key:
-     写锁获取 → 获取 dataset 引用
-     ⚠️ Double-check: 获取写锁后再次检查 last_used_at.elapsed() >= idle_timeout
-  3. 对每个打开的 segment:
-     a. mmap.flush() (MS_SYNC)
-     b. 不改变 block header, 不密封 pending, 不清除 header pending state
-     c. munmap + close file
-```
+前台访问过该段的映射才记录活动；后台 flush、idle check 和 retention 不续期。`DataSet.last_used_at` 只记录 [API 活动](query-iterator.md)，不参与此检查。块缓存的 idle 淘汰独立，Journal 不参与这个逐段检查。
 
-> **Race Condition 防护**: 后台线程读锁收集 idle datasets → 在获取写锁前, 前台写操作可能命中该 dataset → 更新 `last_used_at` → 写锁获取后必须重新检查。
+先关闭到期数据段。若数据段同步失败，本轮不关闭该 Dataset 的索引段；若还有热数据段尚未同步，可关闭干净的冷索引段，但推迟关闭脏索引段，避免空闲回收先同步索引引用。
 
 ### 17.5 BackgroundTasks 结构
 
@@ -318,7 +307,7 @@ tick_background_tasks():
 | 任务 | 到期判断 | 执行体 | 状态更新 |
 |------|---------|--------|---------|
 | Flush | `now >= last_flush + flush_interval && !flush_running` | drain 全局 dirty queue, 按 dataset key 精确定位后执行队列中的 `SegmentFlushTarget` | 预约时 `last_flush = now`, `flush_running = true`; 完成后 `flush_running = false` |
-| Idle Check | `now >= last_idle_check + 60s && !idle_running` | 收集 idle keys → 调用 `Arc<DataSet>` 方法并由 DataSet 内部锁 double-check close | 预约时 `last_idle_check = now`, `idle_running = true`; 完成后 `idle_running = false` |
+| Idle Check | `now >= last_idle_check + 60s && !idle_running` | 快照 Dataset handle → 在各 Dataset mutex 内检查并关闭到期段 | 预约时 `last_idle_check = now`, `idle_running = true`; 完成后 `idle_running = false` |
 | Cache Eviction | `cache enabled && now >= last_cache_eviction + 60s && !cache_running` | `block_cache.evict_idle(idle_timeout)` | 预约时 `last_cache_eviction = now`, `cache_running = true`; 完成后 `cache_running = false` |
 | Retention Reclaim | `now >= next_retention && !retention_running` | `ds.reclaim_expired_segments()` | 预约时 `next_retention = next_retention_time(hour)`, `retention_running = true`; 完成后 `retention_running = false` |
 
@@ -381,7 +370,7 @@ next_background_delay():
 
 **无死锁保证**: `state` 锁不在持有 `datasets` 或 `DataSet` 锁时获取, `datasets.write()` 路径也不调用 tick/next_delay, 因此不存在 `state ↔ datasets` 或 `state ↔ DataSet` 的循环等待。
 
-**前台操作与 idle close 的 race**: 沿用现有机制 — foreground 写操作更新 `last_used_at`, idle close double-check 验证 idle 超时。tick 调用方 (无论前台/外部) 均遵守此协议。
+**前台操作与 idle close 的 race**: 段活动更新、超时判断和解除映射都受同一把 Dataset mutex 保护。registry 锁只用于获取 Dataset handle，不覆盖同步 I/O。
 
 ## 十八、读缓存池 (BlockCache)
 

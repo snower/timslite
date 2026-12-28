@@ -7,7 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bg::{DataSetFlushTarget, SegmentDirtySink, SegmentFlushQueue, SegmentFlushTarget};
 use crate::cache::{BlockCache, ScanBlockCache};
@@ -256,6 +256,16 @@ impl DataSet {
         f(&mut inner)
     }
 
+    fn with_open_foreground_inner<T>(
+        &self,
+        f: impl FnOnce(&mut DataSetInner) -> Result<T>,
+    ) -> Result<T> {
+        let mut inner = self.lock_inner()?;
+        inner.ensure_open()?;
+        inner.touch();
+        f(&mut inner)
+    }
+
     fn with_inner_ref<T>(&self, f: impl FnOnce(&DataSetInner) -> Result<T>) -> Result<T> {
         let inner = self.lock_inner()?;
         f(&inner)
@@ -392,22 +402,22 @@ impl DataSet {
     }
 
     pub fn write(&self, timestamp: i64, data: &[u8]) -> Result<()> {
-        self.with_open_inner(|inner| inner.write(timestamp, data))
+        self.with_open_foreground_inner(|inner| inner.write(timestamp, data))
     }
 
     pub fn write_now(&self, data: &[u8]) -> Result<()> {
-        self.with_open_inner(|inner| {
+        self.with_open_foreground_inner(|inner| {
             let timestamp = inner.wall_clock_timestamp()?;
             inner.write(timestamp, data)
         })
     }
 
     pub fn append(&self, timestamp: i64, data: &[u8]) -> Result<()> {
-        self.with_open_inner(|inner| inner.append(timestamp, data))
+        self.with_open_foreground_inner(|inner| inner.append(timestamp, data))
     }
 
     pub fn append_now(&self, data: &[u8]) -> Result<()> {
-        self.with_open_inner(|inner| {
+        self.with_open_foreground_inner(|inner| {
             let timestamp = inner.wall_clock_timestamp()?;
             inner.append(timestamp, data)
         })
@@ -420,12 +430,14 @@ impl DataSet {
         data: &[u8],
         index_data: &[u8],
     ) -> Result<()> {
-        self.with_open_inner(|inner| inner.write_with_index_data(timestamp, data, index_data))
+        self.with_open_foreground_inner(|inner| {
+            inner.write_with_index_data(timestamp, data, index_data)
+        })
     }
 
     /// Write a record at the wall-clock timestamp with explicit index data.
     pub fn write_now_with_index_data(&self, data: &[u8], index_data: &[u8]) -> Result<()> {
-        self.with_open_inner(|inner| {
+        self.with_open_foreground_inner(|inner| {
             let timestamp = inner.wall_clock_timestamp()?;
             inner.write_with_index_data(timestamp, data, index_data)
         })
@@ -438,12 +450,14 @@ impl DataSet {
         data: &[u8],
         index_data: &[u8],
     ) -> Result<()> {
-        self.with_open_inner(|inner| inner.append_with_index_data(timestamp, data, index_data))
+        self.with_open_foreground_inner(|inner| {
+            inner.append_with_index_data(timestamp, data, index_data)
+        })
     }
 
     /// Append a record at the wall-clock timestamp with explicit index data.
     pub fn append_now_with_index_data(&self, data: &[u8], index_data: &[u8]) -> Result<()> {
-        self.with_open_inner(|inner| {
+        self.with_open_foreground_inner(|inner| {
             let timestamp = inner.wall_clock_timestamp()?;
             inner.append_with_index_data(timestamp, data, index_data)
         })
@@ -456,51 +470,51 @@ impl DataSet {
         index_data_offset: i32,
         index_data: &[u8],
     ) -> Result<()> {
-        self.with_open_inner(|inner| {
+        self.with_open_foreground_inner(|inner| {
             inner.write_index_data(timestamp, index_data_offset, index_data)
         })
     }
 
     pub fn delete(&self, timestamp: i64) -> Result<()> {
-        self.with_open_inner(|inner| inner.delete(timestamp))
+        self.with_open_foreground_inner(|inner| inner.delete(timestamp))
     }
 
     pub fn read(&self, timestamp: i64) -> Result<Option<(i64, Vec<u8>)>> {
-        self.with_open_inner(|inner| inner.read(timestamp))
+        self.with_open_foreground_inner(|inner| inner.read(timestamp))
     }
 
     pub fn read_latest(&self) -> Result<Option<(i64, Vec<u8>)>> {
-        self.with_open_inner(|inner| inner.read_latest())
+        self.with_open_foreground_inner(|inner| inner.read_latest())
     }
 
     /// Read a record with its fixed-length index data.
     #[allow(clippy::type_complexity)]
     pub fn read_with_index_data(&self, timestamp: i64) -> Result<Option<(i64, Vec<u8>, Vec<u8>)>> {
-        self.with_open_inner(|inner| inner.read_with_index_data(timestamp))
+        self.with_open_foreground_inner(|inner| inner.read_with_index_data(timestamp))
     }
 
     /// Read the latest record with its fixed-length index data.
     #[allow(clippy::type_complexity)]
     pub fn read_latest_with_index_data(&self) -> Result<Option<(i64, Vec<u8>, Vec<u8>)>> {
-        self.with_open_inner(|inner| inner.read_latest_with_index_data())
+        self.with_open_foreground_inner(|inner| inner.read_latest_with_index_data())
     }
 
     /// Read only the custom index data for an exact existing timestamp.
     pub fn read_index_data(&self, timestamp: i64) -> Result<Option<(i64, Vec<u8>)>> {
-        self.with_open_inner(|inner| inner.read_index_data(timestamp))
+        self.with_open_foreground_inner(|inner| inner.read_index_data(timestamp))
     }
 
     /// Read the custom index data for the latest written timestamp.
     pub fn read_latest_index_data(&self) -> Result<Option<(i64, Vec<u8>)>> {
-        self.with_open_inner(|inner| inner.read_latest_index_data())
+        self.with_open_foreground_inner(|inner| inner.read_latest_index_data())
     }
 
     pub fn read_exist(&self, timestamp: i64) -> Result<bool> {
-        self.with_open_inner(|inner| inner.read_exist(timestamp))
+        self.with_open_foreground_inner(|inner| inner.read_exist(timestamp))
     }
 
     pub fn read_length(&self, timestamp: i64) -> Result<Option<u32>> {
-        self.with_open_inner(|inner| inner.read_length(timestamp))
+        self.with_open_foreground_inner(|inner| inner.read_length(timestamp))
     }
 
     /// Read a record at an exact timestamp when its index data matches `filter`.
@@ -509,7 +523,9 @@ impl DataSet {
         timestamp: i64,
         index_filter: &CompiledIndexFilter,
     ) -> Result<Option<(i64, Vec<u8>)>> {
-        self.with_open_inner(|inner| inner.read_with_index_filter(timestamp, index_filter))
+        self.with_open_foreground_inner(|inner| {
+            inner.read_with_index_filter(timestamp, index_filter)
+        })
     }
 
     /// Read the latest record only when its index data matches; never searches
@@ -518,7 +534,7 @@ impl DataSet {
         &self,
         index_filter: &CompiledIndexFilter,
     ) -> Result<Option<(i64, Vec<u8>)>> {
-        self.with_open_inner(|inner| inner.read_latest_with_index_filter(index_filter))
+        self.with_open_foreground_inner(|inner| inner.read_latest_with_index_filter(index_filter))
     }
 
     /// Check whether an exact timestamp has visible data matching `filter`.
@@ -527,7 +543,9 @@ impl DataSet {
         timestamp: i64,
         index_filter: &CompiledIndexFilter,
     ) -> Result<bool> {
-        self.with_open_inner(|inner| inner.read_exist_with_index_filter(timestamp, index_filter))
+        self.with_open_foreground_inner(|inner| {
+            inner.read_exist_with_index_filter(timestamp, index_filter)
+        })
     }
 
     /// Read the logical data length for an exact timestamp whose index data
@@ -537,12 +555,14 @@ impl DataSet {
         timestamp: i64,
         index_filter: &CompiledIndexFilter,
     ) -> Result<Option<u32>> {
-        self.with_open_inner(|inner| inner.read_length_with_index_filter(timestamp, index_filter))
+        self.with_open_foreground_inner(|inner| {
+            inner.read_length_with_index_filter(timestamp, index_filter)
+        })
     }
 
     /// Count visible records in the inclusive range without reading data segments.
     pub fn count(&self, start_ts: i64, end_ts: i64) -> Result<usize> {
-        self.with_open_inner(|inner| inner.count(start_ts, end_ts))
+        self.with_open_foreground_inner(|inner| inner.count(start_ts, end_ts))
     }
 
     /// Count visible records whose index data matches, without reading data
@@ -553,7 +573,9 @@ impl DataSet {
         end_ts: i64,
         index_filter: &CompiledIndexFilter,
     ) -> Result<usize> {
-        self.with_open_inner(|inner| inner.count_with_index_filter(start_ts, end_ts, index_filter))
+        self.with_open_foreground_inner(|inner| {
+            inner.count_with_index_filter(start_ts, end_ts, index_filter)
+        })
     }
 
     /// Compile an index filter against this dataset's immutable index width.
@@ -572,7 +594,7 @@ impl DataSet {
     }
 
     pub fn query(&self, start_ts: i64, end_ts: i64) -> Result<Vec<(i64, Vec<u8>)>> {
-        self.with_open_inner(|inner| inner.query(start_ts, end_ts))
+        self.with_open_foreground_inner(|inner| inner.query(start_ts, end_ts))
     }
 
     pub fn query_with_index_filter(
@@ -581,11 +603,13 @@ impl DataSet {
         end_ts: i64,
         index_filter: &CompiledIndexFilter,
     ) -> Result<Vec<(i64, Vec<u8>)>> {
-        self.with_open_inner(|inner| inner.query_with_index_filter(start_ts, end_ts, index_filter))
+        self.with_open_foreground_inner(|inner| {
+            inner.query_with_index_filter(start_ts, end_ts, index_filter)
+        })
     }
 
     pub fn query_exist(&self, start_ts: i64, end_ts: i64) -> Result<Vec<u8>> {
-        self.with_open_inner(|inner| inner.query_exist(start_ts, end_ts))
+        self.with_open_foreground_inner(|inner| inner.query_exist(start_ts, end_ts))
     }
 
     pub fn query_exist_with_index_filter(
@@ -594,13 +618,13 @@ impl DataSet {
         end_ts: i64,
         index_filter: &CompiledIndexFilter,
     ) -> Result<Vec<u8>> {
-        self.with_open_inner(|inner| {
+        self.with_open_foreground_inner(|inner| {
             inner.query_exist_with_index_filter(start_ts, end_ts, index_filter)
         })
     }
 
     pub fn query_length(&self, start_ts: i64, end_ts: i64) -> Result<Vec<(i64, u32)>> {
-        self.with_open_inner(|inner| inner.query_length(start_ts, end_ts))
+        self.with_open_foreground_inner(|inner| inner.query_length(start_ts, end_ts))
     }
 
     pub fn query_length_with_index_filter(
@@ -609,13 +633,13 @@ impl DataSet {
         end_ts: i64,
         index_filter: &CompiledIndexFilter,
     ) -> Result<Vec<(i64, u32)>> {
-        self.with_open_inner(|inner| {
+        self.with_open_foreground_inner(|inner| {
             inner.query_length_with_index_filter(start_ts, end_ts, index_filter)
         })
     }
 
     pub fn query_iter(&self, start_ts: i64, end_ts: i64) -> Result<QueryIterator> {
-        let (start_ts, end_ts) = self.with_open_inner(|inner| {
+        let (start_ts, end_ts) = self.with_open_foreground_inner(|inner| {
             let (start_ts, end_ts) = inner.clamp_query_range(start_ts, end_ts)?;
             Ok((start_ts, end_ts))
         })?;
@@ -628,7 +652,7 @@ impl DataSet {
         end_ts: i64,
         index_filter: &CompiledIndexFilter,
     ) -> Result<QueryIterator> {
-        let (start_ts, end_ts) = self.with_open_inner(|inner| {
+        let (start_ts, end_ts) = self.with_open_foreground_inner(|inner| {
             index_filter.validate_size(inner.config.index_data_size)?;
             let (start_ts, end_ts) = inner.clamp_query_range(start_ts, end_ts)?;
             Ok((start_ts, end_ts))
@@ -642,7 +666,7 @@ impl DataSet {
     }
 
     pub fn query_length_iter(&self, start_ts: i64, end_ts: i64) -> Result<QueryLengthIterator> {
-        let (start_ts, end_ts) = self.with_open_inner(|inner| {
+        let (start_ts, end_ts) = self.with_open_foreground_inner(|inner| {
             let (start_ts, end_ts) = inner.clamp_query_range(start_ts, end_ts)?;
             Ok((start_ts, end_ts))
         })?;
@@ -655,7 +679,7 @@ impl DataSet {
         end_ts: i64,
         index_filter: &CompiledIndexFilter,
     ) -> Result<QueryLengthIterator> {
-        let (start_ts, end_ts) = self.with_open_inner(|inner| {
+        let (start_ts, end_ts) = self.with_open_foreground_inner(|inner| {
             index_filter.validate_size(inner.config.index_data_size)?;
             let (start_ts, end_ts) = inner.clamp_query_range(start_ts, end_ts)?;
             Ok((start_ts, end_ts))
@@ -781,7 +805,7 @@ impl DataSet {
     }
 
     pub(crate) fn write_next_queue_record(&self, data: &[u8]) -> Result<i64> {
-        self.with_open_inner(|inner| {
+        self.with_open_foreground_inner(|inner| {
             let timestamp = inner
                 .latest_written_timestamp()
                 .map_or(1, |latest| latest.saturating_add(1));
@@ -796,6 +820,10 @@ impl DataSet {
 
     pub(crate) fn idle_close_segments(&self) -> Result<()> {
         self.with_inner(|inner| inner.idle_close_segments())
+    }
+
+    pub(crate) fn idle_close_expired_segments(&self, timeout: Duration) -> Result<()> {
+        self.with_inner(|inner| inner.idle_close_expired_segments(timeout))
     }
 }
 
@@ -1307,7 +1335,6 @@ impl DataSetInner {
             cursor = Some(position);
             next_ts = entry.timestamp.saturating_add(1);
             if entry.block_offset != BLOCK_OFFSET_FILLER {
-                self.last_used_at = Instant::now();
                 return Ok(Some(entry));
             }
         }
@@ -1447,7 +1474,6 @@ impl DataSetInner {
         }
         guard.commit();
         if !index_data.is_empty() {
-            self.last_used_at = Instant::now();
             if let Some(journal) = journal {
                 journal.record_index_data_write(
                     self.identifier,
@@ -1582,7 +1608,6 @@ impl DataSetInner {
                 )?;
         }
         self.latest_written_timestamp = Some(timestamp);
-        self.last_used_at = Instant::now();
         self.notify_queue();
         Ok(WriteOutcome {
             index_entry: IndexEntry::new(timestamp, block_offset, in_block_offset),
@@ -1732,7 +1757,6 @@ impl DataSetInner {
         if let Some(guard) = prepared {
             guard.commit();
         }
-        self.last_used_at = Instant::now();
         Ok(Some(AppendOutcome {
             index_entry: entry,
             data_offset: actual_offset,
@@ -1809,7 +1833,6 @@ impl DataSetInner {
         }
 
         // latest_written_timestamp unchanged
-        self.last_used_at = Instant::now();
         Ok(WriteOutcome {
             index_entry: IndexEntry::new(timestamp, new_block_offset, in_block_offset),
             branch: WriteBranch::OutOfOrder,
@@ -1883,7 +1906,6 @@ impl DataSetInner {
                 }
                 // latest_written_timestamp unchanged.
                 self.invalidate_cache_for_entry(&entry, cache);
-                self.last_used_at = Instant::now();
                 Ok(WriteOutcome {
                     index_entry: entry,
                     branch: WriteBranch::Correction,
@@ -1952,7 +1974,6 @@ impl DataSetInner {
             .increment_invalid_record_count(old_entry.block_offset)?;
         self.add_archived_invalid_if_needed(old_entry.block_offset)?;
 
-        self.last_used_at = Instant::now();
         Ok(DeleteOutcome {
             old_index_entry: old_entry,
         })
@@ -2002,7 +2023,6 @@ impl DataSetInner {
         };
         // `read_at_index` validates the record timestamp against `entry`.
         let (ts, data) = self.segments.read_at_index(&re, cache)?;
-        self.last_used_at = Instant::now();
         Ok(Some((ts, data)))
     }
 
@@ -2053,7 +2073,6 @@ impl DataSetInner {
         };
         // `read_at_index` validates the record timestamp against `entry`.
         let (ts, data) = self.segments.read_at_index(&re, cache.as_deref())?;
-        self.last_used_at = Instant::now();
         Ok(Some((ts, data, index_data)))
     }
 
@@ -2077,7 +2096,6 @@ impl DataSetInner {
         else {
             return Ok(None);
         };
-        self.last_used_at = Instant::now();
         Ok(Some((entry.timestamp, index_data)))
     }
 
@@ -2122,7 +2140,6 @@ impl DataSetInner {
         };
         let cache = self.scoped_block_cache();
         let data_len = self.segments.read_record_data_len(&re, cache.as_deref())?;
-        self.last_used_at = Instant::now();
         Ok(Some(data_len))
     }
 
@@ -2150,7 +2167,6 @@ impl DataSetInner {
         let cache = self.scoped_block_cache();
         // `read_at_index` validates the record timestamp against `entry`.
         let (ts, data) = self.segments.read_at_index(&re, cache.as_deref())?;
-        self.last_used_at = Instant::now();
         Ok(Some((ts, data)))
     }
 
@@ -2207,7 +2223,6 @@ impl DataSetInner {
         };
         let cache = self.scoped_block_cache();
         let data_len = self.segments.read_record_data_len(&re, cache.as_deref())?;
-        self.last_used_at = Instant::now();
         Ok(Some(data_len))
     }
 
@@ -2459,7 +2474,6 @@ impl DataSetInner {
             scratch,
         )?;
         Self::ensure_entry_record_timestamp(entry, record.0)?;
-        self.last_used_at = Instant::now();
         Ok(Some(record))
     }
 
@@ -2514,17 +2528,13 @@ impl DataSetInner {
         scratch: Option<&mut ScanBlockCache>,
     ) -> Result<Option<u32>> {
         let cache = self.scoped_block_cache();
-        let result = Self::read_entry_data_len_with_hot_cache_inner(
+        Self::read_entry_data_len_with_hot_cache_inner(
             &mut self.segments,
             cache.as_deref(),
             entry,
             hot_block,
             scratch,
-        )?;
-        if result.is_some() {
-            self.last_used_at = Instant::now();
-        }
-        Ok(result)
+        )
     }
 
     fn try_read_entry_data_len_from_hot_cache_inner(
@@ -2650,28 +2660,27 @@ impl DataSetInner {
         let Self {
             time_index,
             segments,
-            last_used_at,
             identifier,
             runtime_context,
             ..
         } = self;
         let identifier = *identifier;
-        let scan_result = time_index.for_each_visible_entry_in_range(start_ts, end_ts, |entry| {
-            if let Some(record) = Self::project_entry_record(
-                segments,
-                runtime_context,
-                identifier,
-                &entry,
-                &mut hot_block,
-                &mut scratch,
-            )? {
-                result.push(record);
-            }
-            Ok(())
+        let data_access_time = Instant::now();
+        let scan_result = segments.with_access_time(data_access_time, |segments| {
+            time_index.for_each_visible_entry_in_range(start_ts, end_ts, |entry| {
+                if let Some(record) = Self::project_entry_record(
+                    segments,
+                    runtime_context,
+                    identifier,
+                    &entry,
+                    &mut hot_block,
+                    &mut scratch,
+                )? {
+                    result.push(record);
+                }
+                Ok(())
+            })
         });
-        if !result.is_empty() {
-            *last_used_at = Instant::now();
-        }
         scan_result?;
         Ok(result)
     }
@@ -2715,35 +2724,34 @@ impl DataSetInner {
         let Self {
             time_index,
             segments,
-            last_used_at,
             identifier,
             runtime_context,
             ..
         } = self;
         let identifier = *identifier;
-        let scan_result = time_index.for_each_visible_filtered_entry_in_range(
-            start_ts,
-            end_ts,
-            index_filter,
-            |entry, _index_data| {
-                #[cfg(test)]
-                crate::query::test_hooks::record_projection_attempt();
-                if let Some(record) = Self::project_entry_record(
-                    segments,
-                    runtime_context,
-                    identifier,
-                    &entry,
-                    &mut hot_block,
-                    &mut scratch,
-                )? {
-                    result.push(record);
-                }
-                Ok(())
-            },
-        );
-        if !result.is_empty() {
-            *last_used_at = Instant::now();
-        }
+        let data_access_time = Instant::now();
+        let scan_result = segments.with_access_time(data_access_time, |segments| {
+            time_index.for_each_visible_filtered_entry_in_range(
+                start_ts,
+                end_ts,
+                index_filter,
+                |entry, _index_data| {
+                    #[cfg(test)]
+                    crate::query::test_hooks::record_projection_attempt();
+                    if let Some(record) = Self::project_entry_record(
+                        segments,
+                        runtime_context,
+                        identifier,
+                        &entry,
+                        &mut hot_block,
+                        &mut scratch,
+                    )? {
+                        result.push(record);
+                    }
+                    Ok(())
+                },
+            )
+        });
         scan_result?;
         Ok(result)
     }
@@ -2807,13 +2815,15 @@ impl DataSetInner {
             return Ok(Vec::new());
         }
         let mut result = Vec::new();
-        let mut cursor = None;
-        let mut next_ts = start_ts;
-        while let Some(entry) =
-            self.next_filtered_query_entry(end_ts, &mut cursor, &mut next_ts, index_filter)?
-        {
-            result.push(entry);
-        }
+        self.time_index.for_each_visible_filtered_entry_in_range(
+            start_ts,
+            end_ts,
+            index_filter,
+            |entry, _index_data| {
+                result.push(entry);
+                Ok(())
+            },
+        )?;
         Ok(result)
     }
 
@@ -2893,18 +2903,20 @@ impl DataSetInner {
             return Ok(bitmap);
         }
 
-        let mut cursor = None;
-        let mut next_ts = effective_start;
-        while let Some(entry) =
-            self.next_filtered_query_entry(end_ts, &mut cursor, &mut next_ts, index_filter)?
-        {
-            let offset = (entry.timestamp - start_ts) as usize;
-            let byte_index = offset / 8;
-            let bit_index = offset % 8;
-            if byte_index < bitmap.len() {
-                bitmap[byte_index] |= 1 << bit_index;
-            }
-        }
+        self.time_index.for_each_visible_filtered_entry_in_range(
+            effective_start,
+            end_ts,
+            index_filter,
+            |entry, _index_data| {
+                let offset = (entry.timestamp - start_ts) as usize;
+                let byte_index = offset / 8;
+                let bit_index = offset % 8;
+                if byte_index < bitmap.len() {
+                    bitmap[byte_index] |= 1 << bit_index;
+                }
+                Ok(())
+            },
+        )?;
         Ok(bitmap)
     }
 
@@ -2921,28 +2933,27 @@ impl DataSetInner {
         let Self {
             time_index,
             segments,
-            last_used_at,
             identifier,
             runtime_context,
             ..
         } = self;
         let identifier = *identifier;
-        let scan_result = time_index.for_each_visible_entry_in_range(start_ts, end_ts, |entry| {
-            if let Some(data_len) = Self::project_entry_data_len(
-                segments,
-                runtime_context,
-                identifier,
-                &entry,
-                &mut hot_block,
-                &mut scratch,
-            )? {
-                result.push((entry.timestamp, data_len));
-            }
-            Ok(())
+        let data_access_time = Instant::now();
+        let scan_result = segments.with_access_time(data_access_time, |segments| {
+            time_index.for_each_visible_entry_in_range(start_ts, end_ts, |entry| {
+                if let Some(data_len) = Self::project_entry_data_len(
+                    segments,
+                    runtime_context,
+                    identifier,
+                    &entry,
+                    &mut hot_block,
+                    &mut scratch,
+                )? {
+                    result.push((entry.timestamp, data_len));
+                }
+                Ok(())
+            })
         });
-        if !result.is_empty() {
-            *last_used_at = Instant::now();
-        }
         scan_result?;
         Ok(result)
     }
@@ -2966,35 +2977,34 @@ impl DataSetInner {
         let Self {
             time_index,
             segments,
-            last_used_at,
             identifier,
             runtime_context,
             ..
         } = self;
         let identifier = *identifier;
-        let scan_result = time_index.for_each_visible_filtered_entry_in_range(
-            start_ts,
-            end_ts,
-            index_filter,
-            |entry, _index_data| {
-                #[cfg(test)]
-                crate::query::test_hooks::record_projection_attempt();
-                if let Some(data_len) = Self::project_entry_data_len(
-                    segments,
-                    runtime_context,
-                    identifier,
-                    &entry,
-                    &mut hot_block,
-                    &mut scratch,
-                )? {
-                    result.push((entry.timestamp, data_len));
-                }
-                Ok(())
-            },
-        );
-        if !result.is_empty() {
-            *last_used_at = Instant::now();
-        }
+        let data_access_time = Instant::now();
+        let scan_result = segments.with_access_time(data_access_time, |segments| {
+            time_index.for_each_visible_filtered_entry_in_range(
+                start_ts,
+                end_ts,
+                index_filter,
+                |entry, _index_data| {
+                    #[cfg(test)]
+                    crate::query::test_hooks::record_projection_attempt();
+                    if let Some(data_len) = Self::project_entry_data_len(
+                        segments,
+                        runtime_context,
+                        identifier,
+                        &entry,
+                        &mut hot_block,
+                        &mut scratch,
+                    )? {
+                        result.push((entry.timestamp, data_len));
+                    }
+                    Ok(())
+                },
+            )
+        });
         scan_result?;
         Ok(result)
     }
@@ -3036,7 +3046,6 @@ impl DataSetInner {
                 }
             }
         }
-        self.last_used_at = Instant::now();
         Ok(())
     }
 
@@ -3073,6 +3082,18 @@ impl DataSetInner {
         self.flush()?;
         self.segments.idle_close_all()?;
         self.time_index.idle_close_all()?;
+        Ok(())
+    }
+
+    pub(crate) fn idle_close_expired_segments(&mut self, timeout: Duration) -> Result<()> {
+        if self.closed || self.runtime_context.read_only {
+            return Ok(());
+        }
+        let now = Instant::now();
+        self.segments.idle_close_expired(now, timeout)?;
+        let data_is_clean = !self.segments.open_segments().any(|seg| !seg.is_flushed);
+        self.time_index
+            .idle_close_expired(now, timeout, data_is_clean)?;
         Ok(())
     }
 
@@ -3250,8 +3271,6 @@ impl DataSetInner {
             // failed reclaim must never lower the effective floor.
             self.dataset_state.advance_retention_floor(threshold)?;
         }
-        let last_used_at = self.last_used_at;
-
         // Close all open segments so they become Closed entries in the registries.
         self.idle_close_segments()?;
 
@@ -3271,7 +3290,6 @@ impl DataSetInner {
 
         self.refresh_archived_index_timestamp_range()?;
 
-        self.last_used_at = last_used_at;
         Ok(idx_reclaimed + data_reclaimed_stats.len())
     }
 
@@ -6938,6 +6956,113 @@ mod tests {
     }
 
     #[test]
+    fn filtered_index_entries_and_exist_match_cursor_reference() {
+        use crate::{CompiledIndexFilter, IndexFilterValue};
+
+        let stride = crate::config::index_entry_stride(4).unwrap() as u64;
+        let index_segment_size = crate::INDEX_HEADER_SIZE + stride * 3;
+        let (_id, _dir, mut ds) = create_with_index_layout(
+            "filtered_exist_cursor_equivalent",
+            4,
+            1,
+            index_segment_size,
+            0,
+        );
+        for ts in 100..=107 {
+            let value = if ts % 2 == 0 { 10u32 } else { 20u32 };
+            ds.write_with_index_data(ts, b"x", &value.to_le_bytes())
+                .unwrap();
+        }
+        let filter =
+            CompiledIndexFilter::compile(&vec![("<I0".to_string(), IndexFilterValue::U64(10))], 4)
+                .unwrap();
+        assert!(ds.time_index.open_len() >= 2);
+
+        let mut reference = Vec::new();
+        let mut cursor = None;
+        let mut next_ts = 100;
+        while let Some(entry) = ds
+            .next_filtered_query_entry(107, &mut cursor, &mut next_ts, &filter)
+            .unwrap()
+        {
+            reference.push(entry);
+        }
+        let entries = ds
+            .query_index_entries_with_index_filter(100, 107, &filter)
+            .unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.timestamp)
+                .collect::<Vec<_>>(),
+            reference
+                .iter()
+                .map(|entry| entry.timestamp)
+                .collect::<Vec<_>>()
+        );
+
+        let mut expected_bitmap = vec![0u8; (107 - 100 + 1usize).div_ceil(8)];
+        for entry in &reference {
+            let offset = (entry.timestamp - 100) as usize;
+            expected_bitmap[offset / 8] |= 1 << (offset % 8);
+        }
+        assert_eq!(
+            ds.query_exist_with_index_filter(100, 107, &filter).unwrap(),
+            expected_bitmap
+        );
+
+        let (_id, _dir, mut retained) = create_with_index_layout(
+            "filtered_exist_cursor_retention",
+            4,
+            1,
+            index_segment_size,
+            5,
+        );
+        for ts in 100..=110 {
+            retained
+                .write_with_index_data(ts, b"x", &10u32.to_le_bytes())
+                .unwrap();
+        }
+        let entries = retained
+            .query_index_entries_with_index_filter(0, 200, &filter)
+            .unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.timestamp)
+                .collect::<Vec<_>>(),
+            vec![105, 106, 107, 108, 109, 110]
+        );
+        let bitmap = retained
+            .query_exist_with_index_filter(0, 200, &filter)
+            .unwrap();
+        assert_eq!(bitmap.len(), (200 + 1usize).div_ceil(8));
+        for ts in 100..=110 {
+            let offset = ts as usize;
+            let set = bitmap[offset / 8] & (1 << (offset % 8)) != 0;
+            assert_eq!(set, ts >= 105, "bitmap bit {ts}");
+        }
+
+        let (_id, _dir, mut corrupt) =
+            create_with_index_data_size("filtered_exist_cursor_corrupt", 4, 1);
+        for ts in 100..=103 {
+            corrupt
+                .write_with_index_data(ts, b"x", &10u32.to_le_bytes())
+                .unwrap();
+        }
+        match corrupt.time_index.index_segments.get_mut(&100).unwrap() {
+            crate::index::IndexSegmentEntryState::Open(seg) => seg.corrupt_alignment_padding_at(1),
+            crate::index::IndexSegmentEntryState::Closed(_) => panic!("segment must be open"),
+        }
+        assert!(corrupt
+            .query_index_entries_with_index_filter(100, 103, &filter)
+            .is_err());
+        assert!(corrupt
+            .query_exist_with_index_filter(100, 103, &filter)
+            .is_err());
+    }
+
+    #[test]
     fn query_exist_does_not_collect_intermediate_index_entries() {
         let (_id, _dir, mut ds) =
             create_with_index_data_size("query_exist_no_intermediate_collect", 0, 0);
@@ -7462,48 +7587,132 @@ mod tests {
     }
 
     #[test]
-    fn query_iter_hot_cache_hit_does_not_refresh_last_used_at() {
+    fn foreground_api_entry_refreshes_last_used_at_for_empty_missing_and_errors() {
+        type Case<'a> = (&'a str, Box<dyn Fn() + 'a>);
+        let (ds, filter) = make_index_data_dataset("foreground_entry_refresh");
+        let cases: Vec<Case> = vec![
+            (
+                "query empty",
+                Box::new(|| assert!(ds.query(200, 300).unwrap().is_empty())),
+            ),
+            (
+                "query filtered empty",
+                Box::new(|| {
+                    assert!(ds
+                        .query_with_index_filter(200, 300, &filter)
+                        .unwrap()
+                        .is_empty())
+                }),
+            ),
+            (
+                "count empty",
+                Box::new(|| assert_eq!(ds.count(200, 300).unwrap(), 0)),
+            ),
+            (
+                "read miss",
+                Box::new(|| assert!(ds.read(999).unwrap().is_none())),
+            ),
+            (
+                "read filtered miss",
+                Box::new(|| assert!(ds.read_with_index_filter(999, &filter).unwrap().is_none())),
+            ),
+            (
+                "write index data size error",
+                Box::new(|| assert!(ds.write_with_index_data(101, b"x", &[1, 2]).is_err())),
+            ),
+            (
+                "append order error",
+                Box::new(|| assert!(ds.append(100, b"x").is_err())),
+            ),
+            (
+                "delete missing error",
+                Box::new(|| assert!(ds.delete(999).is_err())),
+            ),
+            (
+                "write index data empty noop",
+                Box::new(|| assert!(ds.write_index_data(100, 0, &[]).is_ok())),
+            ),
+        ];
+        for (name, op) in &cases {
+            let stale = mark_dataset_stale(&ds);
+            op();
+            assert!(ds.last_used_at() > stale, "{name} must refresh on entry");
+        }
+    }
+
+    #[test]
+    fn query_iter_creation_refreshes_and_progression_does_not_refresh_last_used_at() {
         use crate::segment::test_hooks as segment_hooks;
 
-        let ds = make_hot_cache_dataset("query_iter_hot_hit_no_refresh");
+        let ds = make_hot_cache_dataset("query_iter_creation_refresh");
+        let stale = mark_dataset_stale(&ds);
         let mut iter = ds.query_iter(1, 2).unwrap();
+        assert!(ds.last_used_at() > stale, "iterator creation must refresh");
+
         let stale = mark_dataset_stale(&ds);
         assert_eq!(iter.next_entry().unwrap().unwrap().0, 1);
-        assert!(ds.last_used_at() > stale);
+        assert_eq!(ds.last_used_at(), stale, "iterator miss must not refresh");
 
         let stale = mark_dataset_stale(&ds);
         segment_hooks::reset_find_or_open_segment_calls();
         assert_eq!(iter.next_entry().unwrap().unwrap().0, 2);
         assert_eq!(segment_hooks::find_or_open_segment_calls(), 0);
-        assert_eq!(ds.last_used_at(), stale);
+        assert_eq!(
+            ds.last_used_at(),
+            stale,
+            "iterator hot-cache hit must not refresh"
+        );
+
+        let stale = mark_dataset_stale(&ds);
+        assert!(iter.next_entry().unwrap().is_none());
+        assert_eq!(
+            ds.last_used_at(),
+            stale,
+            "iterator exhausted next must not refresh"
+        );
     }
 
     #[test]
-    fn query_length_iter_hot_cache_hit_does_not_refresh_last_used_at() {
+    fn query_length_iter_creation_refreshes_and_progression_does_not_refresh_last_used_at() {
         use crate::segment::test_hooks as segment_hooks;
 
-        let ds = make_hot_cache_dataset("query_length_iter_hot_hit_no_refresh");
+        let ds = make_hot_cache_dataset("query_length_iter_creation_refresh");
+        let stale = mark_dataset_stale(&ds);
         let mut iter = ds.query_length_iter(1, 2).unwrap();
+        assert!(ds.last_used_at() > stale, "iterator creation must refresh");
+
         let stale = mark_dataset_stale(&ds);
         assert_eq!(iter.next_entry().unwrap(), Some((1, 20_000)));
-        assert!(ds.last_used_at() > stale);
+        assert_eq!(ds.last_used_at(), stale, "iterator miss must not refresh");
 
         let stale = mark_dataset_stale(&ds);
         segment_hooks::reset_find_or_open_segment_calls();
         assert_eq!(iter.next_entry().unwrap(), Some((2, 20_000)));
         assert_eq!(segment_hooks::find_or_open_segment_calls(), 0);
-        assert_eq!(ds.last_used_at(), stale);
+        assert_eq!(
+            ds.last_used_at(),
+            stale,
+            "iterator hot-cache hit must not refresh"
+        );
+
+        let stale = mark_dataset_stale(&ds);
+        assert!(iter.next_entry().unwrap().is_none());
+        assert_eq!(
+            ds.last_used_at(),
+            stale,
+            "iterator exhausted next must not refresh"
+        );
     }
 
     #[test]
-    fn batch_query_refreshes_last_used_at_only_after_successful_projection() {
+    fn batch_query_refreshes_last_used_at_on_entry_including_empty() {
         let (ds, filter) = make_index_data_dataset("batch_query_refresh_activity");
         let ops = batch_query_ops(&ds, &filter);
 
         for (name, op) in &ops {
             let stale = mark_dataset_stale(&ds);
             assert_eq!(op(200, 300).unwrap(), 0, "{name} empty");
-            assert_eq!(ds.last_used_at(), stale, "{name} empty must not refresh");
+            assert!(ds.last_used_at() > stale, "{name} empty must refresh");
 
             let stale = mark_dataset_stale(&ds);
             assert_eq!(op(100, 103).unwrap(), 4, "{name} batch");
@@ -7516,7 +7725,7 @@ mod tests {
     }
 
     #[test]
-    fn batch_query_error_refresh_depends_on_prior_projection() {
+    fn batch_query_refreshes_last_used_at_on_entry_including_error() {
         let (ds, filter) = make_index_data_dataset("batch_query_error_refresh");
         let ops = batch_query_ops(&ds, &filter);
 
@@ -7531,12 +7740,317 @@ mod tests {
         for (name, op) in &ops {
             let stale = mark_dataset_stale(&ds);
             assert!(op(100, 103).is_err(), "{name} early error");
-            assert_eq!(
-                ds.last_used_at(),
-                stale,
-                "{name} early error must not refresh"
-            );
+            assert!(ds.last_used_at() > stale, "{name} early error must refresh");
         }
+    }
+
+    fn bg_for_dataset_test(
+        key: DataSetKey,
+        ds: Arc<DataSet>,
+        flush_queue: SegmentFlushQueue,
+        idle_timeout: Duration,
+    ) -> crate::bg::BackgroundTasks {
+        let datasets = Arc::new(std::sync::RwLock::new(HashMap::from([(key, ds)])));
+        crate::bg::BackgroundTasks::new(
+            datasets,
+            flush_queue,
+            Arc::new(crate::journal::JournalManager::Disabled),
+            Arc::new(BlockCache::new(0)),
+            Duration::from_secs(3600),
+            idle_timeout,
+            Duration::from_secs(3600),
+            0,
+        )
+    }
+
+    #[test]
+    fn bg_tick_closes_only_expired_segments_of_recent_dataset() {
+        let dir = temp_dir("bg_idle_selective_tick");
+        let key = DataSetKey {
+            name: "bg_idle_selective".into(),
+            dataset_type: "data".into(),
+        };
+        let inner = DataSetInner::create_with_compression(
+            key.clone(),
+            dir,
+            4096,
+            192,
+            6,
+            crate::compress::COMPRESS_TYPE_ZSTD,
+            1,
+            4096,
+            192,
+            0,
+            0,
+            false,
+            0,
+            0,
+        )
+        .unwrap();
+        let ds = Arc::new(DataSet::new(inner));
+        let payload = vec![0x5Au8; 900];
+        for ts in 1..=12 {
+            ds.write(ts, &payload).unwrap();
+        }
+        ds.flush().unwrap();
+        let before = ds.inspect().unwrap().state;
+        assert!(
+            before.open_data_segments >= 2,
+            "need multiple data segments"
+        );
+        assert!(
+            before.open_index_segments >= 2,
+            "need multiple index segments"
+        );
+
+        let stale = Instant::now() - Duration::from_secs(120);
+        let fresh = Instant::now();
+        {
+            let mut inner = ds.inner.lock().unwrap();
+            for (data_seen, seg) in inner.segments.open_segments_mut().enumerate() {
+                seg.last_access_at = if data_seen == 0 { stale } else { fresh };
+            }
+            for (index_seen, seg) in inner.time_index.open_index_segments_mut().enumerate() {
+                seg.set_last_accessed_at(if index_seen == 0 { stale } else { fresh });
+            }
+            inner.last_used_at = fresh;
+        }
+
+        let bg = bg_for_dataset_test(
+            key.clone(),
+            Arc::clone(&ds),
+            DataSetRuntimeContext::new_flush_queue(),
+            Duration::from_secs(30),
+        );
+        bg.force_idle_check_due_for_test();
+        let tick = bg.tick();
+        assert!(tick.executed_tasks >= 1, "idle task should run");
+
+        let after = ds.inspect().unwrap().state;
+        assert_eq!(after.open_data_segments, before.open_data_segments - 1);
+        assert_eq!(after.open_index_segments, before.open_index_segments - 1);
+        assert_eq!(after.data_segments, before.data_segments);
+        assert_eq!(after.index_segments, before.index_segments);
+        assert_eq!(
+            ds.last_used_at(),
+            fresh,
+            "background idle check must not refresh dataset activity"
+        );
+
+        // Foreground historical read reopens both cold segments and refreshes
+        // only the Dataset API activity clock.
+        let (ts, record) = ds.read(1).unwrap().unwrap();
+        assert_eq!(ts, 1);
+        assert_eq!(record, payload);
+        assert!(ds.last_used_at() > fresh);
+        let reopened = ds.inspect().unwrap().state;
+        assert_eq!(reopened.open_data_segments, before.open_data_segments);
+        assert_eq!(reopened.open_index_segments, before.open_index_segments);
+    }
+
+    #[test]
+    fn bg_idle_close_dirty_reopen_replays_stale_flush_targets() {
+        let inner = make_dirty_queue_dataset("bg_idle_dirty_replay", 4096);
+        let flush_queue = inner.runtime_context.flush_queue.clone().unwrap();
+        let key = inner.id.clone();
+        let ds = Arc::new(DataSet::new(inner));
+        ds.write(100, b"first").unwrap();
+        assert!(!flush_queue.lock().unwrap().is_empty());
+
+        let stale = Instant::now() - Duration::from_secs(120);
+        {
+            let mut inner = ds.inner.lock().unwrap();
+            for seg in inner.segments.open_segments_mut() {
+                seg.last_access_at = stale;
+            }
+            for seg in inner.time_index.open_index_segments_mut() {
+                seg.set_last_accessed_at(stale);
+            }
+            inner.last_used_at = Instant::now();
+        }
+
+        let bg = bg_for_dataset_test(
+            key.clone(),
+            Arc::clone(&ds),
+            Arc::clone(&flush_queue),
+            Duration::from_secs(30),
+        );
+        bg.force_idle_check_due_for_test();
+        bg.tick();
+        let closed = ds.inspect().unwrap().state;
+        assert_eq!(closed.open_data_segments, 0);
+        assert_eq!(closed.open_index_segments, 0);
+        assert!(
+            !flush_queue.lock().unwrap().is_empty(),
+            "idle close must leave queued stale targets for later replay"
+        );
+
+        // Foreground reopen makes the logical segment dirty again while stale
+        // targets for the same logical ids remain queued.
+        ds.write(101, b"second").unwrap();
+        assert_eq!(ds.read(100).unwrap().unwrap().1, b"first");
+
+        bg.force_flush_due_for_test();
+        bg.tick();
+        assert!(
+            flush_queue.lock().unwrap().is_empty(),
+            "stale targets must drain after reopen"
+        );
+        {
+            let inner = ds.inner.lock().unwrap();
+            assert!(inner.segments.open_segments().all(|seg| seg.is_flushed));
+            assert!(inner
+                .time_index
+                .open_index_segments()
+                .all(|seg| seg.is_flushed));
+        }
+
+        let dir = ds.base_dir();
+        ds.close().unwrap();
+        drop(bg);
+        let reopened = DataSet::open(key, dir).unwrap();
+        assert_eq!(reopened.read(100).unwrap().unwrap().1, b"first");
+        assert_eq!(reopened.read(101).unwrap().unwrap().1, b"second");
+    }
+
+    #[test]
+    fn bg_idle_data_close_failure_skips_index_and_continues_other_datasets() {
+        let (key_fail, _dir_fail, inner_fail) =
+            create_with_index_layout("bg_idle_fail_dataset", 0, 0, 4096, 0);
+        let ds_fail = Arc::new(DataSet::new(inner_fail));
+        ds_fail.write(100, b"a").unwrap();
+        ds_fail.write(101, b"b").unwrap();
+        let fail_before = ds_fail.inspect().unwrap().state;
+
+        let (key_ok, _dir_ok, inner_ok) =
+            create_with_index_layout("bg_idle_ok_dataset", 0, 0, 4096, 0);
+        let ds_ok = Arc::new(DataSet::new(inner_ok));
+        ds_ok.write(200, b"c").unwrap();
+        ds_ok.write(201, b"d").unwrap();
+        let ok_before = ds_ok.inspect().unwrap().state;
+
+        let stale = Instant::now() - Duration::from_secs(120);
+        let fresh = Instant::now();
+        for ds in [&ds_fail, &ds_ok] {
+            let mut inner = ds.inner.lock().unwrap();
+            for seg in inner.segments.open_segments_mut() {
+                seg.last_access_at = stale;
+            }
+            for seg in inner.time_index.open_index_segments_mut() {
+                seg.set_last_accessed_at(stale);
+            }
+            inner.last_used_at = fresh;
+        }
+
+        let datasets = Arc::new(std::sync::RwLock::new(HashMap::from([
+            (key_fail, Arc::clone(&ds_fail)),
+            (key_ok, Arc::clone(&ds_ok)),
+        ])));
+        let bg = crate::bg::BackgroundTasks::new(
+            datasets,
+            DataSetRuntimeContext::new_flush_queue(),
+            Arc::new(crate::journal::JournalManager::Disabled),
+            Arc::new(BlockCache::new(0)),
+            Duration::from_secs(3600),
+            Duration::from_secs(30),
+            Duration::from_secs(3600),
+            0,
+        );
+
+        crate::segment::data::test_hooks::arm_idle_close_failure();
+        bg.force_idle_check_due_for_test();
+        bg.tick();
+
+        let fail_after = ds_fail.inspect().unwrap().state;
+        let ok_after = ds_ok.inspect().unwrap().state;
+        let fail_skipped = fail_after.open_data_segments > 0
+            && fail_after.open_index_segments == fail_before.open_index_segments;
+        let ok_skipped = ok_after.open_data_segments > 0
+            && ok_after.open_index_segments == ok_before.open_index_segments;
+        assert!(
+            fail_skipped ^ ok_skipped,
+            "exactly one dataset must hit the injected data close failure"
+        );
+        let (failed_ds, successful_after) = if fail_skipped {
+            (&ds_fail, &ok_after)
+        } else {
+            (&ds_ok, &fail_after)
+        };
+        assert_eq!(successful_after.open_data_segments, 0);
+        assert_eq!(
+            successful_after.open_index_segments, 0,
+            "later dataset must still close after earlier data failure"
+        );
+        {
+            let inner = failed_ds.inner.lock().unwrap();
+            assert!(inner.segments.open_segments().any(|seg| !seg.is_flushed));
+        }
+
+        bg.force_idle_check_due_for_test();
+        bg.tick();
+        let fail_retry = failed_ds.inspect().unwrap().state;
+        assert_eq!(fail_retry.open_data_segments, 0);
+        assert_eq!(fail_retry.open_index_segments, 0);
+        assert!(fail_before.open_data_segments > 0 && ok_before.open_data_segments > 0);
+    }
+
+    #[test]
+    fn idle_close_expired_segments_skips_read_only_and_closed_datasets() {
+        let (_id, _dir, inner) = create_with_index_layout("idle_close_skip_modes", 0, 0, 4096, 0);
+        let ds = DataSet::new(inner);
+        ds.write(100, b"a").unwrap();
+        ds.write(101, b"b").unwrap();
+        ds.set_runtime_context(DataSetRuntimeContext::read_only())
+            .unwrap();
+        let before = ds.inspect().unwrap().state;
+        let stale = Instant::now() - Duration::from_secs(120);
+        {
+            let mut inner = ds.inner.lock().unwrap();
+            for seg in inner.segments.open_segments_mut() {
+                seg.last_access_at = stale;
+            }
+            for seg in inner.time_index.open_index_segments_mut() {
+                seg.set_last_accessed_at(stale);
+            }
+            inner.last_used_at = stale;
+        }
+        ds.idle_close_expired_segments(Duration::ZERO).unwrap();
+        let after = ds.inspect().unwrap().state;
+        assert_eq!(after.open_data_segments, before.open_data_segments);
+        assert_eq!(after.open_index_segments, before.open_index_segments);
+        assert_eq!(ds.last_used_at(), stale);
+
+        ds.close().unwrap();
+        ds.idle_close_expired_segments(Duration::ZERO).unwrap();
+        assert_eq!(ds.last_used_at(), stale);
+    }
+
+    #[test]
+    fn admin_and_maintenance_paths_do_not_refresh_last_used_at() {
+        let (ds, _filter) = make_index_data_dataset("admin_no_refresh");
+        let stale = mark_dataset_stale(&ds);
+        let _ = ds.inspect().unwrap();
+        assert_eq!(ds.last_used_at(), stale, "inspect must not refresh");
+
+        let _ =
+            ds.compile_index_filter(&vec![("<I0".to_string(), crate::IndexFilterValue::U64(10))]);
+        assert_eq!(ds.last_used_at(), stale, "filter compile must not refresh");
+
+        ds.flush().unwrap();
+        assert_eq!(ds.last_used_at(), stale, "flush must not refresh");
+
+        let _ = ds.find_next_visible_index_entry(100, 103).unwrap();
+        assert_eq!(ds.last_used_at(), stale, "queue gap scan must not refresh");
+
+        let stale = mark_dataset_stale(&ds);
+        ds.touch().unwrap();
+        assert!(ds.last_used_at() > stale, "explicit touch must refresh");
+
+        let stale = mark_dataset_stale(&ds);
+        ds.close().unwrap();
+        assert_eq!(ds.last_used_at(), stale, "close must not refresh");
+        assert!(ds.read(100).is_err());
+        assert_eq!(ds.last_used_at(), stale, "closed handle must not refresh");
     }
 
     fn create_index_data_only_io_layout(
@@ -7679,8 +8193,10 @@ mod tests {
             ds.flush().unwrap();
             let stale = mark_dataset_stale(&ds);
             ds.write_index_data(100, 4, &[]).unwrap();
+            assert!(ds.last_used_at() > stale, "empty patch must refresh");
+            let stale = mark_dataset_stale(&ds);
             ds.write_index_data(100, 0, &[]).unwrap();
-            assert_eq!(ds.last_used_at(), stale);
+            assert!(ds.last_used_at() > stale, "empty patch must refresh");
             assert!(ds
                 .inner
                 .lock()

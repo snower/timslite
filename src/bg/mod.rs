@@ -271,6 +271,19 @@ impl BackgroundTasks {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn force_idle_check_due_for_test(&self) {
+        let now = Instant::now();
+        self.state.lock().unwrap().last_idle_check =
+            now - IDLE_CHECK_INTERVAL - Duration::from_secs(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_flush_due_for_test(&self) {
+        let now = Instant::now();
+        self.state.lock().unwrap().last_flush = now - self.flush_interval - Duration::from_secs(1);
+    }
+
     fn compute_next_delay(&self, state: &ExecutorState) -> Duration {
         let now = Instant::now();
         let next_flush = if state.flush_running {
@@ -410,35 +423,20 @@ impl BackgroundTasks {
     }
 
     fn run_idle_check(&self) {
-        let idle_keys = {
+        let datasets = {
             let guard = match self.datasets.read() {
                 Ok(g) => g,
                 Err(_) => return,
             };
             guard
                 .iter()
-                .filter(|(_k, ds_arc)| ds_arc.last_used_at().elapsed() >= self.idle_timeout)
-                .map(|(k, _)| k.clone())
+                .map(|(k, ds_arc)| (k.clone(), Arc::clone(ds_arc)))
                 .collect::<Vec<_>>()
         };
 
-        for key in idle_keys {
-            let ds_arc = {
-                let guard = match self.datasets.read() {
-                    Ok(g) => g,
-                    Err(_) => continue,
-                };
-                match guard.get(&key) {
-                    Some(ds) => Arc::clone(ds),
-                    None => continue,
-                }
-            };
-            if ds_arc.last_used_at().elapsed() >= self.idle_timeout {
-                if let Err(e) = ds_arc.idle_close_segments() {
-                    log::error!("[bg idle] close failed for {:?}: {}", key, e);
-                } else {
-                    log::info!("[bg idle] closed dataset {:?}", key);
-                }
+        for (key, ds_arc) in datasets {
+            if let Err(e) = ds_arc.idle_close_expired_segments(self.idle_timeout) {
+                log::error!("[bg idle] close failed for {:?}: {}", key, e);
             }
         }
     }

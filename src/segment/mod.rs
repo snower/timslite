@@ -8,6 +8,7 @@ use std::collections::{btree_map::Entry, BTreeMap};
 use std::path::Path;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::bg::SegmentDirtySink;
 use crate::error::Result;
@@ -129,6 +130,7 @@ pub struct DataSegmentSet {
     pub next_offset: u64,
     cache_scope_id: u64,
     dirty_sink: Option<SegmentDirtySink>,
+    access_time_override: Option<Instant>,
 }
 
 impl DataSegmentSet {
@@ -222,7 +224,21 @@ impl DataSegmentSet {
             next_offset: 0,
             cache_scope_id: 0,
             dirty_sink: None,
+            access_time_override: None,
         })
+    }
+
+    /// Run `f` with one shared foreground access timestamp for every segment it
+    /// touches, avoiding a clock read per record on batch paths.
+    pub(crate) fn with_access_time<R>(
+        &mut self,
+        now: Instant,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let previous = self.access_time_override.replace(now);
+        let result = f(self);
+        self.access_time_override = previous;
+        result
     }
 
     /// Sync all open data segments.
@@ -253,23 +269,61 @@ impl DataSegmentSet {
             })
             .collect();
         for key in keys {
-            let Some(DataSegmentEntry::Open(mut seg)) = self.segments.remove(&key) else {
-                continue;
-            };
-            let meta = DataSegmentMeta {
-                path: seg.path.clone(),
-                file_offset: seg.file_offset,
-                file_size: seg.file_size,
-                min_timestamp: seg.min_timestamp,
-                max_timestamp: seg.max_timestamp,
-                record_count: seg.record_count,
-                data_size: seg.data_wrote_position,
-                total_uncompressed_size: seg.total_uncompressed_size,
-                invalid_record_count: seg.invalid_record_count,
-            };
-            seg.idle_close(6)?;
-            self.segments.insert(key, DataSegmentEntry::Closed(meta));
+            self.close_open_entry_in_place(key)?;
         }
+        Ok(())
+    }
+
+    /// Idle-close open data segments whose own access clock reached `timeout`.
+    pub(crate) fn idle_close_expired(&mut self, now: Instant, timeout: Duration) -> Result<()> {
+        let keys: Vec<u64> = self
+            .segments
+            .iter()
+            .filter_map(|(key, entry)| match entry {
+                DataSegmentEntry::Open(seg)
+                    if now.saturating_duration_since(seg.last_access_at) >= timeout =>
+                {
+                    Some(*key)
+                }
+                _ => None,
+            })
+            .collect();
+        let mut first_error = None;
+        for key in keys {
+            if let Err(err) = self.close_open_entry_in_place(key) {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// Sync and unmap an open entry without removing it first, so a failed sync
+    /// leaves the same open, dirty entry in the registry for retry.
+    fn close_open_entry_in_place(&mut self, key: u64) -> Result<()> {
+        let Some(entry) = self.segments.get_mut(&key) else {
+            return Ok(());
+        };
+        let DataSegmentEntry::Open(seg) = entry else {
+            return Ok(());
+        };
+        seg.idle_close(6)?;
+        let meta = DataSegmentMeta {
+            path: seg.path.clone(),
+            file_offset: seg.file_offset,
+            file_size: seg.file_size,
+            min_timestamp: seg.min_timestamp,
+            max_timestamp: seg.max_timestamp,
+            record_count: seg.record_count,
+            data_size: seg.data_wrote_position,
+            total_uncompressed_size: seg.total_uncompressed_size,
+            invalid_record_count: seg.invalid_record_count,
+        };
+        *entry = DataSegmentEntry::Closed(meta);
         Ok(())
     }
 
@@ -284,7 +338,16 @@ impl DataSegmentSet {
                 )));
             }
         };
-        Self::open_entry(entry, file_offset, self.segment_size, &self.dirty_sink)
+        let access_time = self.access_time_override.unwrap_or_else(Instant::now);
+        let seg = Self::open_entry(
+            entry,
+            file_offset,
+            self.segment_size,
+            &self.dirty_sink,
+            access_time,
+        )?;
+        seg.last_access_at = access_time;
+        Ok(seg)
     }
 
     /// Open an occupied entry in place, converting `Closed` to `Open` on demand.
@@ -296,11 +359,12 @@ impl DataSegmentSet {
         file_offset: u64,
         segment_size: u64,
         dirty_sink: &Option<SegmentDirtySink>,
+        access_time: Instant,
     ) -> Result<&'a mut DS> {
         if let DataSegmentEntry::Closed(meta) = entry {
             let path = meta.path.clone();
             let meta_offset = meta.file_offset;
-            let mut seg = DS::open(&path, meta_offset, segment_size)?;
+            let mut seg = DS::open_at(&path, meta_offset, segment_size, access_time)?;
             seg.set_dirty_sink(dirty_sink.clone());
             *entry = DataSegmentEntry::Open(seg);
         }
@@ -368,6 +432,7 @@ impl DataSegmentSet {
             next_offset,
             cache_scope_id: 0,
             dirty_sink: None,
+            access_time_override: None,
         })
     }
 
@@ -386,17 +451,19 @@ impl DataSegmentSet {
     ) -> Result<(u64, u64, u16)> {
         // Extract config values
         let compress_level = self.compress_level;
+        let access_time = self.access_time_override.unwrap_or_else(Instant::now);
 
         // Resolve the write target. The common append reuses the latest
         // occupied segment through a single registry lookup; only a tail that
         // cannot take the write falls through to segment creation.
-        let seg = match self.try_reuse_latest_segment()? {
+        let seg = match self.try_reuse_latest_segment(access_time)? {
             Some(seg) => seg,
-            None => self.create_append_segment(self.next_offset, &mut archive_sink)?,
+            None => self.create_append_segment(self.next_offset, access_time, &mut archive_sink)?,
         };
         if seg.lifecycle == SL::Closed {
-            seg.ensure_open(compress_level)?;
+            seg.ensure_open_at(compress_level, access_time)?;
         }
+        seg.last_access_at = access_time;
 
         // Try append, expanding repeatedly until it fits or max_file_size is hit.
         let mut written_segment_offset = seg.file_offset;
@@ -413,13 +480,14 @@ impl DataSegmentSet {
                     let file_name = format!("{:020}", new_offset);
                     let path = self.base_dir.join(&file_name);
                     self.archive_before_segment_create(new_offset, &mut archive_sink)?;
-                    let mut new_seg = DataSegment::create_with_compression(
+                    let mut new_seg = DataSegment::create_with_compression_at(
                         &path,
                         new_offset,
                         self.initial_segment_size,
                         self.segment_size,
                         compress_level,
                         self.compress_type,
+                        access_time,
                     )?;
                     new_seg.set_dirty_sink(self.dirty_sink.clone());
                     self.segments
@@ -454,7 +522,7 @@ impl DataSegmentSet {
     /// The common append path acquires the registry entry exactly once and
     /// returns the still-open tail. `None` means the tail cannot take the write
     /// (empty registry, over capacity, or closing) and creation is required.
-    fn try_reuse_latest_segment(&mut self) -> Result<Option<&mut DS>> {
+    fn try_reuse_latest_segment(&mut self, access_time: Instant) -> Result<Option<&mut DS>> {
         let segment_size = self.segment_size;
 
         #[cfg(test)]
@@ -467,6 +535,7 @@ impl DataSegmentSet {
                 latest_offset,
                 segment_size,
                 &self.dirty_sink,
+                access_time,
             )?;
             if seg.lifecycle != SL::Closed
                 && seg.data_wrote_position + crate::block::BLOCK_HEADER_SIZE + data::RECORD_OVERHEAD
@@ -483,6 +552,7 @@ impl DataSegmentSet {
     fn create_append_segment(
         &mut self,
         current_offset: u64,
+        access_time: Instant,
         archive_sink: &mut Option<&mut dyn DataSegmentArchiveSink>,
     ) -> Result<&mut DS> {
         if let Some(DataSegmentEntry::Open(last)) =
@@ -494,13 +564,14 @@ impl DataSegmentSet {
 
         let file_name = format!("{:020}", current_offset);
         let path = self.base_dir.join(&file_name);
-        let mut new_seg = DataSegment::create_with_compression(
+        let mut new_seg = DataSegment::create_with_compression_at(
             &path,
             current_offset,
             self.initial_segment_size,
             self.segment_size,
             self.compress_level,
             self.compress_type,
+            access_time,
         )?;
         new_seg.set_dirty_sink(self.dirty_sink.clone());
         self.segments
@@ -619,8 +690,10 @@ impl DataSegmentSet {
     /// if it is currently closed, then closes it again after the increment.
     pub fn increment_invalid_record_count(&mut self, absolute_offset: u64) -> Result<bool> {
         let seg_start = self.segment_offset_for(absolute_offset);
+        let access_time = self.access_time_override;
         match self.segments.get_mut(&seg_start) {
             Some(DataSegmentEntry::Open(seg)) => {
+                seg.last_access_at = access_time.unwrap_or_else(Instant::now);
                 seg.increment_invalid_record_count()?;
                 Ok(false)
             }
@@ -878,6 +951,7 @@ mod tests {
     use crate::dataset::DataSetKey;
     use std::fs;
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     #[derive(Default)]
     struct CaptureArchiveSink {
@@ -1483,5 +1557,369 @@ mod tests {
         assert_eq!(set.total_len(), 1);
         let stats = set.active_tail_stats().unwrap();
         assert_eq!(stats.file_offset, 0);
+    }
+
+    fn new_test_set(name: &str, segment_size: u64, initial_size: u64) -> DataSegmentSet {
+        let dir = temp_dir(name);
+        DataSegmentSet::new_with_compression(
+            &dir,
+            segment_size,
+            initial_size,
+            6,
+            crate::compress::COMPRESS_TYPE_ZSTD,
+        )
+        .unwrap()
+    }
+
+    fn is_open(set: &DataSegmentSet, offset: u64) -> bool {
+        matches!(set.segments.get(&offset), Some(DataSegmentEntry::Open(_)))
+    }
+
+    fn is_open_dirty(set: &DataSegmentSet, offset: u64) -> bool {
+        matches!(
+            set.segments.get(&offset),
+            Some(DataSegmentEntry::Open(seg)) if !seg.is_flushed
+        )
+    }
+
+    fn is_closed(set: &DataSegmentSet, offset: u64) -> bool {
+        matches!(set.segments.get(&offset), Some(DataSegmentEntry::Closed(_)))
+    }
+
+    fn create_rollover_set(
+        name: &str,
+    ) -> (
+        DataSegmentSet,
+        u64,
+        u64,
+        ReadIndexEntry,
+        ReadIndexEntry,
+        Vec<u8>,
+        Vec<u8>,
+    ) {
+        let mut set = new_test_set(name, 512, 512);
+        let first = incompressible_bytes(200);
+        let mut second = incompressible_bytes(200);
+        second[0] ^= 0xFF;
+        let (seg1, block1, ib1) = set.append(100, &first).unwrap();
+        let (seg2, block2, ib2) = set.append(200, &second).unwrap();
+        assert_eq!(seg1, 0);
+        assert!(seg2 > seg1, "expected rollover to a second data segment");
+        assert_eq!(set.total_len(), 2);
+        let idx1 = ReadIndexEntry {
+            timestamp: 100,
+            block_offset: seg1 + block1,
+            in_block_offset: ib1,
+        };
+        let idx2 = ReadIndexEntry {
+            timestamp: 200,
+            block_offset: seg2 + block2,
+            in_block_offset: ib2,
+        };
+        (set, seg1, seg2, idx1, idx2, first, second)
+    }
+
+    #[test]
+    fn test_idle_close_expired_closes_only_cold_data_segments_and_reopens() {
+        let (mut set, seg1, seg2, idx1, idx2, first, second) =
+            create_rollover_set("idle_close_selective");
+        set.idle_close_all().unwrap();
+        assert_eq!(set.open_len(), 0);
+        assert_eq!(set.closed_len(), 2);
+
+        let base = Instant::now();
+        let cold_access = base;
+        let hot_access = base + Duration::from_secs(100);
+        let check_now = base + Duration::from_secs(200);
+        let timeout = Duration::from_secs(120);
+
+        set.with_access_time(cold_access, |s| {
+            let (ts, data) = s.read_at_index(&idx1, None).unwrap();
+            assert_eq!(ts, 100);
+            assert_eq!(data, first.clone());
+        });
+        set.with_access_time(hot_access, |s| {
+            let (ts, data) = s.read_at_index(&idx2, None).unwrap();
+            assert_eq!(ts, 200);
+            assert_eq!(data, second.clone());
+        });
+        assert_eq!(set.open_len(), 2);
+
+        set.idle_close_expired(check_now, timeout).unwrap();
+
+        assert!(is_closed(&set, seg1));
+        assert!(is_open(&set, seg2));
+        assert_eq!(set.open_len(), 1);
+        assert_eq!(set.closed_len(), 1);
+
+        // Historical read reopens the cold segment; reading the already-open
+        // hot segment refreshes its own access clock.
+        let later_access = base + Duration::from_secs(150);
+        set.with_access_time(later_access, |s| {
+            assert_eq!(s.read_at_index(&idx1, None).unwrap().1, first);
+            assert_eq!(s.read_at_index(&idx2, None).unwrap().1, second);
+        });
+        set.idle_close_expired(base + Duration::from_secs(250), timeout)
+            .unwrap();
+        assert_eq!(set.open_len(), 2);
+        set.idle_close_expired(base + Duration::from_secs(270), timeout)
+            .unwrap();
+        assert_eq!(set.open_len(), 0);
+    }
+
+    #[test]
+    fn test_idle_close_expired_preserves_pending_tail_append_after_reopen() {
+        let mut set = new_test_set("idle_close_pending_tail", 8192, 4096);
+        let dataset = DataSetKey {
+            name: "test".into(),
+            dataset_type: "data".into(),
+        };
+        let queue: Arc<Mutex<std::collections::VecDeque<DataSetFlushTarget>>> =
+            Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        set.set_dirty_sink(Some(SegmentDirtySink::new(dataset.clone(), queue.clone())));
+
+        let (seg_offset, block_rel, in_block) = set.append(100, b"hello").unwrap();
+        assert_eq!(seg_offset, 0);
+        assert_eq!(queue.lock().unwrap().len(), 1);
+
+        let base = Instant::now();
+        let timeout = Duration::from_secs(120);
+        set.idle_close_expired(base + Duration::from_secs(200), timeout)
+            .unwrap();
+        assert_eq!(set.open_len(), 0);
+        assert_eq!(set.closed_len(), 1);
+        {
+            let queue = queue.lock().unwrap();
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].dataset, dataset);
+            assert!(matches!(
+                queue[0].segment,
+                SegmentFlushTarget::Data { file_offset } if file_offset == seg_offset
+            ));
+        }
+
+        let reopen_access = base + Duration::from_secs(100);
+        let old_len = set.with_access_time(reopen_access, |s| {
+            s.append_to_last_record(seg_offset + block_rel, in_block, b" world")
+                .unwrap()
+        });
+        assert_eq!(old_len, 5);
+        assert_eq!(set.open_len(), 1);
+        assert_eq!(set.closed_len(), 0);
+        {
+            let queue = queue.lock().unwrap();
+            assert_eq!(queue.len(), 2);
+            assert!(queue.iter().all(|target| target.dataset == dataset
+                && matches!(
+                    target.segment,
+                    SegmentFlushTarget::Data { file_offset } if file_offset == seg_offset
+                )));
+        }
+        match set.segments.get(&seg_offset) {
+            Some(DataSegmentEntry::Open(seg)) => {
+                assert_eq!(seg.pending_block_offset, Some(block_rel));
+                assert_eq!(seg.pending_record_count, 1);
+            }
+            _ => panic!("reopened pending tail must be open"),
+        }
+
+        let later_access = base + Duration::from_secs(150);
+        let old_len = set.with_access_time(later_access, |s| {
+            s.append_to_last_record(seg_offset + block_rel, in_block, b"!")
+                .unwrap()
+        });
+        assert_eq!(old_len, b"hello world".len() as u32);
+        let (ts, data) = set.with_access_time(later_access, |s| {
+            s.read_at_index(&idx_for(seg_offset, block_rel, in_block), None)
+                .unwrap()
+        });
+        assert_eq!(ts, 100);
+        assert_eq!(data, b"hello world!".to_vec());
+
+        // Refresh came from the later foreground append, not the earlier read.
+        set.idle_close_expired(base + Duration::from_secs(250), timeout)
+            .unwrap();
+        assert_eq!(set.open_len(), 1);
+        set.idle_close_expired(base + Duration::from_secs(270), timeout)
+            .unwrap();
+        assert_eq!(set.open_len(), 0);
+    }
+
+    fn idx_for(seg_offset: u64, block_rel: u64, in_block: u16) -> ReadIndexEntry {
+        ReadIndexEntry {
+            timestamp: 100,
+            block_offset: seg_offset + block_rel,
+            in_block_offset: in_block,
+        }
+    }
+
+    fn append_sealed_block(set: &mut DataSegmentSet) -> (u64, ReadIndexEntry) {
+        let (seg_offset, block_rel, in_block) = set.append(100, b"cached-record").unwrap();
+        {
+            let seg = set.open_segments_mut().next().unwrap();
+            seg.seal_pending_block(6).unwrap();
+            seg.clear_pending();
+        }
+        let idx = ReadIndexEntry {
+            timestamp: 100,
+            block_offset: seg_offset + block_rel,
+            in_block_offset: in_block,
+        };
+        (seg_offset, idx)
+    }
+
+    #[test]
+    fn test_local_scan_cache_hit_does_not_refresh_segment_access() {
+        let mut set = new_test_set("idle_close_scan_cache_no_refresh", 4096, 4096);
+        let (seg_offset, idx) = append_sealed_block(&mut set);
+        let mut hot = HotBlockCache::new();
+        let mut scratch = ScanBlockCache::new();
+
+        let base = Instant::now();
+        let old_access = base;
+        let fresh_access = base + Duration::from_secs(100);
+        let check_now = base + Duration::from_secs(200);
+        let timeout = Duration::from_secs(120);
+
+        let (ts, data) = set.with_access_time(old_access, |s| {
+            s.read_at_index_with_hot_cache_after_probe(&idx, None, &mut hot, Some(&mut scratch))
+                .unwrap()
+        });
+        assert_eq!(ts, 100);
+        assert_eq!(data, b"cached-record".to_vec());
+
+        let (ts, data) = set.with_access_time(fresh_access, |s| {
+            s.read_at_index_with_hot_cache_after_probe(&idx, None, &mut hot, Some(&mut scratch))
+                .unwrap()
+        });
+        assert_eq!(ts, 100);
+        assert_eq!(data, b"cached-record".to_vec());
+
+        set.idle_close_expired(check_now, timeout).unwrap();
+        assert!(
+            is_closed(&set, seg_offset),
+            "local scan cache hit must not refresh segment access"
+        );
+    }
+
+    #[test]
+    fn test_global_cache_header_read_refreshes_segment_access() {
+        let mut set = new_test_set("idle_close_global_cache_counts", 4096, 4096);
+        let (seg_offset, idx) = append_sealed_block(&mut set);
+        let cache = BlockCache::new(1024 * 1024);
+
+        let base = Instant::now();
+        let old_access = base;
+        let fresh_access = base + Duration::from_secs(100);
+        let check_now = base + Duration::from_secs(200);
+        let timeout = Duration::from_secs(120);
+
+        let (ts, data) =
+            set.with_access_time(old_access, |s| s.read_at_index(&idx, Some(&cache)).unwrap());
+        assert_eq!(ts, 100);
+        assert_eq!(data, b"cached-record".to_vec());
+        assert_eq!(cache.stats().entry_count, 1);
+
+        let (ts, data) = set.with_access_time(fresh_access, |s| {
+            s.read_at_index(&idx, Some(&cache)).unwrap()
+        });
+        assert_eq!(ts, 100);
+        assert_eq!(data, b"cached-record".to_vec());
+
+        set.idle_close_expired(check_now, timeout).unwrap();
+        assert!(
+            is_open(&set, seg_offset),
+            "global cache hit still reads the block header from the mapping"
+        );
+        set.idle_close_expired(fresh_access + Duration::from_secs(120), timeout)
+            .unwrap();
+        assert!(is_closed(&set, seg_offset));
+    }
+
+    #[test]
+    fn test_maintenance_does_not_refresh_segment_access() {
+        let mut set = new_test_set("idle_close_maintenance_no_refresh", 4096, 4096);
+        let (seg_offset, block_rel, in_block) = set.append(100, b"maint").unwrap();
+        let idx = ReadIndexEntry {
+            timestamp: 100,
+            block_offset: seg_offset + block_rel,
+            in_block_offset: in_block,
+        };
+        set.idle_close_all().unwrap();
+
+        let base = Instant::now();
+        let tracked_access = base + Duration::from_secs(100);
+        let timeout = Duration::from_secs(120);
+        let check_now = base + Duration::from_secs(200);
+        set.with_access_time(tracked_access, |s| {
+            s.read_at_index(&idx, None).unwrap();
+        });
+
+        set.sync_all().unwrap();
+        let _ = set.active_tail_stats();
+        let _ = set.open_len();
+        let _ = set.closed_len();
+        let _ = set.archivable_stats(0, u64::MAX);
+        set.idle_close_expired(check_now, timeout).unwrap();
+        assert!(
+            is_open(&set, seg_offset),
+            "maintenance must not refresh the segment access clock"
+        );
+        set.idle_close_expired(tracked_access + timeout, timeout)
+            .unwrap();
+        assert!(is_closed(&set, seg_offset));
+    }
+
+    #[test]
+    fn test_idle_close_expired_sync_failure_keeps_open_dirty_and_closes_others() {
+        let (mut set, seg1, seg2, idx1, _idx2, _first, _second) =
+            create_rollover_set("idle_close_sync_failure");
+        let base = Instant::now();
+        let timeout = Duration::from_secs(120);
+        set.with_access_time(base, |s| {
+            s.increment_invalid_record_count(idx1.block_offset).unwrap();
+        });
+        assert!(is_open_dirty(&set, seg1));
+        assert!(is_open_dirty(&set, seg2));
+
+        crate::segment::data::test_hooks::arm_idle_close_failure();
+        let err = set
+            .idle_close_expired(base + Duration::from_secs(200), timeout)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("injected idle close"),
+            "got {err:?}"
+        );
+
+        assert!(is_open_dirty(&set, seg1));
+        assert!(matches!(
+            set.segments.get(&seg1),
+            Some(DataSegmentEntry::Open(seg)) if seg.mmap.is_some()
+        ));
+        assert!(is_closed(&set, seg2));
+
+        set.idle_close_expired(base + Duration::from_secs(200), timeout)
+            .unwrap();
+        assert!(is_closed(&set, seg1));
+        assert_eq!(set.open_len(), 0);
+    }
+
+    #[test]
+    fn test_idle_close_all_sync_failure_keeps_open_entry() {
+        let mut set = new_test_set("idle_close_all_failure", 4096, 4096);
+        let (seg_offset, ..) = set.append(100, b"dirty").unwrap();
+        crate::segment::data::test_hooks::arm_idle_close_failure();
+        let err = set.idle_close_all().unwrap_err();
+        assert!(
+            err.to_string().contains("injected idle close"),
+            "got {err:?}"
+        );
+        assert!(is_open_dirty(&set, seg_offset));
+        assert!(matches!(
+            set.segments.get(&seg_offset),
+            Some(DataSegmentEntry::Open(seg)) if seg.mmap.is_some()
+        ));
+        set.idle_close_all().unwrap();
+        assert!(is_closed(&set, seg_offset));
     }
 }

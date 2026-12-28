@@ -8,6 +8,7 @@
 use memmap2::MmapMut;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use crate::bg::{SegmentDirtySink, SegmentFlushTarget};
 use crate::config::index_entry_stride;
@@ -358,9 +359,14 @@ pub struct IndexSegment {
     /// Physical byte offset where index entries start in this file.
     pub header_size: u64,
     dirty_sink: Option<SegmentDirtySink>,
+    /// Foreground mapping access time while this segment is open.
+    last_accessed_at: Instant,
     /// Test hook to simulate a mapping failure after `set_len` succeeds.
     #[cfg(test)]
     fail_next_resize_remap: bool,
+    /// Test hook to simulate a sync failure before the mapping is released.
+    #[cfg(test)]
+    fail_next_sync: bool,
 }
 
 pub(crate) fn capacity_for_file_size(
@@ -694,8 +700,11 @@ impl IndexSegment {
             max_file_size,
             header_size,
             dirty_sink: None,
+            last_accessed_at: Instant::now(),
             #[cfg(test)]
             fail_next_resize_remap: false,
+            #[cfg(test)]
+            fail_next_sync: false,
         })
     }
 
@@ -748,8 +757,11 @@ impl IndexSegment {
             max_file_size,
             header_size,
             dirty_sink: None,
+            last_accessed_at: Instant::now(),
             #[cfg(test)]
             fail_next_resize_remap: false,
+            #[cfg(test)]
+            fail_next_sync: false,
         })
     }
 
@@ -2004,6 +2016,24 @@ impl IndexSegment {
 
     // ─── Lifecycle ───────────────────────────────────────────────────────
 
+    pub(crate) fn last_accessed_at(&self) -> Instant {
+        self.last_accessed_at
+    }
+
+    pub(crate) fn touch(&mut self) {
+        self.last_accessed_at = Instant::now();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_accessed_at(&mut self, accessed_at: Instant) {
+        self.last_accessed_at = accessed_at;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_next_sync_failure(&mut self) {
+        self.fail_next_sync = true;
+    }
+
     pub fn ensure_open(&mut self) -> Result<()> {
         if self.mmap.is_some() {
             return Ok(());
@@ -2013,20 +2043,28 @@ impl IndexSegment {
         self.mmap = Some(mmap);
         self.is_flushed = true;
         self.queued_for_flush = false;
+        self.last_accessed_at = Instant::now();
         Ok(())
     }
 
     pub fn idle_close(&mut self) -> Result<()> {
-        if let Some(ref mut m) = self.mmap {
-            m.flush()?;
-        }
-        self.mmap = None;
-        self.is_flushed = true;
-        self.queued_for_flush = false;
+        self.sync()?;
+        self.close_after_sync();
         Ok(())
     }
 
+    /// Release the mapping after a successful [`Self::sync`].
+    pub(crate) fn close_after_sync(&mut self) {
+        debug_assert!(self.is_flushed);
+        self.mmap = None;
+    }
+
     pub fn sync(&mut self) -> Result<()> {
+        #[cfg(test)]
+        if self.fail_next_sync {
+            self.fail_next_sync = false;
+            return Err(TmslError::MmapError("injected index sync failure".into()));
+        }
         if let Some(ref mut m) = self.mmap {
             m.flush()?;
         }

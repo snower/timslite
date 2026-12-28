@@ -31,7 +31,9 @@ impl TimeIndex {
     pub fn sync_all(&mut self) -> io::Result<()>;
 
     /// idle-close 所有 index segment
-    pub fn idle_close_all(&mut self) -> Result<()>;
+pub fn idle_close_all(&mut self) -> Result<()>;
+/// 后台只关闭到期的 index segment；数据尚未同步时跳过脏索引段
+pub fn idle_close_expired(&mut self, now: Instant, timeout: Duration, data_is_clean: bool) -> Result<()>;
 
     /// 按需打开已关闭的 index segment
     fn ensure_segment_open(&mut self, start_ts: i64) -> Result<&mut IndexSegment>;
@@ -211,6 +213,8 @@ impl IndexSegment {
 - `IndexSegmentEntry::Closed(IndexSegmentMeta)`: 已 idle-close 或 load-existing 后尚未打开的索引分段元数据。
 
 该注册表天然按 `start_timestamp` 升序维护。load-existing、新建 segment、lazy-open、idle-close、remove pure filler segment 与 retention reclaim 都只更新同一个 map 中的 entry 状态或删除 key。写入路径可以通过 `BTreeMap::last_key_value()` 获取最新段, 不再维护 open/closed 两个列表。
+
+后台只关闭已达到空闲超时的打开段，显式关闭仍可关闭全部段。前台定位或扫描实际使用的映射会刷新该段的内存计时；访问时间不写入关闭段的元数据或磁盘。
 
 单点查找/更新/删除的 segment 定位规则:
 

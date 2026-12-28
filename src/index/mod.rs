@@ -17,6 +17,7 @@ use std::collections::{
     BTreeMap,
 };
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub use self::segment::INDEX_ENTRY_SIZE;
 use self::segment::{
@@ -39,6 +40,7 @@ pub(crate) mod test_hooks {
         static SLOT_BUFFER_ENCODINGS: Cell<usize> = const { Cell::new(0) };
         static INTERMEDIATE_INDEX_COLLECTIONS: Cell<usize> = const { Cell::new(0) };
         static LATEST_MAX_SCANS: Cell<usize> = const { Cell::new(0) };
+        static INDEX_SEGMENT_ACCESSES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn reset_intermediate_index_collections() {
@@ -63,6 +65,18 @@ pub(crate) mod test_hooks {
 
     pub(super) fn record_index_bound_search() {
         INDEX_BOUND_SEARCHES.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn reset_index_segment_accesses() {
+        INDEX_SEGMENT_ACCESSES.set(0);
+    }
+
+    pub(crate) fn index_segment_accesses() -> usize {
+        INDEX_SEGMENT_ACCESSES.get()
+    }
+
+    pub(super) fn record_index_segment_access() {
+        INDEX_SEGMENT_ACCESSES.set(INDEX_SEGMENT_ACCESSES.get() + 1);
     }
 
     pub(super) fn reset_slot_buffer_encodings() {
@@ -397,13 +411,19 @@ impl TimeIndex {
             seg.set_dirty_sink(dirty_sink.clone());
             *entry = IndexSegmentEntryState::Open(seg);
         }
-        match entry {
-            IndexSegmentEntryState::Open(seg) => Ok(seg),
-            IndexSegmentEntryState::Closed(_) => Err(TmslError::NotFound(format!(
-                "no index segment at {}",
-                start_timestamp
-            ))),
-        }
+        let seg = match entry {
+            IndexSegmentEntryState::Open(seg) => seg,
+            IndexSegmentEntryState::Closed(_) => {
+                return Err(TmslError::NotFound(format!(
+                    "no index segment at {}",
+                    start_timestamp
+                )))
+            }
+        };
+        seg.touch();
+        #[cfg(test)]
+        test_hooks::record_index_segment_access();
+        Ok(seg)
     }
 
     fn segment_start_candidate_for_ts(&self, timestamp: i64) -> Option<i64> {
@@ -2394,6 +2414,33 @@ impl TimeIndex {
         Ok(())
     }
 
+    /// Idle-close open index segments whose foreground access time has expired.
+    ///
+    /// Every expired segment is attempted; the first error is returned after the
+    /// remaining segments were handled. A segment whose sync fails stays open in
+    /// place with its dirty state so a later pass can retry.
+    pub fn idle_close_expired(
+        &mut self,
+        now: Instant,
+        timeout: Duration,
+        data_is_clean: bool,
+    ) -> Result<()> {
+        let keys: Vec<i64> = self
+            .index_segments
+            .iter()
+            .filter_map(|(key, entry)| match entry {
+                IndexSegmentEntryState::Open(seg)
+                    if now.saturating_duration_since(seg.last_accessed_at()) >= timeout
+                        && (data_is_clean || seg.is_flushed) =>
+                {
+                    Some(*key)
+                }
+                IndexSegmentEntryState::Open(_) | IndexSegmentEntryState::Closed(_) => None,
+            })
+            .collect();
+        self.close_index_segments(&keys)
+    }
+
     pub fn idle_close_all(&mut self) -> Result<()> {
         let keys: Vec<i64> = self
             .index_segments
@@ -2403,28 +2450,47 @@ impl TimeIndex {
                 IndexSegmentEntryState::Closed(_) => None,
             })
             .collect();
-        for key in keys {
-            let Some(IndexSegmentEntryState::Open(mut seg)) = self.index_segments.remove(&key)
-            else {
-                continue;
-            };
-            let last_timestamp = seg.last_timestamp();
-            let first_timestamp = seg.first_timestamp_cached();
-            let meta = IndexSegmentMeta::new_with_timestamp_range(
-                seg.path.clone(),
-                seg.start_timestamp,
-                seg.entries_capacity,
-                seg.wrote_count,
-                seg.header_size,
-                seg.base_block_offset,
-                seg.index_data_size,
-                first_timestamp,
-                last_timestamp,
-            );
-            seg.idle_close()?;
-            self.index_segments
-                .insert(key, IndexSegmentEntryState::Closed(meta));
+        self.close_index_segments(&keys)
+    }
+
+    fn close_index_segments(&mut self, keys: &[i64]) -> Result<()> {
+        let mut first_error = None;
+        for &key in keys {
+            if let Err(error) = self.close_open_index_segment(key) {
+                if first_error.is_none() {
+                    first_error = Some(error);
+                }
+            }
         }
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn close_open_index_segment(&mut self, key: i64) -> Result<()> {
+        let Some(entry) = self.index_segments.get_mut(&key) else {
+            return Ok(());
+        };
+        let IndexSegmentEntryState::Open(seg) = entry else {
+            return Ok(());
+        };
+        seg.sync()?;
+        let last_timestamp = seg.last_timestamp();
+        let first_timestamp = seg.first_timestamp_cached();
+        let meta = IndexSegmentMeta::new_with_timestamp_range(
+            seg.path.clone(),
+            seg.start_timestamp,
+            seg.entries_capacity,
+            seg.wrote_count,
+            seg.header_size,
+            seg.base_block_offset,
+            seg.index_data_size,
+            first_timestamp,
+            last_timestamp,
+        );
+        seg.close_after_sync();
+        *entry = IndexSegmentEntryState::Closed(meta);
         Ok(())
     }
 
@@ -6479,5 +6545,189 @@ mod tests {
                 "filtered segment scan must not add lookups for {start}..={end}"
             );
         }
+    }
+
+    fn stale_segment_instant() -> Instant {
+        Instant::now()
+            .checked_sub(Duration::from_secs(120))
+            .unwrap()
+    }
+
+    #[test]
+    fn test_time_index_idle_close_expired_selective_close_and_scan_reopen() {
+        let sub = fresh_subdir("idle_close_expired_selective_scan");
+        // 208 bytes => capacity 5 entries at 16 bytes each.
+        let mut idx = TimeIndex::new(&sub, 208, 208, true, 0).unwrap();
+        for ts in 100..110 {
+            idx.add_entry(ts, ts as u64 * 16, 0).unwrap();
+        }
+        idx.sync_all().unwrap();
+        assert_eq!(idx.open_len(), 2);
+
+        let stale = stale_segment_instant();
+        match idx.index_segments.get_mut(&100).unwrap() {
+            IndexSegmentEntryState::Open(seg) => seg.set_last_accessed_at(stale),
+            IndexSegmentEntryState::Closed(_) => panic!("segment 100 must start open"),
+        }
+
+        let now = Instant::now();
+        idx.idle_close_expired(now, Duration::from_secs(30), true)
+            .unwrap();
+        assert!(matches!(
+            idx.index_segments.get(&100),
+            Some(IndexSegmentEntryState::Closed(_))
+        ));
+        assert!(matches!(
+            idx.index_segments.get(&105),
+            Some(IndexSegmentEntryState::Open(_))
+        ));
+
+        super::test_hooks::reset_index_segment_accesses();
+        let entries = idx.query(100, 103).unwrap();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(
+            super::test_hooks::index_segment_accesses(),
+            1,
+            "batch index scan must refresh a segment once, not per slot"
+        );
+        let reopened = match idx.index_segments.get(&100).unwrap() {
+            IndexSegmentEntryState::Open(seg) => seg,
+            IndexSegmentEntryState::Closed(_) => panic!("historical segment must reopen"),
+        };
+        assert!(reopened.last_accessed_at() > stale);
+        assert!(matches!(
+            idx.index_segments.get(&105),
+            Some(IndexSegmentEntryState::Open(_))
+        ));
+    }
+
+    #[test]
+    fn test_time_index_idle_close_expired_miss_refreshes_but_flush_does_not() {
+        let sub = fresh_subdir("idle_close_expired_miss_and_flush");
+        let mut idx = TimeIndex::new(&sub, 4096, 4096, false, 0).unwrap();
+        idx.add_entry(100, 1_000, 0).unwrap();
+        idx.add_entry(200, 2_000, 0).unwrap();
+        assert_eq!(idx.open_len(), 1);
+
+        let stale = stale_segment_instant();
+        match idx.index_segments.get_mut(&100).unwrap() {
+            IndexSegmentEntryState::Open(seg) => seg.set_last_accessed_at(stale),
+            IndexSegmentEntryState::Closed(_) => panic!("segment 100 must start open"),
+        }
+        assert!(idx.find_entry(150).unwrap().is_none());
+        let after_miss = match idx.index_segments.get(&100).unwrap() {
+            IndexSegmentEntryState::Open(seg) => seg.last_accessed_at(),
+            IndexSegmentEntryState::Closed(_) => panic!("miss lookup must keep segment open"),
+        };
+        assert!(after_miss > stale);
+
+        // A maintenance sync must not make the segment look recently used.
+        match idx.index_segments.get_mut(&100).unwrap() {
+            IndexSegmentEntryState::Open(seg) => seg.set_last_accessed_at(stale),
+            IndexSegmentEntryState::Closed(_) => panic!("segment 100 must stay open"),
+        }
+        idx.sync_all().unwrap();
+        idx.idle_close_expired(Instant::now(), Duration::from_secs(30), true)
+            .unwrap();
+        assert!(matches!(
+            idx.index_segments.get(&100),
+            Some(IndexSegmentEntryState::Closed(_))
+        ));
+    }
+
+    #[test]
+    fn test_time_index_idle_close_expired_skips_dirty_when_data_not_clean() {
+        let sub = fresh_subdir("idle_close_expired_dirty_data_guard");
+        let mut idx = TimeIndex::new(&sub, 208, 208, true, 0).unwrap();
+        for ts in 100..110 {
+            idx.add_entry(ts, ts as u64 * 16, 0).unwrap();
+        }
+        assert_eq!(idx.open_len(), 2);
+        // Rotation flushed segment 100; make it dirty again. Flush segment 105
+        // so the first expired segment is dirty and the second is clean.
+        idx.update_entry(100, 1_600, 0).unwrap();
+        idx.sync_segment(105).unwrap();
+
+        let stale = stale_segment_instant();
+        for seg in idx.open_index_segments_mut() {
+            seg.set_last_accessed_at(stale);
+        }
+
+        let now = Instant::now();
+        idx.idle_close_expired(now, Duration::from_secs(30), false)
+            .unwrap();
+        match idx.index_segments.get(&100).unwrap() {
+            IndexSegmentEntryState::Open(seg) => assert!(!seg.is_flushed),
+            IndexSegmentEntryState::Closed(_) => {
+                panic!("dirty segment must stay open while data is not clean")
+            }
+        }
+        assert!(matches!(
+            idx.index_segments.get(&105),
+            Some(IndexSegmentEntryState::Closed(_))
+        ));
+
+        idx.idle_close_expired(now, Duration::from_secs(30), true)
+            .unwrap();
+        assert!(matches!(
+            idx.index_segments.get(&100),
+            Some(IndexSegmentEntryState::Closed(_))
+        ));
+    }
+
+    #[test]
+    fn test_time_index_idle_close_expired_sync_failure_retains_open_dirty() {
+        let sub = fresh_subdir("idle_close_expired_sync_failure");
+        let mut idx = TimeIndex::new(&sub, 208, 208, true, 0).unwrap();
+        let dataset = DataSetKey {
+            name: "test".into(),
+            dataset_type: "data".into(),
+        };
+        let queue: Arc<Mutex<std::collections::VecDeque<DataSetFlushTarget>>> =
+            Arc::new(Mutex::new(std::collections::VecDeque::new()));
+        idx.set_dirty_sink(Some(SegmentDirtySink::new(dataset, queue)));
+        for ts in 100..115 {
+            idx.add_entry(ts, ts as u64 * 16, 0).unwrap();
+        }
+        assert_eq!(idx.open_len(), 3);
+        // Rotation flushed earlier tails; make the first segment dirty again.
+        idx.update_entry(100, 1_600, 0).unwrap();
+
+        let stale = stale_segment_instant();
+        for seg in idx.open_index_segments_mut() {
+            seg.set_last_accessed_at(stale);
+        }
+        match idx.index_segments.get_mut(&100).unwrap() {
+            IndexSegmentEntryState::Open(seg) => seg.inject_next_sync_failure(),
+            IndexSegmentEntryState::Closed(_) => panic!("segment 100 must start open"),
+        }
+
+        let err = idx
+            .idle_close_expired(Instant::now(), Duration::from_secs(30), true)
+            .unwrap_err();
+        assert!(matches!(err, TmslError::MmapError(_)), "err: {err}");
+        match idx.index_segments.get(&100).unwrap() {
+            IndexSegmentEntryState::Open(seg) => {
+                assert!(seg.mmap.is_some());
+                assert!(!seg.is_flushed);
+                assert!(seg.queued_for_flush);
+            }
+            IndexSegmentEntryState::Closed(_) => panic!("failed sync must keep segment open"),
+        }
+        // The failing segment must not stop the remaining expired segments.
+        assert!(matches!(
+            idx.index_segments.get(&105),
+            Some(IndexSegmentEntryState::Closed(_))
+        ));
+        assert!(matches!(
+            idx.index_segments.get(&110),
+            Some(IndexSegmentEntryState::Closed(_))
+        ));
+
+        // The dirty open segment is retried on the next pass and closes cleanly.
+        idx.idle_close_expired(Instant::now(), Duration::from_secs(30), true)
+            .unwrap();
+        assert_eq!(idx.open_len(), 0);
+        assert_eq!(idx.closed_len(), 3);
     }
 }

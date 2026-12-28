@@ -282,7 +282,7 @@ Dataset.close()
 | 组级配置 | 同一 `group_name` 的活动 consumer 必须使用一致的 `QueueConsumerConfig` |
 | Visibility Retry | 未 ack pending 只有运行超时或 reopen 恢复后才可重试; retry 超限后按投递顺序完成前缀规则丢弃 |
 | 统一 Sync | 状态文件作为 `SegmentFlushTarget::QueueState { group_name }` 进入 dirty flush queue, 由后台 flush 任务统一执行 MS_SYNC |
-| Idle-Close 阻塞 | Queue 打开时 Dataset 不会被 idle-close |
+| Idle-Close | Queue 打开不阻止独立回收空闲数据段或索引段 |
 | 仅正常写入 | push 只使用 auto-increment timestamp, 不支持 correction/out-of-order |
 | 不通知更新 | correction/out-of-order 写入不触发 consumer 通知 |
 
@@ -352,27 +352,11 @@ if let Some(ref notifier) = self.queue_notify {
 
 ### 29.3 Idle-Close 检查
 
-后台任务 idle-check 时, 如果 `dataset.queue_inner.is_some()`, 跳过该 dataset:
-
-```rust
-// bg/mod.rs idle-check 逻辑
-for (key, dataset_arc) in datasets.iter() {
-    let dataset = Arc::clone(dataset_arc);
-
-    // Queue 打开时阻止 idle-close
-    if dataset.queue_inner.is_some() {
-        continue;
-    }
-
-    if dataset.last_used_at.elapsed() >= idle_timeout {
-        // ... 执行 idle-close ...
-    }
-}
-```
+Queue 打开不阻止空闲数据段或索引段的 mmap 回收；后台逐段检查也不关闭 queue 或清理 consumer state。后续队列读写按需重开相关分段。
 
 ### 29.4 Close 行为
 
-`DataSet::close()` 是公开 lifecycle close: 如果 queue 仍打开会先关闭 queue, 随后 flush 并释放 data/index segment 等资源, 标记 dataset 已关闭, 并通过 Store runtime context 从 `Store.datasets` registry 移除。后台 idle-close 不调用 `DataSet::close()`, 只调用内部 `idle_close_segments()` 释放分段文件, dataset 仍保持打开且 handle 有效。
+`DataSet::close()` 是公开 lifecycle close: 如果 queue 仍打开会先关闭 queue, 随后 flush 并释放 data/index segment 等资源, 标记 dataset 已关闭, 并通过 Store runtime context 从 `Store.datasets` registry 移除。后台 idle-close 不调用 `DataSet::close()`，只关闭已到期段的 mmap，Dataset handle 仍有效。
 
 ```rust
 pub fn close(&mut self) -> Result<()> {

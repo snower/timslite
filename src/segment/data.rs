@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::bg::{SegmentDirtySink, SegmentFlushTarget};
 use crate::block::{
@@ -31,6 +32,8 @@ pub(crate) mod test_hooks {
 
     static DECOMPRESSIONS: AtomicUsize = AtomicUsize::new(0);
     static BLOCK_HEADER_READS: AtomicUsize = AtomicUsize::new(0);
+    static FAIL_NEXT_IDLE_CLOSE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
 
     pub(crate) fn reset_decompressions() {
         DECOMPRESSIONS.store(0, Ordering::SeqCst);
@@ -54,6 +57,14 @@ pub(crate) mod test_hooks {
 
     pub(super) fn record_block_header_read() {
         BLOCK_HEADER_READS.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) fn arm_idle_close_failure() {
+        FAIL_NEXT_IDLE_CLOSE.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn take_idle_close_failure() -> bool {
+        FAIL_NEXT_IDLE_CLOSE.swap(false, Ordering::SeqCst)
     }
 }
 
@@ -92,6 +103,8 @@ pub struct DataSegment {
     pub max_timestamp: i64,
     pub created_at: i64,
     pub compress_type: u8,
+    /// Runtime access clock; only present while this segment is registered open.
+    pub(crate) last_access_at: Instant,
     pub mmap: Option<MmapMut>,
     pub lifecycle: SegmentLifecycle,
     pub is_flushed: bool,
@@ -155,6 +168,26 @@ impl DataSegment {
         compress_level: u8,
         compress_type: u8,
     ) -> Result<Self> {
+        Self::create_with_compression_at(
+            path,
+            file_offset,
+            initial_size,
+            max_file_size,
+            compress_level,
+            compress_type,
+            Instant::now(),
+        )
+    }
+
+    pub(crate) fn create_with_compression_at(
+        path: &Path,
+        file_offset: u64,
+        initial_size: u64,
+        max_file_size: u64,
+        compress_level: u8,
+        compress_type: u8,
+        last_access_at: Instant,
+    ) -> Result<Self> {
         validate_compress_type(compress_type)?;
         let file_offset = i64::try_from(file_offset)
             .map_err(|_| TmslError::InvalidData("data segment file_offset exceeds i64".into()))?;
@@ -195,6 +228,7 @@ impl DataSegment {
             max_timestamp: TIMESTAMP_MAX_SENTINEL,
             created_at: metadata.created_at,
             compress_type,
+            last_access_at,
             mmap: Some(mmap),
             lifecycle: SegmentLifecycle::OpenReady,
             is_flushed: true,
@@ -217,6 +251,15 @@ impl DataSegment {
     /// If the file has a pending block (pending_block_offset != u64::MAX), it is
     /// restored as pending raw state. Reopen does not seal or compress it.
     pub fn open(path: &Path, file_offset: u64, max_file_size: u64) -> Result<Self> {
+        Self::open_at(path, file_offset, max_file_size, Instant::now())
+    }
+
+    pub(crate) fn open_at(
+        path: &Path,
+        file_offset: u64,
+        max_file_size: u64,
+        last_access_at: Instant,
+    ) -> Result<Self> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         let actual_file_size = file.metadata()?.len();
         let mmap = unsafe { MmapMut::map_mut(&file)? };
@@ -246,6 +289,7 @@ impl DataSegment {
             max_timestamp: metadata.max_timestamp,
             created_at: metadata.created_at,
             compress_type: metadata.compress_type,
+            last_access_at,
             mmap: Some(mmap),
             lifecycle: SegmentLifecycle::OpenReady,
             is_flushed: true,
@@ -320,7 +364,18 @@ impl DataSegment {
     ///
     /// This is used for lazy-open after idle-close. Pending blocks are restored
     /// as pending raw state.
-    pub fn ensure_open(&mut self, _compress_level: u8) -> Result<()> {
+    pub fn ensure_open(&mut self, compress_level: u8) -> Result<()> {
+        if self.mmap.is_some() {
+            return Ok(());
+        }
+        self.ensure_open_at(compress_level, Instant::now())
+    }
+
+    pub(crate) fn ensure_open_at(
+        &mut self,
+        _compress_level: u8,
+        last_access_at: Instant,
+    ) -> Result<()> {
         if self.mmap.is_some() {
             return Ok(());
         }
@@ -344,6 +399,7 @@ impl DataSegment {
         self.lifecycle = SegmentLifecycle::OpenReady;
         self.is_flushed = true;
         self.queued_for_flush = false;
+        self.last_access_at = last_access_at;
 
         self.restore_pending_from_metadata(&metadata)?;
 
@@ -352,6 +408,12 @@ impl DataSegment {
 
     /// Idle-close: sync to disk and unmap. Pending blocks remain pending.
     pub fn idle_close(&mut self, _compress_level: u8) -> Result<()> {
+        #[cfg(test)]
+        if test_hooks::take_idle_close_failure() {
+            return Err(TmslError::Io(std::io::Error::other(
+                "injected idle close flush failure",
+            )));
+        }
         if let Some(ref mut m) = self.mmap {
             m.flush()?;
         }

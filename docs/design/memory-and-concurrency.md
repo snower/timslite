@@ -18,8 +18,8 @@ DataSet: Arc<DataSet>               (DataSet 内部 mutex 保护读写)
 不同 DataSet: 完全并行
 ```
 
-- 后台线程通过读锁遍历, 写锁获取后 double-check `last_used_at` 防止竞态
-- 前台写操作更新 `last_used_at` 可自动"唤醒"即将 idle-close 的数据集
+- 后台任务在 registry 读锁内快照 Dataset handle，释放该锁后在各 Dataset mutex 内检查段计时并关闭。
+- 前台使用映射和更新段计时也受同一把 Dataset mutex 保护；Dataset API 活动时间不参与关闭判断。
 
 ### FFI 句柄同步边界
 
