@@ -357,6 +357,14 @@ impl TimeIndex {
         &mut self,
         start_timestamp: i64,
     ) -> Result<Option<&mut IndexSegment>> {
+        self.try_open_index_segment_with_refresh(start_timestamp, true)
+    }
+
+    fn try_open_index_segment_with_refresh(
+        &mut self,
+        start_timestamp: i64,
+        refresh: bool,
+    ) -> Result<Option<&mut IndexSegment>> {
         #[cfg(test)]
         {
             self.cursor_lookups += 1;
@@ -381,6 +389,7 @@ impl TimeIndex {
             *index_data_size,
             &*dirty_sink,
             *index_continuous,
+            refresh,
         )?))
     }
 
@@ -395,9 +404,11 @@ impl TimeIndex {
         index_data_size: u32,
         dirty_sink: &Option<SegmentDirtySink>,
         index_continuous: bool,
+        refresh: bool,
     ) -> Result<&'a mut IndexSegment> {
         let start_timestamp = *entry.key();
         let entry = entry.into_mut();
+        let mut mapping_opened = false;
         if let IndexSegmentEntryState::Closed(meta) = entry {
             let path = meta.path.clone();
             let meta_start = meta.start_timestamp;
@@ -410,6 +421,7 @@ impl TimeIndex {
             )?;
             seg.set_dirty_sink(dirty_sink.clone());
             *entry = IndexSegmentEntryState::Open(seg);
+            mapping_opened = true;
         }
         let seg = match entry {
             IndexSegmentEntryState::Open(seg) => seg,
@@ -420,9 +432,20 @@ impl TimeIndex {
                 )))
             }
         };
-        seg.touch();
+        if seg.mmap.is_none() {
+            seg.ensure_open()?;
+            mapping_opened = true;
+        }
+        // Opening or remapping already initialized the access timestamp.
+        if refresh && !mapping_opened {
+            seg.touch();
+        }
         #[cfg(test)]
-        test_hooks::record_index_segment_access();
+        {
+            if refresh || mapping_opened {
+                test_hooks::record_index_segment_access();
+            }
+        }
         Ok(seg)
     }
 
@@ -1176,7 +1199,6 @@ impl TimeIndex {
         let growth_slots = (self.index_reserved_size / self.entry_stride as u64).max(16);
 
         let seg = self.open_index_segment(segment_start)?;
-        seg.ensure_open()?;
         let insert_index = seg.lower_bound_cs(entry.timestamp, false);
         let wrote_count_before = seg.wrote_count;
 
@@ -1695,7 +1717,6 @@ impl TimeIndex {
         let ic = self.index_continuous;
         for key in self.segment_keys_for_range(start_ts, end_ts) {
             let seg = self.open_index_segment(key)?;
-            seg.ensure_open()?;
             seg.for_each_entry_in_range(start_ts, end_ts, ic, &mut visit);
         }
         Ok(())
@@ -1749,7 +1770,6 @@ impl TimeIndex {
                     )))
                 }
             };
-            seg.ensure_open()?;
             let start_index = Self::lower_bound_cs_probed(seg, scan_start, ic);
 
             for entry_index in start_index..seg.wrote_count {
@@ -1829,7 +1849,6 @@ impl TimeIndex {
                     )))
                 }
             };
-            seg.ensure_open()?;
             let start_index = Self::lower_bound_cs_probed(seg, scan_start, ic);
 
             for entry_index in start_index..seg.wrote_count {
@@ -1888,7 +1907,6 @@ impl TimeIndex {
                     )))
                 }
             };
-            seg.ensure_open()?;
             let start_index = Self::lower_bound_cs_probed(seg, scan_start, ic);
 
             for entry_index in start_index..seg.wrote_count {
@@ -1939,7 +1957,9 @@ impl TimeIndex {
             }
 
             let position = cursor.take();
-            let seg = match self.try_open_index_segment(segment_start_timestamp)? {
+            let seg = match self
+                .try_open_index_segment_with_refresh(segment_start_timestamp, position.is_none())?
+            {
                 Some(seg) => seg,
                 None if position.is_some() => {
                     key = if ic {
@@ -1956,7 +1976,6 @@ impl TimeIndex {
                     )));
                 }
             };
-            seg.ensure_open()?;
 
             if !ic
                 && position
@@ -2039,7 +2058,9 @@ impl TimeIndex {
 
         while let Some(segment_start_timestamp) = key {
             let position = cursor.take();
-            let seg = match self.try_open_index_segment(segment_start_timestamp)? {
+            let seg = match self
+                .try_open_index_segment_with_refresh(segment_start_timestamp, position.is_none())?
+            {
                 Some(seg) => seg,
                 None if position.is_some() => {
                     key = if ic {
@@ -2056,7 +2077,6 @@ impl TimeIndex {
                     )));
                 }
             };
-            seg.ensure_open()?;
 
             if !ic
                 && position
@@ -2154,7 +2174,9 @@ impl TimeIndex {
             }
 
             let position = cursor.take();
-            let seg = match self.try_open_index_segment(segment_start_timestamp)? {
+            let seg = match self
+                .try_open_index_segment_with_refresh(segment_start_timestamp, position.is_none())?
+            {
                 Some(seg) => seg,
                 None if position.is_some() => {
                     let last = position.as_ref().map_or(0, |p| p.timestamp);
@@ -2172,7 +2194,6 @@ impl TimeIndex {
                     )));
                 }
             };
-            seg.ensure_open()?;
 
             if !ic
                 && position
@@ -2278,7 +2299,9 @@ impl TimeIndex {
 
         while let Some(segment_start_timestamp) = key {
             let position = cursor.take();
-            let seg = match self.try_open_index_segment(segment_start_timestamp)? {
+            let seg = match self
+                .try_open_index_segment_with_refresh(segment_start_timestamp, position.is_none())?
+            {
                 Some(seg) => seg,
                 None if position.is_some() => {
                     let last = position.as_ref().map_or(0, |p| p.timestamp);
@@ -2299,7 +2322,6 @@ impl TimeIndex {
                     )));
                 }
             };
-            seg.ensure_open()?;
 
             if !ic
                 && position
@@ -6551,6 +6573,250 @@ mod tests {
         Instant::now()
             .checked_sub(Duration::from_secs(120))
             .unwrap()
+    }
+
+    fn set_all_index_segments_accessed_at(idx: &mut TimeIndex, at: Instant) {
+        for seg in idx.open_index_segments_mut() {
+            seg.set_last_accessed_at(at);
+        }
+    }
+
+    fn set_index_segment_accessed_at(idx: &mut TimeIndex, start_timestamp: i64, at: Instant) {
+        match idx.index_segments.get_mut(&start_timestamp).unwrap() {
+            IndexSegmentEntryState::Open(seg) => seg.set_last_accessed_at(at),
+            IndexSegmentEntryState::Closed(_) => panic!("segment {start_timestamp} must be open"),
+        }
+    }
+
+    fn index_segment_accessed_at(idx: &TimeIndex, start_timestamp: i64) -> Instant {
+        match idx.index_segments.get(&start_timestamp).unwrap() {
+            IndexSegmentEntryState::Open(seg) => seg.last_accessed_at(),
+            IndexSegmentEntryState::Closed(_) => panic!("segment {start_timestamp} must be open"),
+        }
+    }
+
+    fn lazy_cursor_step(
+        idx: &mut TimeIndex,
+        forward: bool,
+        filtered: bool,
+        filter: &CompiledIndexFilter,
+        start_ts: &mut i64,
+        end_ts: &mut i64,
+        cursor: &mut Option<IndexEntryPosition>,
+    ) -> Option<(IndexEntryPosition, IndexEntry)> {
+        let next = if forward {
+            if filtered {
+                idx.next_filtered_query_entry_at_or_after(*start_ts, *end_ts, *cursor, filter)
+            } else {
+                idx.next_query_entry_at_or_after(*start_ts, *end_ts, *cursor)
+            }
+        } else if filtered {
+            idx.next_filtered_query_entry_at_or_before(*start_ts, *end_ts, *cursor, filter)
+        } else {
+            idx.next_query_entry_at_or_before(*start_ts, *end_ts, *cursor)
+        };
+        let (position, entry) = next.unwrap()?;
+        *cursor = Some(position);
+        if forward {
+            *start_ts = entry.timestamp.checked_add(1).unwrap();
+        } else {
+            *end_ts = entry.timestamp.checked_sub(1).unwrap();
+        }
+        Some((position, entry))
+    }
+
+    #[test]
+    fn test_lazy_cursor_refreshes_only_on_selection_or_reopen() {
+        for forward in [true, false] {
+            for filtered in [true, false] {
+                let name = format!("lazy_cursor_refresh_forward_{forward}_filtered_{filtered}");
+                let sub = fresh_subdir(&name);
+                let size = index_data_segment_capacity_size(3, 1);
+                let mut idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
+                for ts in [100, 101, 102, 200, 201, 202] {
+                    add_u8_index_data_entry(&mut idx, ts, 1);
+                }
+                assert_eq!(idx.index_segments.len(), 2);
+                let filter = compiled_u8_eq(1);
+                let stale = stale_segment_instant();
+                set_all_index_segments_accessed_at(&mut idx, stale);
+
+                let mut cursor = None;
+                let mut start_ts = 100;
+                let mut end_ts = 300;
+                let mut seen = Vec::new();
+                let (selected_segment, other_segment) =
+                    if forward { (100, 200) } else { (200, 100) };
+
+                // Initial real selection refreshes the selected segment only.
+                let (position, entry) = lazy_cursor_step(
+                    &mut idx,
+                    forward,
+                    filtered,
+                    &filter,
+                    &mut start_ts,
+                    &mut end_ts,
+                    &mut cursor,
+                )
+                .unwrap();
+                seen.push(entry.timestamp);
+                assert_eq!(position.segment_start_timestamp, selected_segment);
+                assert_eq!(entry.timestamp, if forward { 100 } else { 202 });
+                assert!(index_segment_accessed_at(&idx, selected_segment) > stale);
+                assert_eq!(index_segment_accessed_at(&idx, other_segment), stale);
+
+                // Reusing the same open cursor segment does not refresh its time.
+                set_index_segment_accessed_at(&mut idx, selected_segment, stale);
+                let (position, entry) = lazy_cursor_step(
+                    &mut idx,
+                    forward,
+                    filtered,
+                    &filter,
+                    &mut start_ts,
+                    &mut end_ts,
+                    &mut cursor,
+                )
+                .unwrap();
+                seen.push(entry.timestamp);
+                assert_eq!(position.segment_start_timestamp, selected_segment);
+                assert_eq!(entry.timestamp, if forward { 101 } else { 201 });
+                assert_eq!(
+                    index_segment_accessed_at(&idx, selected_segment),
+                    stale,
+                    "forward={forward} filtered={filtered} same-segment advance must not refresh"
+                );
+
+                let (_, entry) = lazy_cursor_step(
+                    &mut idx,
+                    forward,
+                    filtered,
+                    &filter,
+                    &mut start_ts,
+                    &mut end_ts,
+                    &mut cursor,
+                )
+                .unwrap();
+                seen.push(entry.timestamp);
+                assert_eq!(entry.timestamp, if forward { 102 } else { 200 });
+                assert_eq!(index_segment_accessed_at(&idx, selected_segment), stale);
+
+                // Crossing refreshes the newly selected segment, not the old one.
+                let (position, entry) = lazy_cursor_step(
+                    &mut idx,
+                    forward,
+                    filtered,
+                    &filter,
+                    &mut start_ts,
+                    &mut end_ts,
+                    &mut cursor,
+                )
+                .unwrap();
+                seen.push(entry.timestamp);
+                assert_eq!(position.segment_start_timestamp, other_segment);
+                assert_eq!(entry.timestamp, if forward { 200 } else { 102 });
+                assert!(index_segment_accessed_at(&idx, other_segment) > stale);
+                assert_eq!(index_segment_accessed_at(&idx, selected_segment), stale);
+
+                // Expire the crossed segment; the same cursor must reopen it and
+                // continue the sequence without loss or duplication.
+                set_index_segment_accessed_at(&mut idx, other_segment, stale);
+                idx.idle_close_expired(Instant::now(), Duration::from_secs(30), true)
+                    .unwrap();
+                assert!(matches!(
+                    idx.index_segments.get(&other_segment),
+                    Some(IndexSegmentEntryState::Closed(_))
+                ));
+
+                let (position, entry) = lazy_cursor_step(
+                    &mut idx,
+                    forward,
+                    filtered,
+                    &filter,
+                    &mut start_ts,
+                    &mut end_ts,
+                    &mut cursor,
+                )
+                .unwrap();
+                seen.push(entry.timestamp);
+                assert_eq!(position.segment_start_timestamp, other_segment);
+                assert_eq!(entry.timestamp, if forward { 201 } else { 101 });
+                assert!(index_segment_accessed_at(&idx, other_segment) > stale);
+
+                while let Some((_, entry)) = lazy_cursor_step(
+                    &mut idx,
+                    forward,
+                    filtered,
+                    &filter,
+                    &mut start_ts,
+                    &mut end_ts,
+                    &mut cursor,
+                ) {
+                    seen.push(entry.timestamp);
+                }
+
+                let mut expected = vec![100, 101, 102, 200, 201, 202];
+                if !forward {
+                    expected.reverse();
+                }
+                assert_eq!(
+                    seen, expected,
+                    "forward={forward} filtered={filtered} cursor sequence changed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_lazy_cursor_missing_segment_reseek_refreshes_selection() {
+        for forward in [true, false] {
+            for filtered in [true, false] {
+                let name = format!("lazy_cursor_reseek_forward_{forward}_filtered_{filtered}");
+                let sub = fresh_subdir(&name);
+                let size = index_data_segment_capacity_size(2, 1);
+                let mut idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
+                for ts in [100, 101, 200, 201] {
+                    add_u8_index_data_entry(&mut idx, ts, 1);
+                }
+                assert_eq!(idx.index_segments.len(), 2);
+                let filter = compiled_u8_eq(1);
+                let stale = stale_segment_instant();
+                set_all_index_segments_accessed_at(&mut idx, stale);
+
+                let mut cursor = None;
+                let mut start_ts = 100;
+                let mut end_ts = 300;
+                let (position, _) = lazy_cursor_step(
+                    &mut idx,
+                    forward,
+                    filtered,
+                    &filter,
+                    &mut start_ts,
+                    &mut end_ts,
+                    &mut cursor,
+                )
+                .unwrap();
+                let missing_segment = position.segment_start_timestamp;
+                let reseek_segment = if forward { 200 } else { 100 };
+                idx.index_segments.remove(&missing_segment);
+
+                let (position, entry) = lazy_cursor_step(
+                    &mut idx,
+                    forward,
+                    filtered,
+                    &filter,
+                    &mut start_ts,
+                    &mut end_ts,
+                    &mut cursor,
+                )
+                .unwrap();
+                assert_eq!(position.segment_start_timestamp, reseek_segment);
+                assert_eq!(entry.timestamp, if forward { 200 } else { 101 });
+                assert!(
+                    index_segment_accessed_at(&idx, reseek_segment) > stale,
+                    "forward={forward} filtered={filtered} reseek must refresh the selected segment"
+                );
+            }
+        }
     }
 
     #[test]

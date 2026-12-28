@@ -214,7 +214,7 @@ impl IndexSegment {
 
 该注册表天然按 `start_timestamp` 升序维护。load-existing、新建 segment、lazy-open、idle-close、remove pure filler segment 与 retention reclaim 都只更新同一个 map 中的 entry 状态或删除 key。写入路径可以通过 `BTreeMap::last_key_value()` 获取最新段, 不再维护 open/closed 两个列表。
 
-后台只关闭已达到空闲超时的打开段，显式关闭仍可关闭全部段。前台定位或扫描实际使用的映射会刷新该段的内存计时；访问时间不写入关闭段的元数据或磁盘。
+后台只关闭已达到空闲超时的打开段，显式关闭仍可关闭全部段。常规前台定位和批量扫描在访问段时刷新计时；惰性游标只在选段或重开时刷新，同段推进不取时。访问时间不写入关闭段的元数据或磁盘。
 
 单点查找/更新/删除的 segment 定位规则:
 
