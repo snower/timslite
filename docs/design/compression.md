@@ -38,6 +38,9 @@
 
 ### 16.3 Block 级延迟压缩
 
+- 普通 dataset 的 Zstd 单记录块将记录头、payload 和 padding 分段送入同一个带 checksum 的 frame，不拼接完整 raw 暂存；Deflate 保留连续输入。
+- 普通 dataset 压缩冷读先按块类型校验 `uncompressed_size`，Zstd 使用该值作为输出缓冲的初始容量提示。仍保留输出上限、window 限制、checksum 和块级精确长度校验。
+
 - Block 级压缩, 不是 record 级。
 - 延迟压缩: pending 时保持 raw, 仅在 pending overflow 或 exclusive/single-record block 创建时压缩。
 - **强制压缩**: 一旦 block 从 pending 转为 sealed, 必须用 selected algorithm 写入 compressed payload, 并同时设置 `SEALED | COMPRESSED`。不再根据压缩后是否缩小决定保留 raw。

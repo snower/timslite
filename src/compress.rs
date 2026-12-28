@@ -21,14 +21,22 @@ pub fn deflate_decompress(data: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub fn zstd_compress(data: &[u8], level: u8) -> Result<Vec<u8>> {
+    zstd_compress_parts(&[data], level)
+}
+
+/// Compress ordered byte parts into one zstd frame with the shared encoder
+/// settings (including content checksum).
+pub(crate) fn zstd_compress_parts(parts: &[&[u8]], level: u8) -> Result<Vec<u8>> {
     let mut encoder = zstd::stream::Encoder::new(Vec::new(), i32::from(level.min(22)))
         .map_err(|e| TmslError::CompressionError(format!("zstd encode error: {e}")))?;
     encoder
         .include_checksum(true)
         .map_err(|e| TmslError::CompressionError(format!("zstd checksum config error: {e}")))?;
-    encoder
-        .write_all(data)
-        .map_err(|e| TmslError::CompressionError(format!("zstd encode error: {e}")))?;
+    for part in parts {
+        encoder
+            .write_all(part)
+            .map_err(|e| TmslError::CompressionError(format!("zstd encode error: {e}")))?;
+    }
     encoder
         .finish()
         .map_err(|e| TmslError::CompressionError(format!("zstd encode error: {e}")))
@@ -80,6 +88,27 @@ pub(crate) fn decompress_bounded(
     compress_type: u8,
     max_output: usize,
 ) -> Result<Vec<u8>> {
+    decompress_bounded_impl(data, compress_type, max_output, None)
+}
+
+/// Dataset cold-read entry: `expected_len` is the block's already validated
+/// `uncompressed_size`, used as the zstd output cap and initial capacity hint.
+/// Output above `expected_len` is rejected; shorter output is returned for the
+/// dataset's exact-length check.
+pub(crate) fn decompress_block_bounded(
+    data: &[u8],
+    compress_type: u8,
+    expected_len: usize,
+) -> Result<Vec<u8>> {
+    decompress_bounded_impl(data, compress_type, expected_len, Some(expected_len))
+}
+
+fn decompress_bounded_impl(
+    data: &[u8],
+    compress_type: u8,
+    max_output: usize,
+    capacity_hint: Option<usize>,
+) -> Result<Vec<u8>> {
     match compress_type {
         COMPRESS_TYPE_ZSTD => {
             let mut decoder = zstd::stream::read::Decoder::new(data)
@@ -87,6 +116,41 @@ pub(crate) fn decompress_bounded(
             decoder
                 .window_log_max(zstd_window_log_for_output(max_output))
                 .map_err(|e| TmslError::DecompressionError(format!("zstd window error: {e}")))?;
+
+            if let Some(expected_len) = capacity_hint {
+                let mut out = Vec::with_capacity(expected_len.min(max_output));
+                (&mut decoder)
+                    .take(max_output as u64)
+                    .read_to_end(&mut out)
+                    .map_err(|e| {
+                        TmslError::DecompressionError(format!("zstd decode error: {e}"))
+                    })?;
+                if out.len() == max_output {
+                    // `Take` stops at the cap before the decoder reaches frame
+                    // EOF. Probe one byte so exact-length output still verifies
+                    // the checksum, or extra output is rejected, without growing
+                    // the preallocated output buffer.
+                    let mut probe = [0u8; 1];
+                    loop {
+                        match decoder.read(&mut probe) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                return Err(TmslError::DecompressionError(format!(
+                                    "zstd output exceeds limit {max_output}"
+                                )));
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => {
+                                return Err(TmslError::DecompressionError(format!(
+                                    "zstd decode error: {e}"
+                                )));
+                            }
+                        }
+                    }
+                }
+                return Ok(out);
+            }
+
             let limit = (max_output as u64).saturating_add(1);
             let mut out = Vec::new();
             decoder
@@ -401,5 +465,120 @@ mod tests {
     fn test_compress_type_constants() {
         assert_eq!(COMPRESS_TYPE_ZSTD, 0);
         assert_eq!(COMPRESS_TYPE_DEFLATE, 1);
+    }
+
+    #[test]
+    fn test_zstd_compress_parts_preserves_order_padding_and_checksum() {
+        let header = [0x0Cu8, 0, 0, 0, 0x39, 0x30, 0, 0, 0, 0, 0, 0];
+        let payload = b"multipart zstd payload ".repeat(64);
+
+        for padding_len in 0..=3 {
+            let padding = vec![0u8; padding_len];
+            let compressed =
+                zstd_compress_parts(&[&header, payload.as_slice(), padding.as_slice()], 6).unwrap();
+
+            assert!(
+                compressed.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]),
+                "multipart output must be a zstd frame"
+            );
+            assert_ne!(
+                compressed[4] & 0x04,
+                0,
+                "shared zstd encoder path must enable content checksum"
+            );
+
+            let mut expected = Vec::new();
+            expected.extend_from_slice(&header);
+            expected.extend_from_slice(&payload);
+            expected.extend_from_slice(&padding);
+            assert_eq!(zstd_decompress(&compressed).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn test_decompress_block_bounded_hints_exact_capacity_and_checks_checksum_eof() {
+        let original = vec![0x5Au8; 4096];
+        let compressed = zstd_compress(&original, 6).unwrap();
+        let decoded =
+            decompress_block_bounded(&compressed, COMPRESS_TYPE_ZSTD, original.len()).unwrap();
+        assert_eq!(decoded, original);
+        assert!(
+            decoded.capacity() <= original.len(),
+            "exact-length frame must not reserve past validated length: capacity {} expected {}",
+            decoded.capacity(),
+            original.len()
+        );
+
+        let mut corrupted = compressed;
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0xFF;
+        let err = decompress_block_bounded(&corrupted, COMPRESS_TYPE_ZSTD, original.len())
+            .expect_err("exact-length frame must still validate checksum at EOF");
+        assert!(
+            matches!(err, TmslError::DecompressionError(_)),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_decompress_block_bounded_rejects_output_over_expected_len() {
+        let original = vec![0x5Au8; 4096];
+        for (name, compress_type, compressed) in [
+            (
+                "zstd",
+                COMPRESS_TYPE_ZSTD,
+                zstd_compress(&original, 6).unwrap(),
+            ),
+            (
+                "deflate",
+                COMPRESS_TYPE_DEFLATE,
+                deflate_compress(&original, 6).unwrap(),
+            ),
+        ] {
+            let err = decompress_block_bounded(&compressed, compress_type, original.len() - 1)
+                .expect_err("output above expected length must fail");
+            assert!(
+                matches!(err, TmslError::DecompressionError(_)),
+                "{name}: got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_decompress_bounded_rejects_bad_zstd_checksum() {
+        let original = vec![0x5Au8; 4096];
+        let mut compressed = zstd_compress(&original, 6).unwrap();
+        let last = compressed.len() - 1;
+        compressed[last] ^= 0xFF;
+
+        for (name, result) in [
+            (
+                "generic",
+                decompress_bounded(&compressed, COMPRESS_TYPE_ZSTD, original.len()),
+            ),
+            (
+                "block",
+                decompress_block_bounded(&compressed, COMPRESS_TYPE_ZSTD, original.len()),
+            ),
+        ] {
+            let err = result.expect_err("corrupted zstd checksum must fail");
+            assert!(
+                matches!(err, TmslError::DecompressionError(_)),
+                "{name}: got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_decompress_bounded_generic_does_not_preallocate_wide_limit() {
+        let original = b"small frame";
+        let compressed = zstd_compress(original, 6).unwrap();
+        let decoded = decompress_bounded(&compressed, COMPRESS_TYPE_ZSTD, 4 * 1024 * 1024).unwrap();
+        assert_eq!(decoded, original);
+        assert!(
+            decoded.capacity() < 1024,
+            "generic bounded decode must not allocate max_output eagerly: capacity {}",
+            decoded.capacity()
+        );
     }
 }

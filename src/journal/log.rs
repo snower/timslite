@@ -155,7 +155,7 @@ impl JournalLog {
         let Some((_, segment)) = self.segments.range_mut(..=sequence).next_back() else {
             return Ok(None);
         };
-        if sequence >= segment.base_sequence + segment.record_count() as i64 {
+        if sequence >= segment.checked_end_sequence()? {
             return Ok(None);
         }
         segment
@@ -164,17 +164,34 @@ impl JournalLog {
     }
 
     pub(crate) fn query(&mut self, start: i64, end: i64) -> Result<Vec<(i64, Vec<u8>)>> {
-        if start > end {
-            return Ok(Vec::new());
-        }
         let mut rows = Vec::new();
-        let mut sequence = start.max(1);
+        if start > end || self.next_sequence <= 1 {
+            return Ok(rows);
+        }
+        let first = start.max(1);
         let last = end.min(self.next_sequence - 1);
-        while sequence <= last {
-            if let Some(row) = self.read(sequence)? {
-                rows.push(row);
+        if first > last {
+            return Ok(rows);
+        }
+        let start_base = if let Some((base, _)) = self.segments.range(..=first).next_back() {
+            *base
+        } else if let Some((base, _)) = self.segments.range(first..=last).next() {
+            *base
+        } else {
+            return Ok(rows);
+        };
+        let mut segments = self.segments.range_mut(start_base..=last).peekable();
+        while let Some((&base, segment)) = segments.next() {
+            let next_base = segments.peek().map(|(next_base, _)| **next_base);
+            let end_sequence = segment.checked_end_sequence()?;
+            let segment_start = base.max(first);
+            let mut segment_end = (end_sequence - 1).min(last);
+            if let Some(next_base) = next_base {
+                segment_end = segment_end.min(next_base.saturating_sub(1));
             }
-            sequence += 1;
+            if segment_start <= segment_end {
+                segment.query_into(segment_start, segment_end, &mut rows)?;
+            }
         }
         Ok(rows)
     }
@@ -361,6 +378,195 @@ mod tests {
         let results = log.query(0, 3).unwrap();
         assert_eq!(results.len(), 3);
         assert_eq!(results[0].0, 1);
+    }
+
+    #[test]
+    fn journal_log_query_range_matches_point_reads_across_segments() {
+        let dir = temp_dir("query_cross_segments");
+        let mut log = JournalLog::open_or_create(dir.clone(), &small_config()).unwrap();
+        let payload = vec![7u8; 180];
+
+        for expected in 1..=6 {
+            assert_eq!(log.append(&payload).unwrap(), expected);
+        }
+        assert!(std::fs::read_dir(dir.join("data")).unwrap().count() > 1);
+
+        let rows = log.query(2, 5).unwrap();
+        let mut expected = Vec::new();
+        for sequence in 2..=5 {
+            expected.push(log.read(sequence).unwrap().unwrap());
+        }
+        assert_eq!(rows, expected);
+        assert_eq!(log.query(0, i64::MAX).unwrap().len(), 6);
+        assert!(log.query(7, 10).unwrap().is_empty());
+        assert!(log.query(-5, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn journal_log_query_decompresses_hit_block_once() {
+        let dir = temp_dir("query_decode_once");
+        let config = StoreConfig {
+            data_segment_size: 4 * 1024 * 1024,
+            initial_data_segment_size: 4 * 1024 * 1024,
+            ..StoreConfig::default()
+        };
+        let mut log = JournalLog::open_or_create(dir, &config).unwrap();
+        let payload = vec![0xAB; 2000];
+
+        for expected in 1..=130 {
+            assert_eq!(log.append(&payload).unwrap(), expected);
+        }
+        assert_eq!(log.append(&payload).unwrap(), 131);
+
+        crate::journal::segment::reset_compressed_block_decode_count();
+        let rows = log.query(1, 130).unwrap();
+        assert_eq!(rows.len(), 130);
+        assert_eq!(rows[0].0, 1);
+        assert_eq!(rows[129].0, 130);
+        assert_eq!(crate::journal::segment::compressed_block_decode_count(), 1);
+
+        crate::journal::segment::reset_compressed_block_decode_count();
+        let rows = log.query(131, 131).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, 131);
+        assert_eq!(crate::journal::segment::compressed_block_decode_count(), 0);
+
+        crate::journal::segment::reset_compressed_block_decode_count();
+        let rows = log.query(1, 131).unwrap();
+        assert_eq!(rows.len(), 131);
+        assert_eq!(crate::journal::segment::compressed_block_decode_count(), 1);
+    }
+
+    #[test]
+    fn journal_log_query_skips_segment_gaps_and_prefers_newer_base() {
+        let dir = temp_dir("query_overlap_gap");
+        let config = StoreConfig {
+            data_segment_size: 1024 * 1024,
+            initial_data_segment_size: 4096,
+            ..StoreConfig::default()
+        };
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let max_size = config.data_segment_size;
+        let initial = config.initial_data_segment_size;
+        let compress_type = config.compress_type;
+
+        {
+            let path = data_dir.join(format!("{:020}", 1));
+            let mut segment = JournalSegment::create(
+                &path,
+                1,
+                initial,
+                max_size,
+                config.compress_level,
+                compress_type,
+            )
+            .unwrap();
+            for sequence in 1..=5 {
+                segment
+                    .append_record(sequence, format!("old{sequence}").as_bytes())
+                    .unwrap();
+            }
+            segment.sync().unwrap();
+        }
+        {
+            let path = data_dir.join(format!("{:020}", 3));
+            let mut segment = JournalSegment::create(
+                &path,
+                3,
+                initial,
+                max_size,
+                config.compress_level,
+                compress_type,
+            )
+            .unwrap();
+            segment.append_record(3, b"new3").unwrap();
+            segment.sync().unwrap();
+        }
+        {
+            let path = data_dir.join(format!("{:020}", 7));
+            let mut segment = JournalSegment::create(
+                &path,
+                7,
+                initial,
+                max_size,
+                config.compress_level,
+                compress_type,
+            )
+            .unwrap();
+            segment.append_record(7, b"gap7").unwrap();
+            segment.sync().unwrap();
+        }
+
+        let mut log = JournalLog::open_or_create(dir, &config).unwrap();
+        assert_eq!(log.next_sequence(), 8);
+
+        let rows = log.query(1, 7).unwrap();
+        let sequences: Vec<i64> = rows.iter().map(|(sequence, _)| *sequence).collect();
+        assert_eq!(sequences, vec![1, 2, 3, 7]);
+        assert_eq!(rows[0].1, b"old1");
+        assert_eq!(rows[1].1, b"old2");
+        assert_eq!(rows[2].1, b"new3");
+        assert_eq!(rows[3].1, b"gap7");
+        for sequence in 1..=7 {
+            let expected = rows
+                .iter()
+                .find(|(row_sequence, _)| *row_sequence == sequence)
+                .cloned();
+            assert_eq!(log.read(sequence).unwrap(), expected);
+        }
+    }
+
+    fn incompressible_bytes(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            out.push(state as u8);
+        }
+        out
+    }
+
+    #[test]
+    fn journal_log_rolls_over_when_seal_exceeds_segment_without_losing_pending() {
+        let dir = temp_dir("seal_rollover");
+        let payloads = [
+            incompressible_bytes(130_000, 0x1234_5678_9abc_def0),
+            incompressible_bytes(130_000, 0x0fed_cba9_8765_4321),
+            incompressible_bytes(130_000, 0x1111_2222_3333_4444),
+        ];
+        let record_size = 12 + payloads[0].len() as u64;
+        // 108-byte journal header + 16-byte block header + two raw records.
+        let segment_size = 108 + 16 + 2 * record_size;
+        let config = StoreConfig {
+            data_segment_size: segment_size,
+            initial_data_segment_size: 512,
+            ..StoreConfig::default()
+        };
+        let mut log = JournalLog::open_or_create(dir.clone(), &config).unwrap();
+        assert_eq!(log.append(&payloads[0]).unwrap(), 1);
+        assert_eq!(log.append(&payloads[1]).unwrap(), 2);
+        assert_eq!(log.append(&payloads[2]).unwrap(), 3);
+
+        let rows = log.query(1, 3).unwrap();
+        assert_eq!(rows.len(), 3);
+        for (index, (sequence, data)) in rows.iter().enumerate() {
+            assert_eq!(*sequence, index as i64 + 1);
+            assert_eq!(data, &payloads[index]);
+        }
+
+        drop(log);
+        let mut reopened = JournalLog::open_or_create(dir, &config).unwrap();
+        assert_eq!(reopened.latest_sequence(), Some(3));
+        assert_eq!(reopened.next_sequence(), 4);
+        let rows = reopened.query(1, 3).unwrap();
+        assert_eq!(rows.len(), 3);
+        for (index, (sequence, data)) in rows.iter().enumerate() {
+            assert_eq!(*sequence, index as i64 + 1);
+            assert_eq!(data, &payloads[index]);
+        }
     }
 
     #[test]

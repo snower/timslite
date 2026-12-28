@@ -17,7 +17,10 @@ use crate::block::{
     BlockHeader, BLOCK_FLAG_COMPRESSED, BLOCK_FLAG_SEALED, BLOCK_FLAG_SINGLE_RECORD,
 };
 use crate::cache::{BlockCache, CacheKey, HotBlockCache, ScanBlockCache};
-use crate::compress::{compress, decompress_bounded, validate_compress_type, COMPRESS_TYPE_ZSTD};
+use crate::compress::{
+    compress, decompress_block_bounded, validate_compress_type, zstd_compress_parts,
+    COMPRESS_TYPE_ZSTD,
+};
 use crate::error::{Result, TmslError};
 use crate::header::{
     clear_pending_from_mmap, write_data_core_state_to_mmap,
@@ -877,18 +880,30 @@ impl DataSegment {
         let rec_size = checked_record_size(data.len())?;
         let rec_span = record_stored_span(data.len())?;
 
-        // Build record payload: [data_len:4][ts:8][data][zero padding]
-        let mut raw = Vec::with_capacity(rec_span);
-        raw.extend_from_slice(
-            &u32::try_from(data.len())
-                .map_err(|_| TmslError::InvalidData("record data_len exceeds u32".into()))?
-                .to_le_bytes(),
-        );
-        raw.extend_from_slice(&timestamp.to_le_bytes());
-        raw.extend_from_slice(data);
-        raw.resize(rec_span, 0);
+        let data_len = u32::try_from(data.len())
+            .map_err(|_| TmslError::InvalidData("record data_len exceeds u32".into()))?;
+        let padding_len = rec_span - rec_size;
 
-        let payload = compress(&raw, compress_level, self.compress_type)?;
+        // Record payload: [data_len:4][ts:8][data][zero padding]
+        let payload = if self.compress_type == COMPRESS_TYPE_ZSTD {
+            let mut header = [0u8; RECORD_HEADER_SIZE];
+            header[..4].copy_from_slice(&data_len.to_le_bytes());
+            header[4..].copy_from_slice(&timestamp.to_le_bytes());
+            const ZERO_PADDING: [u8; 3] = [0; 3];
+            zstd_compress_parts(
+                &[&header, data, &ZERO_PADDING[..padding_len]],
+                compress_level,
+            )?
+        } else {
+            validate_compress_type(self.compress_type)?;
+            // Deflate keeps a contiguous input.
+            let mut raw = Vec::with_capacity(rec_span);
+            raw.extend_from_slice(&data_len.to_le_bytes());
+            raw.extend_from_slice(&timestamp.to_le_bytes());
+            raw.extend_from_slice(data);
+            raw.resize(rec_span, 0);
+            compress(&raw, compress_level, self.compress_type)?
+        };
         let payload_len = u32::try_from(payload.len())
             .map_err(|_| TmslError::InvalidData("compressed block exceeds u32".into()))?;
         #[cfg(test)]
@@ -1416,7 +1431,7 @@ fn decode_block_payload<'a>(block: &BlockPayload<'a>, compress_type: u8) -> Resu
     if block.header.is_compressed() {
         #[cfg(test)]
         test_hooks::record_decompression();
-        let data = decompress_bounded(
+        let data = decompress_block_bounded(
             block.payload,
             compress_type,
             block.header.uncompressed_size as usize,
@@ -1849,6 +1864,7 @@ impl DataSegment {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compress::{deflate_decompress, zstd_decompress, COMPRESS_TYPE_DEFLATE};
     use crate::header::{DataFileMetadata, DATA_HEADER_SIZE};
     use crate::util::{read_u16_from_mmap, read_u32_from_mmap};
     use std::fs;
@@ -3330,6 +3346,184 @@ mod tests {
             matches!(err, TmslError::Io(ref e) if e.kind() == std::io::ErrorKind::NotFound),
             "got {err:?}"
         );
+    }
+
+    #[test]
+    fn test_single_record_zstd_payload_preserves_padding_and_checksum() {
+        let (mut seg, _path) = make_segment("single_record_zstd_padding");
+        // 12 + 262_133 = 262_145 -> stored span 262_148 with 3 zero padding bytes.
+        let data = vec![0x5Au8; crate::block::BLOCK_MAX_SIZE as usize - 12 + 1];
+        let (off, ib) = seg.append_record(4_200, &data, 6).unwrap();
+        assert_eq!(ib, 0);
+        assert_eq!(
+            block_flags(&seg, off),
+            BLOCK_FLAG_SEALED | BLOCK_FLAG_COMPRESSED | BLOCK_FLAG_SINGLE_RECORD
+        );
+
+        let rec_span = record_stored_span(data.len()).unwrap();
+        let hdr_pos = (seg.header_size + off) as usize;
+        let mmap = seg.mmap.as_ref().unwrap();
+        let hdr = BlockHeader::read_from(mmap, hdr_pos);
+        assert_eq!(hdr.uncompressed_size as usize, rec_span);
+        let payload_start = hdr_pos + crate::block::BLOCK_HEADER_SIZE as usize;
+        let payload = &mmap[payload_start..payload_start + hdr.payload_size as usize];
+        assert_ne!(
+            payload[4] & 0x04,
+            0,
+            "written zstd frame must include checksum flag"
+        );
+
+        let decoded = zstd_decompress(payload).unwrap();
+        let mut expected = Vec::with_capacity(rec_span);
+        expected.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        expected.extend_from_slice(&4_200i64.to_le_bytes());
+        expected.extend_from_slice(&data);
+        expected.resize(rec_span, 0);
+        assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn test_single_record_deflate_block_roundtrip_and_padding() {
+        let dir = temp_dir();
+        let path = dir.join("single_record_deflate_padding");
+        let _ = fs::remove_file(&path);
+        let mut seg = DataSegment::create_with_compression(
+            &path,
+            0,
+            2 * 1024 * 1024,
+            2 * 1024 * 1024,
+            6,
+            COMPRESS_TYPE_DEFLATE,
+        )
+        .unwrap();
+        // 12 + 300_001 = 300_013 -> stored span 300_016 with 3 zero padding bytes.
+        let data = vec![0xCDu8; 300_001];
+        let (off, ib) = seg.append_record(4_201, &data, 6).unwrap();
+        assert_eq!(ib, 0);
+        assert_eq!(
+            block_flags(&seg, off),
+            BLOCK_FLAG_SEALED | BLOCK_FLAG_COMPRESSED | BLOCK_FLAG_SINGLE_RECORD
+        );
+
+        let rec_span = record_stored_span(data.len()).unwrap();
+        let hdr_pos = (seg.header_size + off) as usize;
+        let mmap = seg.mmap.as_ref().unwrap();
+        let hdr = BlockHeader::read_from(mmap, hdr_pos);
+        assert_eq!(hdr.uncompressed_size as usize, rec_span);
+        let payload_start = hdr_pos + crate::block::BLOCK_HEADER_SIZE as usize;
+        let payload = &mmap[payload_start..payload_start + hdr.payload_size as usize];
+        let decoded = deflate_decompress(payload).unwrap();
+        let mut expected = Vec::with_capacity(rec_span);
+        expected.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        expected.extend_from_slice(&4_201i64.to_le_bytes());
+        expected.extend_from_slice(&data);
+        expected.resize(rec_span, 0);
+        assert_eq!(decoded, expected);
+
+        let idx = entry(4_201, off, ib);
+        assert_eq!(seg.read_at_index(1, &idx, None).unwrap(), (4_201, data));
+    }
+
+    #[test]
+    fn test_oversized_append_expanding_deflate_reuses_one_compression() {
+        let dir = temp_dir();
+        let path = dir.join("oversized_expand_deflate");
+        let _ = fs::remove_file(&path);
+        let initial_size = DATA_HEADER_SIZE + 256;
+        let max_size = 8 * 1024 * 1024;
+        let mut seg = DataSegment::create_with_compression(
+            &path,
+            0,
+            initial_size,
+            max_size,
+            6,
+            COMPRESS_TYPE_DEFLATE,
+        )
+        .unwrap();
+        let data = incompressible_bytes(300 * 1024);
+
+        let (off, ib) = seg.append_record_expanding(4_202, &data, 6).unwrap();
+        assert_eq!(ib, 0);
+        assert!(
+            seg.file_size > initial_size,
+            "deflate exclusive block must grow the segment"
+        );
+        assert_eq!(
+            single_record_compressions(&seg),
+            1,
+            "prepared deflate payload must be compressed once across growth steps"
+        );
+        assert_eq!(
+            block_flags(&seg, off),
+            BLOCK_FLAG_SEALED | BLOCK_FLAG_COMPRESSED | BLOCK_FLAG_SINGLE_RECORD
+        );
+
+        let idx = entry(4_202, off, ib);
+        assert_eq!(
+            seg.read_at_index(1, &idx, None).unwrap(),
+            (4_202, data.clone())
+        );
+        drop(seg);
+        let reopened = DataSegment::open(&path, 0, max_size).unwrap();
+        assert_eq!(
+            reopened.read_at_index(1, &idx, None).unwrap(),
+            (4_202, data)
+        );
+    }
+
+    #[test]
+    fn test_read_rejects_corrupted_zstd_checksum_at_exact_length() {
+        let (mut seg, _path) = make_segment("read_reject_bad_zstd_checksum");
+        let data = vec![0x5Au8; 300_000];
+        let (off, ib) = seg.append_record(4_203, &data, 6).unwrap();
+        let idx = entry(4_203, off, ib);
+
+        let hdr_pos = (seg.header_size + off) as usize;
+        let hdr = BlockHeader::read_from(seg.mmap.as_ref().unwrap(), hdr_pos);
+        let payload_start = hdr_pos + crate::block::BLOCK_HEADER_SIZE as usize;
+        let checksum_byte = payload_start + hdr.payload_size as usize - 1;
+        seg.mmap.as_mut().unwrap()[checksum_byte] ^= 0xFF;
+
+        let err = seg.read_at_index(1, &idx, None).unwrap_err();
+        assert!(
+            matches!(err, TmslError::DecompressionError(_)),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_read_rejects_deflate_uncompressed_size_mismatch() {
+        let dir = temp_dir();
+        let path = dir.join("read_reject_deflate_uncomp_mismatch");
+        let _ = fs::remove_file(&path);
+        let mut seg = DataSegment::create_with_compression(
+            &path,
+            0,
+            1024 * 1024,
+            1024 * 1024,
+            6,
+            COMPRESS_TYPE_DEFLATE,
+        )
+        .unwrap();
+        let data = vec![0u8; 300_000];
+        let (off, ib) = seg.append_record(4_204, &data, 6).unwrap();
+        let idx = entry(4_204, off, ib);
+        let hdr_pos = (seg.header_size + off) as usize;
+        let old_uncomp = read_u32_from_mmap(seg.mmap.as_ref().unwrap(), hdr_pos + 8);
+        for delta in [-1i64, 1] {
+            let advertised = (old_uncomp as i64 + delta) as u32;
+            seg.mmap.as_mut().unwrap()[hdr_pos + 8..hdr_pos + 12]
+                .copy_from_slice(&advertised.to_le_bytes());
+
+            let err = seg.read_at_index(1, &idx, None).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    TmslError::InvalidData(_) | TmslError::DecompressionError(_)
+                ),
+                "deflate delta {delta}: got {err:?}"
+            );
+        }
     }
 
     #[test]

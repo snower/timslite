@@ -83,6 +83,8 @@
 
 ### 存储加固与性能调整
 
+Journal raw block、范围扫描与普通 dataset 压缩读写的内部减拷贝见[实施 checklist](docs/plan/internal-block-copy-reduction.md)。
+
 DataSet 读写热路径专项的实现与验证见 [实施 checklist](docs/plan/dataset-io-hot-path.md)。
 
 索引写入分配与大记录同段扩容专项见 [实施 checklist](docs/plan/dataset-write-allocations.md)。

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -8,7 +9,7 @@ use crate::block::{
     BlockHeader, BLOCK_FLAG_COMPRESSED, BLOCK_FLAG_SEALED, BLOCK_FLAG_SINGLE_RECORD,
     BLOCK_HEADER_SIZE, BLOCK_MAX_SIZE,
 };
-use crate::compress::{compress, decompress, validate_compress_type};
+use crate::compress::{compress, decompress_bounded, validate_compress_type};
 use crate::error::{Result, TmslError};
 use crate::header::{MAGIC, PENDING_NONE, VERSION};
 use crate::segment::data::SegmentLifecycle;
@@ -40,6 +41,26 @@ const JS_TOTAL_UNCOMPRESSED_SIZE: usize = 24;
 const JS_PENDING_BLOCK_OFFSET: usize = 32;
 const JS_PENDING_WROTE_POSITION: usize = 40;
 const JS_PENDING_RECORD_COUNT: usize = 48;
+
+#[cfg(test)]
+thread_local! {
+    static COMPRESSED_BLOCK_DECODE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_compressed_block_decode_count() {
+    COMPRESSED_BLOCK_DECODE_COUNT.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn compressed_block_decode_count() -> usize {
+    COMPRESSED_BLOCK_DECODE_COUNT.with(|count| count.get())
+}
+
+#[cfg(test)]
+fn record_compressed_block_decode() {
+    COMPRESSED_BLOCK_DECODE_COUNT.with(|count| count.set(count.get() + 1));
+}
 
 #[derive(Debug, Clone)]
 struct JournalSegmentHeader {
@@ -532,26 +553,31 @@ impl JournalSegment {
         if sequence < self.base_sequence {
             return Ok(None);
         }
-        let end_sequence = self.base_sequence + self.record_count as i64;
+        let end_sequence = self.checked_end_sequence()?;
         if sequence >= end_sequence {
             return Ok(None);
         }
         let mmap = self.mmap()?;
+        let visible_end = self.wrote_position.min(mmap.len() as u64);
         let mut pos = self.header_size;
         let mut current_sequence = self.base_sequence;
-        while pos + BLOCK_HEADER_SIZE <= self.wrote_position {
-            let header = BlockHeader::read_from(mmap, pos as usize);
+        while let Some(header_end) = pos.checked_add(BLOCK_HEADER_SIZE) {
+            if header_end > visible_end {
+                break;
+            }
+            let header = self.effective_block_header(mmap, pos, visible_end)?;
             if header.record_count == 0 {
                 break;
             }
-            let block_end = pos
-                .checked_add(BLOCK_HEADER_SIZE)
-                .and_then(|v| v.checked_add(header.payload_size as u64))
+            let block_end = header_end
+                .checked_add(header.payload_size as u64)
                 .ok_or_else(|| TmslError::InvalidData("journal block end overflow".into()))?;
-            if block_end > self.wrote_position {
+            if block_end > visible_end {
                 return Ok(None);
             }
-            let block_last = current_sequence + header.record_count as i64;
+            let block_last = current_sequence
+                .checked_add(i64::from(header.record_count))
+                .ok_or_else(|| TmslError::InvalidData("journal block sequence overflow".into()))?;
             if sequence >= block_last {
                 current_sequence = block_last;
                 pos = block_end;
@@ -560,7 +586,10 @@ impl JournalSegment {
             let block_data = self.block_payload(mmap, pos, header)?;
             let mut off = 0usize;
             for _ in 0..header.record_count {
-                if off + RECORD_HEADER_SIZE > block_data.len() {
+                let record_header_end = off.checked_add(RECORD_HEADER_SIZE).ok_or_else(|| {
+                    TmslError::InvalidData("journal record offset overflow".into())
+                })?;
+                if record_header_end > block_data.len() {
                     return Err(TmslError::InvalidData(
                         "journal record header out of block bounds".into(),
                     ));
@@ -568,7 +597,7 @@ impl JournalSegment {
                 let len = u32::from_le_bytes(block_data[off..off + 4].try_into().unwrap()) as usize;
                 let record_sequence =
                     i64::from_le_bytes(block_data[off + 4..off + 12].try_into().unwrap());
-                let data_start = off + RECORD_HEADER_SIZE;
+                let data_start = record_header_end;
                 let data_end = data_start.checked_add(len).ok_or_else(|| {
                     TmslError::InvalidData("journal record length overflow".into())
                 })?;
@@ -589,9 +618,117 @@ impl JournalSegment {
         Ok(None)
     }
 
+    pub(crate) fn query_into(
+        &mut self,
+        start: i64,
+        end: i64,
+        rows: &mut Vec<(i64, Vec<u8>)>,
+    ) -> Result<()> {
+        if start > end {
+            return Ok(());
+        }
+        self.ensure_open()?;
+        let end_sequence = self.checked_end_sequence()?;
+        if end < self.base_sequence || start >= end_sequence {
+            return Ok(());
+        }
+        let first = start.max(self.base_sequence);
+        let last = end.min(end_sequence - 1);
+        if first > last {
+            return Ok(());
+        }
+        let mmap = self.mmap()?;
+        let visible_end = self.wrote_position.min(mmap.len() as u64);
+        let mut pos = self.header_size;
+        let mut current_sequence = self.base_sequence;
+        while current_sequence <= last {
+            let header_end = pos
+                .checked_add(BLOCK_HEADER_SIZE)
+                .ok_or_else(|| TmslError::InvalidData("journal block position overflow".into()))?;
+            if header_end > visible_end {
+                return Err(TmslError::InvalidData(
+                    "journal block header out of visible bounds".into(),
+                ));
+            }
+            let header = self.effective_block_header(mmap, pos, visible_end)?;
+            if header.record_count == 0 {
+                return Err(TmslError::InvalidData(
+                    "journal block record_count is zero before visible end".into(),
+                ));
+            }
+            let block_end = header_end
+                .checked_add(header.payload_size as u64)
+                .ok_or_else(|| TmslError::InvalidData("journal block end overflow".into()))?;
+            let block_last = current_sequence
+                .checked_add(i64::from(header.record_count))
+                .ok_or_else(|| TmslError::InvalidData("journal block sequence overflow".into()))?;
+            if block_last > end_sequence {
+                return Err(TmslError::InvalidData(
+                    "journal block record_count exceeds visible records".into(),
+                ));
+            }
+            if block_end > visible_end {
+                return Err(TmslError::InvalidData(
+                    "journal block payload out of visible bounds".into(),
+                ));
+            }
+            if block_last <= first {
+                current_sequence = block_last;
+                pos = block_end;
+                continue;
+            }
+            let block_data = self.block_payload(mmap, pos, header)?;
+            let mut off = 0usize;
+            let mut record_sequence = current_sequence;
+            for _ in 0..header.record_count {
+                let record_header_end = off.checked_add(RECORD_HEADER_SIZE).ok_or_else(|| {
+                    TmslError::InvalidData("journal record offset overflow".into())
+                })?;
+                if record_header_end > block_data.len() {
+                    return Err(TmslError::InvalidData(
+                        "journal record header out of block bounds".into(),
+                    ));
+                }
+                let len = u32::from_le_bytes(block_data[off..off + 4].try_into().unwrap()) as usize;
+                let stored_sequence =
+                    i64::from_le_bytes(block_data[off + 4..off + 12].try_into().unwrap());
+                if stored_sequence != record_sequence {
+                    return Err(TmslError::InvalidData(
+                        "journal record sequence is not contiguous".into(),
+                    ));
+                }
+                let data_start = record_header_end;
+                let data_end = data_start.checked_add(len).ok_or_else(|| {
+                    TmslError::InvalidData("journal record length overflow".into())
+                })?;
+                if data_end > block_data.len() {
+                    return Err(TmslError::InvalidData(
+                        "journal record payload out of block bounds".into(),
+                    ));
+                }
+                if record_sequence >= first && record_sequence <= last {
+                    rows.push((record_sequence, block_data[data_start..data_end].to_vec()));
+                }
+                off = data_end;
+                record_sequence = record_sequence.checked_add(1).ok_or_else(|| {
+                    TmslError::InvalidData("journal record sequence overflow".into())
+                })?;
+            }
+            if off != block_data.len() {
+                return Err(TmslError::InvalidData(
+                    "journal block has trailing bytes".into(),
+                ));
+            }
+            current_sequence = block_last;
+            pos = block_end;
+        }
+        Ok(())
+    }
+
     pub(crate) fn recover_visible_state(&mut self) -> Result<()> {
         self.ensure_open()?;
         let mmap = self.mmap()?;
+        let scan_limit = self.file_size.min(mmap.len() as u64);
         let mut pos = self.header_size;
         let mut total_records = 0u64;
         let mut total_uncompressed = 0u64;
@@ -599,22 +736,21 @@ impl JournalSegment {
         let mut pending_wrote = 0u64;
         let mut pending_records = 0u64;
 
-        while pos + BLOCK_HEADER_SIZE <= self.file_size {
+        while let Some(header_end) = pos.checked_add(BLOCK_HEADER_SIZE) {
+            if header_end > scan_limit {
+                break;
+            }
             let header = BlockHeader::read_from(mmap, pos as usize);
             if header.record_count == 0 || header.payload_size == 0 {
                 break;
             }
-            let block_end = match pos
-                .checked_add(BLOCK_HEADER_SIZE)
-                .and_then(|v| v.checked_add(header.payload_size as u64))
-            {
-                Some(end) if end <= self.file_size => end,
+            let block_end = match header_end.checked_add(header.payload_size as u64) {
+                Some(end) if end <= scan_limit => end,
                 _ if !header.is_compressed() && !header.is_sealed() => {
-                    let payload_start = pos + BLOCK_HEADER_SIZE;
-                    if payload_start >= self.file_size {
+                    if header_end >= scan_limit {
                         break;
                     }
-                    let available = &mmap[payload_start as usize..self.file_size as usize];
+                    let available = &mmap[header_end as usize..scan_limit as usize];
                     let (prefix_records, prefix_bytes) = scan_complete_record_prefix(
                         available,
                         self.base_sequence + total_records as i64,
@@ -627,19 +763,16 @@ impl JournalSegment {
                     pending = Some(pos - self.header_size);
                     pending_wrote = prefix_bytes as u64;
                     pending_records = prefix_records as u64;
-                    pos = payload_start + prefix_bytes as u64;
+                    pos = header_end.checked_add(prefix_bytes as u64).ok_or_else(|| {
+                        TmslError::InvalidData("journal recovered position overflow".into())
+                    })?;
                     break;
                 }
                 _ => break,
             };
-            let payload = &mmap[(pos + BLOCK_HEADER_SIZE) as usize..block_end as usize];
-            let block_data = if header.is_compressed() {
-                match decompress(payload, self.compress_type) {
-                    Ok(data) => data,
-                    Err(_) => break,
-                }
-            } else {
-                payload.to_vec()
+            let block_data = match self.block_payload(mmap, pos, header) {
+                Ok(data) => data,
+                Err(_) => break,
             };
             if header.uncompressed_size as usize != block_data.len() {
                 break;
@@ -697,6 +830,14 @@ impl JournalSegment {
 
     pub(crate) fn record_count(&self) -> u64 {
         self.record_count
+    }
+
+    pub(crate) fn checked_end_sequence(&self) -> Result<i64> {
+        let record_count = i64::try_from(self.record_count)
+            .map_err(|_| TmslError::InvalidData("journal record_count exceeds i64".into()))?;
+        self.base_sequence
+            .checked_add(record_count)
+            .ok_or_else(|| TmslError::InvalidData("journal segment sequence overflow".into()))
     }
 
     pub(crate) fn wrote_position(&self) -> u64 {
@@ -815,30 +956,62 @@ impl JournalSegment {
         let block_offset = self
             .pending_block_offset
             .ok_or_else(|| TmslError::InvalidData("journal pending block missing".into()))?;
-        let hdr_pos = (self.header_size + block_offset) as usize;
-        let payload_start = hdr_pos + BLOCK_HEADER_SIZE as usize;
-        let payload_end = payload_start + self.pending_wrote_position as usize;
-        let raw = {
-            let mmap = self.mmap_mut()?;
-            mmap[payload_start..payload_end].to_vec()
+        let hdr_pos = self
+            .header_size
+            .checked_add(block_offset)
+            .ok_or_else(|| TmslError::InvalidData("journal block position overflow".into()))?;
+        let payload_start = hdr_pos
+            .checked_add(BLOCK_HEADER_SIZE)
+            .ok_or_else(|| TmslError::InvalidData("journal payload position overflow".into()))?;
+        let payload_end = payload_start
+            .checked_add(self.pending_wrote_position)
+            .ok_or_else(|| TmslError::InvalidData("journal payload end overflow".into()))?;
+        let compressed = {
+            let mmap = self.mmap()?;
+            let payload_start = usize::try_from(payload_start).map_err(|_| {
+                TmslError::InvalidData("journal payload position exceeds usize".into())
+            })?;
+            let payload_end = usize::try_from(payload_end)
+                .map_err(|_| TmslError::InvalidData("journal payload end exceeds usize".into()))?;
+            if payload_end > mmap.len() {
+                return Err(TmslError::InvalidData(
+                    "journal pending block payload out of bounds".into(),
+                ));
+            }
+            compress(
+                &mmap[payload_start..payload_end],
+                self.compress_level,
+                self.compress_type,
+            )?
         };
-        let compressed = compress(&raw, self.compress_level, self.compress_type)?;
         let compressed_len = u32::try_from(compressed.len())
             .map_err(|_| TmslError::InvalidData("journal compressed block too large".into()))?;
+        let required = payload_start
+            .checked_add(compressed.len() as u64)
+            .ok_or_else(|| {
+                TmslError::InvalidData("journal sealed block position overflow".into())
+            })?;
+        if required > self.max_file_size {
+            return Err(TmslError::SegmentFull);
+        }
         let header = BlockHeader::new(
             compressed_len,
             BLOCK_FLAG_SEALED | BLOCK_FLAG_COMPRESSED,
             u16::try_from(self.pending_record_count).map_err(|_| {
                 TmslError::InvalidData("journal pending record_count exceeds u16".into())
             })?,
-            u32::try_from(raw.len())
+            u32::try_from(self.pending_wrote_position)
                 .map_err(|_| TmslError::InvalidData("journal raw block too large".into()))?,
         );
+        self.ensure_capacity(required)?;
+        let hdr_pos = usize::try_from(hdr_pos)
+            .map_err(|_| TmslError::InvalidData("journal block position exceeds usize".into()))?;
+        let payload_start = usize::try_from(payload_start)
+            .map_err(|_| TmslError::InvalidData("journal payload position exceeds usize".into()))?;
         let mmap = self.mmap_mut()?;
         mmap[payload_start..payload_start + compressed.len()].copy_from_slice(&compressed);
         header.write_to(mmap, hdr_pos);
-        self.wrote_position =
-            self.header_size + block_offset + BLOCK_HEADER_SIZE + compressed.len() as u64;
+        self.wrote_position = required;
         self.write_state()?;
         self.mark_dirty();
         Ok(())
@@ -857,6 +1030,9 @@ impl JournalSegment {
             .checked_add(BLOCK_HEADER_SIZE)
             .and_then(|v| v.checked_add(compressed.len() as u64))
             .ok_or_else(|| TmslError::InvalidData("journal single block overflow".into()))?;
+        if required > self.max_file_size {
+            return Err(TmslError::SegmentFull);
+        }
         self.ensure_capacity(required)?;
         let hdr_pos = self.wrote_position as usize;
         let mmap = self.mmap_mut()?;
@@ -888,9 +1064,74 @@ impl JournalSegment {
         self.write_state()
     }
 
-    fn block_payload(&self, mmap: &[u8], pos: u64, header: BlockHeader) -> Result<Vec<u8>> {
-        let payload_start = (pos + BLOCK_HEADER_SIZE) as usize;
-        let payload_end = payload_start + header.payload_size as usize;
+    fn effective_block_header(
+        &self,
+        mmap: &[u8],
+        pos: u64,
+        visible_end: u64,
+    ) -> Result<BlockHeader> {
+        let header_pos = usize::try_from(pos)
+            .map_err(|_| TmslError::InvalidData("journal block header offset overflow".into()))?;
+        let header_end = header_pos
+            .checked_add(BLOCK_HEADER_SIZE as usize)
+            .ok_or_else(|| TmslError::InvalidData("journal block header end overflow".into()))?;
+        if header_end > mmap.len() {
+            return Err(TmslError::InvalidData(
+                "journal block header out of bounds".into(),
+            ));
+        }
+        let header = BlockHeader::read_from(mmap, header_pos);
+        if !self.read_only {
+            return Ok(header);
+        }
+        let Some(block_offset) = pos.checked_sub(self.header_size) else {
+            return Ok(header);
+        };
+        if self.pending_block_offset != Some(block_offset) {
+            return Ok(header);
+        }
+        let mapped_end = pos
+            .checked_add(BLOCK_HEADER_SIZE)
+            .and_then(|v| v.checked_add(header.payload_size as u64));
+        match mapped_end {
+            Some(end) if end <= visible_end => return Ok(header),
+            _ => {}
+        }
+        let pending_end = pos
+            .checked_add(BLOCK_HEADER_SIZE)
+            .and_then(|v| v.checked_add(self.pending_wrote_position));
+        if pending_end != Some(self.wrote_position) {
+            return Ok(header);
+        }
+        let pending_size = u32::try_from(self.pending_wrote_position).map_err(|_| {
+            TmslError::InvalidData("journal recovered pending block too large".into())
+        })?;
+        let pending_records = u16::try_from(self.pending_record_count).map_err(|_| {
+            TmslError::InvalidData("journal recovered record_count exceeds u16".into())
+        })?;
+        Ok(BlockHeader::new(
+            pending_size,
+            0,
+            pending_records,
+            pending_size,
+        ))
+    }
+
+    fn block_payload<'a>(
+        &self,
+        mmap: &'a [u8],
+        pos: u64,
+        header: BlockHeader,
+    ) -> Result<Cow<'a, [u8]>> {
+        let payload_start = pos
+            .checked_add(BLOCK_HEADER_SIZE)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| {
+                TmslError::InvalidData("journal block payload offset overflow".into())
+            })?;
+        let payload_end = payload_start
+            .checked_add(header.payload_size as usize)
+            .ok_or_else(|| TmslError::InvalidData("journal block payload end overflow".into()))?;
         if payload_end > mmap.len() {
             return Err(TmslError::InvalidData(
                 "journal block payload out of bounds".into(),
@@ -898,9 +1139,28 @@ impl JournalSegment {
         }
         let payload = &mmap[payload_start..payload_end];
         if header.is_compressed() {
-            decompress(payload, self.compress_type)
+            #[cfg(test)]
+            record_compressed_block_decode();
+            let declared = header.uncompressed_size as usize;
+            if !header.is_single_record() && declared > BLOCK_MAX_SIZE as usize {
+                return Err(TmslError::InvalidData(
+                    "journal aggregated block exceeds block max size".into(),
+                ));
+            }
+            let decoded = decompress_bounded(payload, self.compress_type, declared)?;
+            if decoded.len() != declared {
+                return Err(TmslError::InvalidData(
+                    "journal decompressed block size mismatch".into(),
+                ));
+            }
+            Ok(Cow::Owned(decoded))
         } else {
-            Ok(payload.to_vec())
+            if payload.len() != header.uncompressed_size as usize {
+                return Err(TmslError::InvalidData(
+                    "journal raw block size mismatch".into(),
+                ));
+            }
+            Ok(Cow::Borrowed(payload))
         }
     }
 
@@ -929,6 +1189,15 @@ impl JournalSegment {
     #[cfg(test)]
     fn mmap_for_test(&self) -> &[u8] {
         self.mmap.as_ref().unwrap().as_slice()
+    }
+
+    #[cfg(test)]
+    fn mmap_mut_for_test(&mut self) -> &mut [u8] {
+        self.mmap
+            .as_mut()
+            .unwrap()
+            .as_mut_slice()
+            .expect("test segment must be writable")
     }
 
     #[cfg(test)]
@@ -1069,6 +1338,57 @@ mod tests {
     }
 
     #[test]
+    fn journal_segment_read_only_recovery_reads_truncated_pending_tail() {
+        let dir = temp_dir("recovery_read_only_pending");
+        let path = dir.join("00000000000000000001");
+        let mut segment =
+            JournalSegment::create(&path, 1, 512, 128 * 1024, 3, COMPRESS_TYPE_ZSTD).unwrap();
+        segment.append_record(1, b"stable").unwrap();
+        let visible_end = segment.wrote_position();
+        segment.append_record(2, b"tail").unwrap();
+        drop(segment);
+
+        {
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_len(visible_end + 6).unwrap();
+        }
+        let bytes_before = fs::read(&path).unwrap();
+
+        let mut read_only = JournalSegment::open_read_only(&path, 1, 128 * 1024).unwrap();
+        assert_eq!(read_only.record_count(), 1);
+        assert_eq!(read_only.read(1).unwrap().unwrap(), b"stable");
+        assert!(read_only.read(2).unwrap().is_none());
+        let mut rows = Vec::new();
+        read_only.query_into(1, 2, &mut rows).unwrap();
+        assert_eq!(rows, vec![(1, b"stable".to_vec())]);
+        let mut rows = Vec::new();
+        read_only.query_into(0, i64::MAX, &mut rows).unwrap();
+        assert_eq!(rows, vec![(1, b"stable".to_vec())]);
+        assert!(read_only.append_record(2, b"write").is_err());
+        let mapped_header =
+            BlockHeader::read_from(read_only.mmap_for_test(), read_only.header_size() as usize);
+        assert_eq!(mapped_header.record_count, 2);
+        assert_eq!(
+            mapped_header.payload_size,
+            2 * RECORD_HEADER_SIZE as u32 + 6 + 4
+        );
+        drop(read_only);
+        assert_eq!(fs::read(&path).unwrap(), bytes_before);
+
+        let mut writable = JournalSegment::open(&path, 1, 128 * 1024).unwrap();
+        assert_eq!(writable.record_count(), 1);
+        assert_eq!(writable.read(1).unwrap().unwrap(), b"stable");
+        assert!(writable.read(2).unwrap().is_none());
+        let mut rows = Vec::new();
+        writable.query_into(1, 2, &mut rows).unwrap();
+        assert_eq!(rows, vec![(1, b"stable".to_vec())]);
+        let mapped_header =
+            BlockHeader::read_from(writable.mmap_for_test(), writable.header_size() as usize);
+        assert_eq!(mapped_header.record_count, 1);
+        assert_eq!(mapped_header.payload_size, RECORD_HEADER_SIZE as u32 + 6);
+    }
+
+    #[test]
     fn open_read_only_allows_reads_and_rejects_writes() {
         let (mut segment, path) = make_segment("open_read_only");
         segment.append_record(1, b"first").unwrap();
@@ -1169,5 +1489,166 @@ mod tests {
         segment.append_record(2, b"beta").unwrap();
         assert_eq!(segment.record_count(), 2);
         assert_eq!(segment.read(2).unwrap().unwrap(), b"beta");
+    }
+
+    #[test]
+    fn journal_segment_raw_block_payload_borrows_mmap_slice() {
+        let (mut segment, _path) = make_segment("raw_borrow");
+        segment.append_record(1, b"borrow-me").unwrap();
+        let mmap = segment.mmap().unwrap();
+        let pos = segment.header_size();
+        let header = BlockHeader::read_from(mmap, pos as usize);
+        let payload = segment.block_payload(mmap, pos, header).unwrap();
+        match payload {
+            Cow::Borrowed(slice) => {
+                let base = mmap.as_ptr() as usize;
+                let ptr = slice.as_ptr() as usize;
+                assert!(ptr >= base && ptr < base + mmap.len());
+                assert_eq!(slice.len(), segment.pending_wrote_position as usize);
+                assert_eq!(&slice[RECORD_HEADER_SIZE..], b"borrow-me");
+            }
+            Cow::Owned(_) => panic!("raw block payload must borrow the mmap"),
+        }
+    }
+
+    #[test]
+    fn journal_segment_query_into_returns_intersecting_rows_in_order() {
+        let (mut segment, _path) = make_segment("query_into");
+        for sequence in 1i64..=5 {
+            segment
+                .append_record(sequence, format!("row{sequence}").as_bytes())
+                .unwrap();
+        }
+
+        let mut rows = Vec::new();
+        segment.query_into(2, 4, &mut rows).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (2, b"row2".to_vec()),
+                (3, b"row3".to_vec()),
+                (4, b"row4".to_vec()),
+            ]
+        );
+
+        let mut rows = Vec::new();
+        segment.query_into(4, 2, &mut rows).unwrap();
+        segment.query_into(10, 20, &mut rows).unwrap();
+        assert!(rows.is_empty());
+    }
+
+    #[test]
+    fn journal_segment_query_into_skips_non_intersecting_compressed_blocks() {
+        let dir = temp_dir("query_decode_once");
+        let path = dir.join("00000000000000000001");
+        let mut segment =
+            JournalSegment::create(&path, 1, 512, 4 * 1024 * 1024, 3, COMPRESS_TYPE_ZSTD).unwrap();
+        let payload = vec![0xCD; 2000];
+        for sequence in 1..=131i64 {
+            segment.append_record(sequence, &payload).unwrap();
+        }
+
+        reset_compressed_block_decode_count();
+        let mut rows = Vec::new();
+        segment.query_into(1, 130, &mut rows).unwrap();
+        assert_eq!(rows.len(), 130);
+        assert_eq!(compressed_block_decode_count(), 1);
+
+        reset_compressed_block_decode_count();
+        let mut rows = Vec::new();
+        segment.query_into(131, 131, &mut rows).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, 131);
+        assert_eq!(compressed_block_decode_count(), 0);
+
+        let sealed_header_pos = segment.header_size() as usize;
+        let header = BlockHeader::read_from(segment.mmap_for_test(), sealed_header_pos);
+        let bad_uncompressed_size = header.uncompressed_size.wrapping_add(1);
+        {
+            let mmap = segment.mmap_mut_for_test();
+            mmap[sealed_header_pos + 8..sealed_header_pos + 12]
+                .copy_from_slice(&bad_uncompressed_size.to_le_bytes());
+        }
+        let mut rows = Vec::new();
+        assert!(segment.query_into(1, 130, &mut rows).is_err());
+        assert!(segment.read(1).is_err());
+
+        drop(segment);
+        let reopened = JournalSegment::open(&path, 1, 4 * 1024 * 1024).unwrap();
+        assert_eq!(reopened.record_count(), 0);
+    }
+
+    #[test]
+    fn journal_segment_query_into_rejects_corrupt_sequences_and_boundaries() {
+        let (mut segment, _path) = make_segment("query_bad_sequence");
+        segment.append_record(1, b"a").unwrap();
+        segment.append_record(2, b"b").unwrap();
+        let payload_start = segment.header_size() as usize + BLOCK_HEADER_SIZE as usize;
+        let second_record_start = payload_start + RECORD_HEADER_SIZE + 1;
+        let mmap = segment.mmap_mut_for_test();
+        mmap[second_record_start + 4..second_record_start + 12]
+            .copy_from_slice(&99i64.to_le_bytes());
+        let mut rows = Vec::new();
+        let err = segment.query_into(1, 2, &mut rows).unwrap_err();
+        assert!(matches!(err, TmslError::InvalidData(_)), "got {err:?}");
+
+        let (mut segment, _path) = make_segment("query_bad_boundary");
+        segment.append_record(1, b"a").unwrap();
+        let payload_start = segment.header_size() as usize + BLOCK_HEADER_SIZE as usize;
+        let mmap = segment.mmap_mut_for_test();
+        mmap[payload_start..payload_start + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let mut rows = Vec::new();
+        let err = segment.query_into(1, 1, &mut rows).unwrap_err();
+        assert!(matches!(err, TmslError::InvalidData(_)), "got {err:?}");
+    }
+
+    fn incompressible_bytes(len: usize, seed: u64) -> Vec<u8> {
+        let mut state = seed;
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            out.push(state as u8);
+        }
+        out
+    }
+
+    #[test]
+    fn journal_segment_seal_overflow_returns_segment_full_and_keeps_pending() {
+        let dir = temp_dir("seal_segment_full");
+        let path = dir.join("00000000000000000001");
+        let payloads = [
+            incompressible_bytes(130_000, 0x1234_5678_9abc_def0),
+            incompressible_bytes(130_000, 0x0fed_cba9_8765_4321),
+            incompressible_bytes(130_000, 0x1111_2222_3333_4444),
+        ];
+        let record_size = 12 + payloads[0].len() as u64;
+        let max_file_size = HEADER_SIZE + BLOCK_HEADER_SIZE + 2 * record_size;
+        let mut segment =
+            JournalSegment::create(&path, 1, 512, max_file_size, 6, COMPRESS_TYPE_ZSTD).unwrap();
+        segment.append_record(1, &payloads[0]).unwrap();
+        segment.append_record(2, &payloads[1]).unwrap();
+        assert_eq!(segment.wrote_position(), max_file_size);
+
+        let err = segment.append_record(3, &payloads[2]).unwrap_err();
+        assert!(matches!(err, TmslError::SegmentFull), "got {err:?}");
+        assert_eq!(segment.record_count(), 2);
+        assert!(segment.pending_block_offset.is_some());
+        let header =
+            BlockHeader::read_from(segment.mmap_for_test(), segment.header_size() as usize);
+        assert!(!header.is_compressed());
+        assert!(!header.is_sealed());
+        assert_eq!(header.record_count, 2);
+        assert_eq!(segment.read(1).unwrap().unwrap(), payloads[0]);
+        assert_eq!(segment.read(2).unwrap().unwrap(), payloads[1]);
+        assert!(segment.read(3).unwrap().is_none());
+
+        drop(segment);
+        let mut reopened = JournalSegment::open(&path, 1, max_file_size).unwrap();
+        assert_eq!(reopened.record_count(), 2);
+        assert_eq!(reopened.read(1).unwrap().unwrap(), payloads[0]);
+        assert_eq!(reopened.read(2).unwrap().unwrap(), payloads[1]);
+        assert!(reopened.read(3).unwrap().is_none());
     }
 }

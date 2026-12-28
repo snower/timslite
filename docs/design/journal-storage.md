@@ -191,7 +191,11 @@ JournalLog::read(sequence):
 
 ### query(start, end)
 
-`query(start, end)` 顺序遍历从 `start` 到 `end` 的 sequence, 使用 segment registry 和 block record_count 跳跃, 返回存在的连续 journal records。由于 journal 不支持删除和 gap, 正常情况下 `[start, min(end, latest_sequence)]` 都存在。
+`query(start, end)` 按相交的 segment、block 顺序扫描闭区间。利用 `record_count` 跳过不相交的 block；相交压缩块只解压一次，raw 块直接借用 mmap。只复制命中记录的 payload，不逐 sequence 重走点读。正常情况下 `[max(1, start), min(end, latest_sequence)]` 都存在。
+
+点读和恢复扫描同样直接借用 raw payload，点读只复制最终记录。Seal 借用 mmap 切片作为压缩输入，结束借用后再写回压缩结果。block 格式、sequence 和可见边界不变。
+
+压缩输出比 raw 大时先检查物理容量；若超过段上限，保持旧 pending block 不变，交由现有 rollover 重试尚未写入的新 sequence。扫描不得超过恢复后的可见位置，命中压缩块按声明长度有界解压并核验实际长度。
 
 ### latest / next
 

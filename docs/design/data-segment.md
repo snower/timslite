@@ -200,6 +200,8 @@ impl DataSegment {
 
 当单条记录的对齐跨度大于 `BLOCK_MAX_SIZE`，允许扩容的追加路径先密封旧 pending block，再生成一次独占块的压缩 payload。同一数据段如果需要多次倍增容量，复用该 payload，直到写入成功或返回原有容量／I/O 错误。换段仍由 `DataSegmentSet` 处理；不支持自动扩容的低层写入路径仍不扩容。
 
+Zstd 单记录编码不拼接完整 raw 暂存；输入仍为 `data_len | timestamp | data | padding`，块头保留完整对齐跨度。Deflate 的连续输入路径不变。
+
 **append 发布顺序约束**:
 
 正常追加在已定位的最新段中继续写入，不会再次按 offset 查询段注册表。已空闲关闭的段仍按需重开，且只在成功重开时克隆 dirty sink。创建和换段路径保留原有同步、归档与发布顺序。
