@@ -99,7 +99,7 @@ Journal 不把 segment 写入加入 Store 级 `flush_queue`。Journal 是全局�
 
 后台先快照 Dataset handle，释放 registry 读锁，再逐个取得 Dataset mutex。在同一次持锁期间检查已打开的数据段和索引段各自的内存访问时间，只关闭到期的段。最新写入段同样适用；关闭不 seal、不压缩 pending block。同步成功后释放映射并保留段元数据，后续按需重开；同步失败保留已打开状态供重试。不移除 Dataset handle，也不 flush 整个 Dataset。
 
-前台访问过该段的映射才可能记录活动；惰性索引游标同段推进不续期，超时后可按需重开。后台 flush、idle check 和 retention 不续期。`DataSet.last_used_at` 只记录 [API 活动](query-iterator.md)，不参与此检查。块缓存的 idle 淘汰独立，Journal 不参与这个逐段检查。
+前台访问过该段的映射才可能记录活动；惰性迭代器在同一已打开的索引段或数据段内继续读取时不续期，超时后可按需重开。批量记录和长度查询同样在实际定位数据段时刷新，同段内不逐条续期。后台 flush、idle check 和 retention 不续期。`DataSet.last_used_at` 只记录 [API 活动](query-iterator.md)，不参与此检查。块缓存的 idle 淘汰独立，Journal 不参与这个逐段检查。
 
 先关闭到期数据段。若数据段同步失败，本轮不关闭该 Dataset 的索引段；若还有热数据段尚未同步，可关闭干净的冷索引段，但推迟关闭脏索引段，避免空闲回收先同步索引引用。
 

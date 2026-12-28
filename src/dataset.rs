@@ -827,6 +827,25 @@ impl DataSet {
     }
 }
 
+#[cfg(test)]
+impl DataSet {
+    pub(crate) fn set_data_segment_last_access_for_test(&self, at: Instant) {
+        let mut inner = self.inner.lock().unwrap();
+        for seg in inner.segments.open_segments_mut() {
+            seg.last_access_at = at;
+        }
+    }
+
+    pub(crate) fn data_segment_access_times_for_test(&self) -> Vec<(u64, Instant)> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .segments
+            .open_segments()
+            .map(|seg| (seg.file_offset, seg.last_access_at))
+            .collect()
+    }
+}
+
 pub(crate) struct DataSetInner {
     pub id: DataSetKey,
     pub base_dir: PathBuf,
@@ -2477,6 +2496,45 @@ impl DataSetInner {
         Ok(Some(record))
     }
 
+    pub(crate) fn read_entry_with_hot_cache_lazy(
+        &mut self,
+        entry: &IndexEntry,
+        hot_block: &mut HotBlockCache,
+        last_data_segment_offset: &mut Option<u64>,
+    ) -> Result<Option<(i64, Vec<u8>)>> {
+        if entry.block_offset == BLOCK_OFFSET_FILLER {
+            return Ok(None);
+        }
+        let key = self
+            .segments
+            .cache_key_for_absolute_offset(entry.block_offset);
+        if let Some(block_data) = hot_block.hit_data(
+            key.cache_scope_id,
+            key.segment_file_offset,
+            key.block_offset,
+        ) {
+            let record =
+                HotBlockCache::extract_record_from(block_data.as_slice(), entry.in_block_offset)?;
+            Self::ensure_entry_record_timestamp(entry, record.0)?;
+            return Ok(Some(record));
+        }
+        let re = ReadIndexEntry {
+            timestamp: entry.timestamp,
+            block_offset: entry.block_offset,
+            in_block_offset: entry.in_block_offset,
+        };
+        let cache = self.scoped_block_cache();
+        let record = self.segments.read_at_index_with_hot_cache_for_lazy_iter(
+            &re,
+            key.segment_file_offset,
+            cache.as_deref(),
+            hot_block,
+            last_data_segment_offset,
+        )?;
+        Self::ensure_entry_record_timestamp(entry, record.0)?;
+        Ok(Some(record))
+    }
+
     pub(crate) fn try_read_entry_from_hot_cache(
         &self,
         entry: &IndexEntry,
@@ -2521,6 +2579,7 @@ impl DataSetInner {
         Ok(Some(data_len))
     }
 
+    #[cfg(test)]
     pub(crate) fn read_entry_data_len_with_hot_cache(
         &mut self,
         entry: &IndexEntry,
@@ -2559,6 +2618,7 @@ impl DataSetInner {
         Ok(Some(data_len))
     }
 
+    #[cfg(test)]
     pub(crate) fn try_read_entry_data_len_from_hot_cache(
         &self,
         entry: &IndexEntry,
@@ -2567,36 +2627,97 @@ impl DataSetInner {
         Self::try_read_entry_data_len_from_hot_cache_inner(&self.segments, entry, hot_block)
     }
 
-    fn project_entry_data_len(
-        segments: &mut DataSegmentSet,
-        runtime_context: &DataSetRuntimeContext,
-        identifier: u64,
+    pub(crate) fn read_entry_data_len_with_hot_cache_lazy(
+        &mut self,
         entry: &IndexEntry,
         hot_block: &mut HotBlockCache,
-        scratch: &mut ScanBlockCache,
+        last_data_segment_offset: &mut Option<u64>,
     ) -> Result<Option<u32>> {
-        if let Some(data_len) =
-            Self::try_read_entry_data_len_from_hot_cache_inner(segments, entry, hot_block)?
-        {
+        if entry.block_offset == BLOCK_OFFSET_FILLER {
+            return Ok(None);
+        }
+        let key = self
+            .segments
+            .cache_key_for_absolute_offset(entry.block_offset);
+        if let Some(block_data) = hot_block.hit_data(
+            key.cache_scope_id,
+            key.segment_file_offset,
+            key.block_offset,
+        ) {
+            let (record_timestamp, data_len) = HotBlockCache::read_record_header_from(
+                block_data.as_slice(),
+                entry.in_block_offset,
+            )?;
+            Self::ensure_entry_record_timestamp(entry, record_timestamp)?;
             return Ok(Some(data_len));
         }
-        let cache = Self::scoped_block_cache_from(identifier, runtime_context);
-        Self::read_entry_data_len_with_hot_cache_inner(
-            segments,
-            cache.as_deref(),
-            entry,
-            hot_block,
-            Some(scratch),
-        )
+        let re = ReadIndexEntry {
+            timestamp: entry.timestamp,
+            block_offset: entry.block_offset,
+            in_block_offset: entry.in_block_offset,
+        };
+        let cache = self.scoped_block_cache();
+        let data_len = self
+            .segments
+            .read_record_data_len_with_hot_cache_for_lazy_iter(
+                &re,
+                key.segment_file_offset,
+                cache.as_deref(),
+                hot_block,
+                last_data_segment_offset,
+            )?;
+        Ok(Some(data_len))
     }
 
-    fn project_entry_record(
+    fn project_entry_data_len_inner(
         segments: &mut DataSegmentSet,
-        runtime_context: &DataSetRuntimeContext,
-        identifier: u64,
+        cache_context: (u64, &DataSetRuntimeContext),
         entry: &IndexEntry,
         hot_block: &mut HotBlockCache,
-        scratch: &mut ScanBlockCache,
+        scratch: Option<&mut ScanBlockCache>,
+        last_data_segment_offset: &mut Option<u64>,
+    ) -> Result<Option<u32>> {
+        if entry.block_offset == BLOCK_OFFSET_FILLER {
+            return Ok(None);
+        }
+        let key = segments.cache_key_for_absolute_offset(entry.block_offset);
+        if let Some(block_data) = hot_block.hit_data(
+            key.cache_scope_id,
+            key.segment_file_offset,
+            key.block_offset,
+        ) {
+            let (record_timestamp, data_len) = HotBlockCache::read_record_header_from(
+                block_data.as_slice(),
+                entry.in_block_offset,
+            )?;
+            Self::ensure_entry_record_timestamp(entry, record_timestamp)?;
+            return Ok(Some(data_len));
+        }
+        let (identifier, runtime_context) = cache_context;
+        let cache = Self::scoped_block_cache_from(identifier, runtime_context);
+        let re = ReadIndexEntry {
+            timestamp: entry.timestamp,
+            block_offset: entry.block_offset,
+            in_block_offset: entry.in_block_offset,
+        };
+        let data_len = segments.read_record_data_len_with_hot_cache_for_scan(
+            &re,
+            &key,
+            cache.as_deref(),
+            hot_block,
+            scratch,
+            last_data_segment_offset,
+        )?;
+        Ok(Some(data_len))
+    }
+
+    fn project_entry_record_inner(
+        segments: &mut DataSegmentSet,
+        cache_context: (u64, &DataSetRuntimeContext),
+        entry: &IndexEntry,
+        hot_block: &mut HotBlockCache,
+        scratch: Option<&mut ScanBlockCache>,
+        last_data_segment_offset: &mut Option<u64>,
     ) -> Result<Option<(i64, Vec<u8>)>> {
         if entry.block_offset == BLOCK_OFFSET_FILLER {
             return Ok(None);
@@ -2612,17 +2733,20 @@ impl DataSetInner {
             Self::ensure_entry_record_timestamp(entry, record.0)?;
             return Ok(Some(record));
         }
+        let (identifier, runtime_context) = cache_context;
         let cache = Self::scoped_block_cache_from(identifier, runtime_context);
         let re = ReadIndexEntry {
             timestamp: entry.timestamp,
             block_offset: entry.block_offset,
             in_block_offset: entry.in_block_offset,
         };
-        let record = segments.read_at_index_with_hot_cache_after_probe(
+        let record = segments.read_at_index_with_hot_cache_for_scan(
             &re,
+            &key,
             cache.as_deref(),
             hot_block,
-            Some(scratch),
+            scratch,
+            last_data_segment_offset,
         )?;
         Self::ensure_entry_record_timestamp(entry, record.0)?;
         Ok(Some(record))
@@ -2664,24 +2788,21 @@ impl DataSetInner {
             runtime_context,
             ..
         } = self;
-        let identifier = *identifier;
-        let data_access_time = Instant::now();
-        let scan_result = segments.with_access_time(data_access_time, |segments| {
-            time_index.for_each_visible_entry_in_range(start_ts, end_ts, |entry| {
-                if let Some(record) = Self::project_entry_record(
-                    segments,
-                    runtime_context,
-                    identifier,
-                    &entry,
-                    &mut hot_block,
-                    &mut scratch,
-                )? {
-                    result.push(record);
-                }
-                Ok(())
-            })
-        });
-        scan_result?;
+        let cache_context = (*identifier, &*runtime_context);
+        let mut last_data_segment_offset = None;
+        time_index.for_each_visible_entry_in_range(start_ts, end_ts, |entry| {
+            if let Some(record) = Self::project_entry_record_inner(
+                segments,
+                cache_context,
+                &entry,
+                &mut hot_block,
+                Some(&mut scratch),
+                &mut last_data_segment_offset,
+            )? {
+                result.push(record);
+            }
+            Ok(())
+        })?;
         Ok(result)
     }
 
@@ -2728,31 +2849,28 @@ impl DataSetInner {
             runtime_context,
             ..
         } = self;
-        let identifier = *identifier;
-        let data_access_time = Instant::now();
-        let scan_result = segments.with_access_time(data_access_time, |segments| {
-            time_index.for_each_visible_filtered_entry_in_range(
-                start_ts,
-                end_ts,
-                index_filter,
-                |entry, _index_data| {
-                    #[cfg(test)]
-                    crate::query::test_hooks::record_projection_attempt();
-                    if let Some(record) = Self::project_entry_record(
-                        segments,
-                        runtime_context,
-                        identifier,
-                        &entry,
-                        &mut hot_block,
-                        &mut scratch,
-                    )? {
-                        result.push(record);
-                    }
-                    Ok(())
-                },
-            )
-        });
-        scan_result?;
+        let cache_context = (*identifier, &*runtime_context);
+        let mut last_data_segment_offset = None;
+        time_index.for_each_visible_filtered_entry_in_range(
+            start_ts,
+            end_ts,
+            index_filter,
+            |entry, _index_data| {
+                #[cfg(test)]
+                crate::query::test_hooks::record_projection_attempt();
+                if let Some(record) = Self::project_entry_record_inner(
+                    segments,
+                    cache_context,
+                    &entry,
+                    &mut hot_block,
+                    Some(&mut scratch),
+                    &mut last_data_segment_offset,
+                )? {
+                    result.push(record);
+                }
+                Ok(())
+            },
+        )?;
         Ok(result)
     }
 
@@ -2937,24 +3055,21 @@ impl DataSetInner {
             runtime_context,
             ..
         } = self;
-        let identifier = *identifier;
-        let data_access_time = Instant::now();
-        let scan_result = segments.with_access_time(data_access_time, |segments| {
-            time_index.for_each_visible_entry_in_range(start_ts, end_ts, |entry| {
-                if let Some(data_len) = Self::project_entry_data_len(
-                    segments,
-                    runtime_context,
-                    identifier,
-                    &entry,
-                    &mut hot_block,
-                    &mut scratch,
-                )? {
-                    result.push((entry.timestamp, data_len));
-                }
-                Ok(())
-            })
-        });
-        scan_result?;
+        let cache_context = (*identifier, &*runtime_context);
+        let mut last_data_segment_offset = None;
+        time_index.for_each_visible_entry_in_range(start_ts, end_ts, |entry| {
+            if let Some(data_len) = Self::project_entry_data_len_inner(
+                segments,
+                cache_context,
+                &entry,
+                &mut hot_block,
+                Some(&mut scratch),
+                &mut last_data_segment_offset,
+            )? {
+                result.push((entry.timestamp, data_len));
+            }
+            Ok(())
+        })?;
         Ok(result)
     }
 
@@ -2981,31 +3096,28 @@ impl DataSetInner {
             runtime_context,
             ..
         } = self;
-        let identifier = *identifier;
-        let data_access_time = Instant::now();
-        let scan_result = segments.with_access_time(data_access_time, |segments| {
-            time_index.for_each_visible_filtered_entry_in_range(
-                start_ts,
-                end_ts,
-                index_filter,
-                |entry, _index_data| {
-                    #[cfg(test)]
-                    crate::query::test_hooks::record_projection_attempt();
-                    if let Some(data_len) = Self::project_entry_data_len(
-                        segments,
-                        runtime_context,
-                        identifier,
-                        &entry,
-                        &mut hot_block,
-                        &mut scratch,
-                    )? {
-                        result.push((entry.timestamp, data_len));
-                    }
-                    Ok(())
-                },
-            )
-        });
-        scan_result?;
+        let cache_context = (*identifier, &*runtime_context);
+        let mut last_data_segment_offset = None;
+        time_index.for_each_visible_filtered_entry_in_range(
+            start_ts,
+            end_ts,
+            index_filter,
+            |entry, _index_data| {
+                #[cfg(test)]
+                crate::query::test_hooks::record_projection_attempt();
+                if let Some(data_len) = Self::project_entry_data_len_inner(
+                    segments,
+                    cache_context,
+                    &entry,
+                    &mut hot_block,
+                    Some(&mut scratch),
+                    &mut last_data_segment_offset,
+                )? {
+                    result.push((entry.timestamp, data_len));
+                }
+                Ok(())
+            },
+        )?;
         Ok(result)
     }
 
@@ -3546,6 +3658,96 @@ mod tests {
             ds.try_read_entry_data_len_from_hot_cache(&entry, &hot_block)
                 .unwrap(),
             Some(3)
+        );
+    }
+
+    #[test]
+    fn batch_projection_same_segment_reuses_mapping_without_access_refresh() {
+        use crate::segment::test_hooks as segment_hooks;
+
+        let (_id, _dir, mut ds) = create_with_index_data_and_data_segment_size(
+            "batch_same_segment_access_refresh",
+            4,
+            1,
+            512,
+            512,
+        );
+        let rows = vec![
+            (1i64, vec![1u8; 100]),
+            (2i64, vec![2u8; 100]),
+            (3i64, vec![3u8; 200]),
+            (4i64, vec![4u8; 100]),
+        ];
+        for (ts, data) in &rows {
+            ds.write_with_index_data(*ts, data, &10u32.to_le_bytes())
+                .unwrap();
+        }
+        assert_eq!(
+            ds.segments.total_len(),
+            2,
+            "writes must switch to a second data segment"
+        );
+        let expected_records = rows.clone();
+        let expected_lengths = rows
+            .iter()
+            .map(|(ts, data)| (*ts, data.len() as u32))
+            .collect::<Vec<_>>();
+        let filter = CompiledIndexFilter::compile(
+            &vec![("<I0".to_string(), crate::IndexFilterValue::U64(10))],
+            4,
+        )
+        .unwrap();
+
+        let mut observed = Vec::new();
+        segment_hooks::reset_find_or_open_segment_calls();
+        segment_hooks::reset_access_refreshes();
+        let records = ds.query(1, 4).unwrap();
+        assert_eq!(records, expected_records);
+        observed.push((
+            "query",
+            segment_hooks::access_refreshes(),
+            segment_hooks::find_or_open_segment_calls(),
+        ));
+
+        segment_hooks::reset_find_or_open_segment_calls();
+        segment_hooks::reset_access_refreshes();
+        let records = ds.query_with_index_filter(1, 4, &filter).unwrap();
+        assert_eq!(records, expected_records);
+        observed.push((
+            "query_with_index_filter",
+            segment_hooks::access_refreshes(),
+            segment_hooks::find_or_open_segment_calls(),
+        ));
+
+        segment_hooks::reset_find_or_open_segment_calls();
+        segment_hooks::reset_access_refreshes();
+        let lengths = ds.query_length(1, 4).unwrap();
+        assert_eq!(lengths, expected_lengths);
+        observed.push((
+            "query_length",
+            segment_hooks::access_refreshes(),
+            segment_hooks::find_or_open_segment_calls(),
+        ));
+
+        segment_hooks::reset_find_or_open_segment_calls();
+        segment_hooks::reset_access_refreshes();
+        let lengths = ds.query_length_with_index_filter(1, 4, &filter).unwrap();
+        assert_eq!(lengths, expected_lengths);
+        observed.push((
+            "query_length_with_index_filter",
+            segment_hooks::access_refreshes(),
+            segment_hooks::find_or_open_segment_calls(),
+        ));
+
+        assert_eq!(
+            observed,
+            vec![
+                ("query", 2, 4),
+                ("query_with_index_filter", 2, 4),
+                ("query_length", 2, 4),
+                ("query_length_with_index_filter", 2, 4),
+            ],
+            "one access refresh per segment run including the switch, one registry lookup per raw row"
         );
     }
 
@@ -6798,6 +7000,38 @@ mod tests {
             crate::compress::COMPRESS_TYPE_ZSTD,
             index_continuous,
             256 * 1024,
+            4 * 1024,
+            0,
+            0,
+            false,
+            index_data_size,
+            0,
+        )
+        .unwrap();
+        (id, dir, ds)
+    }
+
+    fn create_with_index_data_and_data_segment_size(
+        name: &str,
+        index_data_size: u32,
+        index_continuous: u8,
+        data_segment_size: u64,
+        initial_data_segment_size: u64,
+    ) -> (DataSetKey, PathBuf, DataSetInner) {
+        let dir = temp_dir(name);
+        let id = DataSetKey {
+            name: name.into(),
+            dataset_type: "data".into(),
+        };
+        let ds = DataSetInner::create_with_compression(
+            id.clone(),
+            dir.clone(),
+            data_segment_size,
+            4 * 1024 * 1024,
+            6,
+            crate::compress::COMPRESS_TYPE_ZSTD,
+            index_continuous,
+            initial_data_segment_size,
             4 * 1024,
             0,
             0,

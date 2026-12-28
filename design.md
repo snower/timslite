@@ -64,7 +64,7 @@
 
 **批量记录查询**: [`query` 按段扫描](docs/superpowers/specs/2026-12-11-query-record-segment-scan-design.md)，精确时间戳范围保留原游标路径。
 
-**分段空闲关闭**: [后台任务](docs/design/background-and-cache.md)按普通 Dataset 的每个数据段、索引段独立回收空闲 mmap，不影响 Dataset handle；[API 活动时间](docs/design/query-iterator.md)与回收独立，惰性索引游标同段推进不取时。Journal 不参与此策略。
+**分段空闲关闭**: [后台任务](docs/design/background-and-cache.md)按普通 Dataset 的每个数据段、索引段独立回收空闲 mmap，不影响 Dataset handle；[API 活动时间](docs/design/query-iterator.md)与回收独立，惰性查询在同一已打开的索引段或数据段内继续读取时不取时。Journal 不参与此策略。
 
 ### 按功能查找
 - **写入数据**: [数据段管理](docs/design/data-segment.md) → [数据集操作·写入流程](docs/design/dataset-operations.md#九写入流程详解) → [压缩策略](docs/design/compression.md)
