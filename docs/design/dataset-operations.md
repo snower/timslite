@@ -608,17 +608,17 @@ read(timestamp) → Option<(i64, Vec<u8>)>
 > - `out_data` 由 `libc::malloc` 分配, C 侧通过 `tmsl_data_free` 释放; `tmsl_iter_free_data` 仅作为兼容别名保留
 >
 > **latest 读取**:
-> - `read_latest()` 直接复用内存中的 `latest_written_timestamp: Option<i64>`; `None` 表示 dataset 尚未写入过任何 record
+> - `read_latest()` 点读内存提交水位对应的精确时间戳；空库水位为 `i64::MIN`，因无对应记录仍返回 `None`。
 > - 如果最大已写时间戳对应的 index entry 已被 delete 标记为 filler, `read_latest()` 仍返回 `None` (不会回退到更早的有效记录)
 > - FFI 保留独立的 `tmsl_dataset_read_latest` API; `tmsl_dataset_read(dataset, -1, ...)` 读取精确 timestamp `-1`
 >
-> **retention 语义**: `retention_window == 0` 时不产生 threshold。scale 为 `0` 时, `latest_written_timestamp = Some(latest)` 的 legacy 数据集以 `latest.saturating_sub(retention_window as i64)` 为可见性下界; `None` 时没有 threshold。非零 scale 的数据集以持久化单调 floor 和 current wall-clock candidate 的最大值为下界。`retention_window` 在进入计算前必须已校验为 `0..=i64::MAX`。`read(ts)` 仅在 `ts < threshold` 时返回 `Ok(None)`; `query/query_iter/query_index_entries` 将 start 钳制到 threshold。`read_entry_at_index(entry)` 是 crate 内部低层读取 helper, 调用方必须先通过 public 入口或已钳制的 index 查询确定 entry 可见。
+> **retention 语义**: `retention_window == 0` 时不产生 threshold。scale 为 `0` 时，legacy 数据集以 `latest.saturating_sub(retention_window as i64)` 为可见性下界；空库得到 `i64::MIN`，不会排除合法时间戳。非零 scale 的数据集以持久化单调 floor 和 current wall-clock candidate 的最大值为下界。`retention_window` 在进入计算前必须已校验为 `0..=i64::MAX`。`read(ts)` 仅在 `ts < threshold` 时返回 `Ok(None)`; `query/query_iter/query_index_entries` 将 start 钳制到 threshold。`read_entry_at_index(entry)` 是 crate 内部低层读取 helper, 调用方必须先通过 public 入口或已钳制的 index 查询确定 entry 可见。
 
 ### 10.4 `latest_written_timestamp`
 
 数据集实例维护的最高已写时间戳:
-- `DataSet::create` 后初始化为 `None`
-- 每次正常写入 (`latest_written_timestamp` 为 `None` 或 `timestamp > latest`) 更新为 `Some(timestamp)`
+- `DataSet::create` 后原子水位初始化为 `i64::MIN`。公开 getter 保留 `Option<i64>` 签名，空库与写入了 `i64::MIN` 都返回 `Some(i64::MIN)`；不能用 getter 判断空库。`inspect` 的可选字段仍以索引范围区分空库。
+- 每次正常写入（首次写入或 `timestamp > latest`）发布新水位；遇到 `i64::MIN` 时写侧依据实际索引槽判断是否为首次写入，而不是把该值当作保留哨兵。
 - 纠正写 (`latest_written_timestamp == Some(timestamp)`) / 乱序写 (`timestamp < latest`) / `delete(latest)` 不改变
 - `open` 时通过 `recover_latest_timestamp` 从最新索引分段文件的最后一条 entry 恢复; 若该 entry 是 delete/filler 哨兵, 其 timestamp 仍然是 `latest_written_timestamp`
 - 索引 entry 在写入路径中直接追加到 mmap-backed IndexSegment; `open` 恢复只需要读取最新非空 index segment 文件的最后一条 entry
@@ -657,10 +657,10 @@ read(timestamp) → Option<(i64, Vec<u8>)>
 `timestamp_units_per_seconds == 0` 保持 legacy 行为:
 
 ```
-expiration_threshold = latest_written_timestamp.map(|latest| latest.saturating_sub(retention_window as i64))
+expiration_threshold = committed_timestamp.saturating_sub(retention_window as i64)
 ```
 
-- `latest_written_timestamp` 是数据集写入过的最大时间戳; `None` 表示从未写入, 因而没有阈值也不回收
+- 空库的 legacy 阈值为 `i64::MIN`，没有时间戳会过期，也不执行物理回收。
 - `saturating_sub` 防止下溢; `retention_window as i64` 已在进入计算前校验
 - legacy 数据集不读取 wall clock, 也不使用或推进持久化 floor
 
@@ -679,8 +679,8 @@ expiration_threshold = max(persisted_retention_floor, candidate_floor)
 DataSet::reclaim_expired_segments():
   1. if retention_window == 0 → return Ok(0)
    2. scale == 0:
-      if latest_written_timestamp is None → return Ok(0)
-      threshold = latest_written_timestamp.unwrap().saturating_sub(retention_window as i64)
+      if no materialized write → return Ok(0)
+      threshold = committed_timestamp.saturating_sub(retention_window as i64)
       scale != 0:
       checked i128 计算 current Unix seconds * scale, 得到 candidate_floor
       threshold = max(persisted_retention_floor, candidate_floor)

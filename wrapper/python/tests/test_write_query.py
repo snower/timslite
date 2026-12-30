@@ -196,7 +196,7 @@ class TestExtendedAPI:
         with timslite.Store.open(tmpdir) as store:
             store.create_dataset("latest_empty", "data")
             ds = store.open_dataset("latest_empty", "data")
-            assert ds.latest_timestamp is None
+            assert ds.latest_timestamp == -(2**63)
             assert ds.read_latest() is None
             assert ds.read(-1) is None
 

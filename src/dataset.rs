@@ -6,8 +6,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bg::{DataSetFlushTarget, SegmentDirtySink, SegmentFlushQueue, SegmentFlushTarget};
@@ -23,7 +23,7 @@ use crate::header::{TIMESTAMP_MAX_SENTINEL, TIMESTAMP_MIN_SENTINEL};
 use crate::index::segment::{last_entry_timestamp, IndexEntry, IndexSegment, BLOCK_OFFSET_FILLER};
 use crate::index::{
     ArchivedIndexTimestampRangeSink, IndexCursorEntry, IndexCursorSpec, IndexEntryPosition,
-    IndexEntryReadGuard, IndexForwardWriter, PreparedIndexDataUpdate, TimeIndex,
+    IndexEntryReadGuard, IndexForwardWriter, IndexReader, PreparedIndexDataUpdate, TimeIndex,
 };
 use crate::journal::JournalRecordKind;
 use crate::meta::DataSetMeta;
@@ -392,45 +392,34 @@ fn read_reference_changed() -> TmslError {
 /// Atomically published committed timestamp shared by `DataSet` and the
 /// locked `DataSetInner` state.
 #[derive(Clone)]
-struct CommittedTimestamp {
-    inner: Arc<CommittedTimestampInner>,
-}
-
-struct CommittedTimestampInner {
-    value: AtomicI64,
-    present: AtomicBool,
-}
+struct CommittedTimestamp(Arc<AtomicI64>);
 
 impl CommittedTimestamp {
     fn new(initial: Option<i64>) -> Self {
-        let state = Self {
-            inner: Arc::new(CommittedTimestampInner {
-                value: AtomicI64::new(0),
-                present: AtomicBool::new(false),
-            }),
-        };
-        if let Some(timestamp) = initial {
-            state.publish(timestamp);
-        }
-        state
+        Self(Arc::new(AtomicI64::new(initial.unwrap_or(i64::MIN))))
     }
 
-    fn load(&self) -> Option<i64> {
-        if self.inner.present.load(Ordering::Acquire) {
-            Some(self.inner.value.load(Ordering::Acquire))
-        } else {
-            None
-        }
+    fn load(&self) -> i64 {
+        self.0.load(Ordering::Acquire)
     }
 
     fn publish(&self, timestamp: i64) {
-        // Publish the value before marking it present so a reader that observes
-        // `present` also observes a published timestamp.
-        self.inner.value.store(timestamp, Ordering::Release);
-        if !self.inner.present.load(Ordering::Acquire) {
-            self.inner.present.store(true, Ordering::Release);
-        }
+        self.0.store(timestamp, Ordering::Release);
     }
+}
+
+/// When the watermark is MIN, only the index can distinguish an empty dataset
+/// from a materialized MIN slot (including a deleted slot). Used under writer
+/// serialization, never on the lock-free watermark getter.
+fn materialized_latest(timestamp: i64, index: &IndexReader) -> Result<Option<i64>> {
+    if timestamp != i64::MIN {
+        return Ok(Some(timestamp));
+    }
+    let Some(segment) = index.point_segment(timestamp)? else {
+        return Ok(None);
+    };
+    let entry = segment.lock_checked_entry(timestamp)?;
+    Ok(entry.map(|_| timestamp))
 }
 
 /// Shared read-side state for a single `DataSet` instance.
@@ -443,40 +432,16 @@ struct DatasetSharedState {
     inner: Arc<DatasetSharedStateInner>,
 }
 
-fn duration_to_saturating_nanos(duration: Duration) -> i64 {
-    let nanos = duration.as_nanos();
-    if nanos > i64::MAX as u128 {
-        i64::MAX
-    } else {
-        nanos as i64
-    }
-}
+static ACTIVITY_START: LazyLock<Instant> = LazyLock::new(Instant::now);
 
-fn instant_to_activity_offset(epoch: Instant, at: Instant) -> i64 {
-    if at >= epoch {
-        duration_to_saturating_nanos(at.duration_since(epoch))
-    } else {
-        -duration_to_saturating_nanos(epoch.duration_since(at))
-    }
-}
-
-fn activity_offset_to_instant(epoch: Instant, offset: i64) -> Instant {
-    if offset >= 0 {
-        epoch
-            .checked_add(Duration::from_nanos(offset as u64))
-            .unwrap_or(epoch)
-    } else {
-        epoch
-            .checked_sub(Duration::from_nanos(offset.unsigned_abs()))
-            .unwrap_or(epoch)
-    }
+fn activity_elapsed_nanos() -> u64 {
+    u64::try_from(ACTIVITY_START.elapsed().as_nanos()).unwrap_or(u64::MAX)
 }
 
 struct DatasetSharedStateInner {
     id: DataSetKey,
     closed: AtomicBool,
-    activity_epoch: Instant,
-    activity_offset_nanos: AtomicI64,
+    activity_offset_nanos: AtomicU64,
     retention_window: u64,
     timestamp_units_per_seconds: u64,
     committed_timestamp: CommittedTimestamp,
@@ -494,13 +459,11 @@ impl DatasetSharedState {
         committed_timestamp: CommittedTimestamp,
         dataset_state: SharedDatasetState,
     ) -> Self {
-        let activity_epoch = Instant::now();
         Self {
             inner: Arc::new(DatasetSharedStateInner {
                 id,
                 closed: AtomicBool::new(false),
-                activity_epoch,
-                activity_offset_nanos: AtomicI64::new(0),
+                activity_offset_nanos: AtomicU64::new(activity_elapsed_nanos()),
                 retention_window,
                 timestamp_units_per_seconds,
                 committed_timestamp,
@@ -531,26 +494,21 @@ impl DatasetSharedState {
     }
 
     fn touch(&self) {
-        self.observe_activity_at(Instant::now());
-    }
-
-    fn observe_activity_at(&self, at: Instant) {
-        let offset = instant_to_activity_offset(self.inner.activity_epoch, at);
         self.inner
             .activity_offset_nanos
-            .fetch_max(offset, Ordering::AcqRel);
+            .store(activity_elapsed_nanos(), Ordering::Relaxed);
     }
 
     fn last_used_at(&self) -> Instant {
-        let offset = self.inner.activity_offset_nanos.load(Ordering::Acquire);
-        activity_offset_to_instant(self.inner.activity_epoch, offset)
+        let offset = self.inner.activity_offset_nanos.load(Ordering::Relaxed);
+        *ACTIVITY_START + Duration::from_nanos(offset)
     }
 
     fn retention_window(&self) -> u64 {
         self.inner.retention_window
     }
 
-    fn latest_written_timestamp(&self) -> Option<i64> {
+    fn latest_written_timestamp(&self) -> i64 {
         self.inner.committed_timestamp.load()
     }
 
@@ -606,9 +564,7 @@ impl DatasetSharedState {
             ))
         })?;
         if self.inner.timestamp_units_per_seconds == 0 {
-            return Ok(self
-                .latest_written_timestamp()
-                .map(|latest| latest.saturating_sub(window)));
+            return Ok(Some(self.latest_written_timestamp().saturating_sub(window)));
         }
         let candidate = self.wall_clock_timestamp()?.saturating_sub(window);
         let persisted = self.inner.dataset_state.snapshot().retention_floor;
@@ -628,10 +584,10 @@ impl DatasetSharedState {
 
     #[cfg(test)]
     fn set_last_used_at_for_test(&self, at: Instant) {
-        let offset = instant_to_activity_offset(self.inner.activity_epoch, at);
+        let offset = at.checked_duration_since(*ACTIVITY_START).unwrap();
         self.inner
             .activity_offset_nanos
-            .store(offset, Ordering::Release);
+            .store(u64::try_from(offset.as_nanos()).unwrap(), Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -871,9 +827,7 @@ impl DataSet {
         end_ts: i64,
     ) -> Result<Option<IndexEntry>> {
         self.shared_state.ensure_open()?;
-        let Some(committed) = self.latest_written_timestamp() else {
-            return Ok(None);
-        };
+        let committed = self.committed_timestamp.load();
         Ok(self
             .seek_index(
                 start_ts,
@@ -1134,11 +1088,7 @@ impl DataSet {
             let index_writer = self.lock_index_writer()?;
             self.shared_state.ensure_open()?;
             self.ensure_index_writable()?;
-            if !creates_record
-                || self
-                    .latest_written_timestamp()
-                    .is_some_and(|latest| timestamp <= latest)
-            {
+            if !creates_record || timestamp <= self.committed_timestamp.load() {
                 let notify = match mutation {
                     RecordMutation::Write => {
                         data_writer.write_inner(timestamp, data, index_data)?
@@ -1168,11 +1118,8 @@ impl DataSet {
         drop(data_writer);
         self.shared_state.ensure_open()?;
         self.ensure_index_writable()?;
-        if let Err(error) = publish(
-            &mut index_writer,
-            self.latest_written_timestamp(),
-            &mut prepared,
-        ) {
+        let previous = materialized_latest(self.committed_timestamp.load(), &self.index_reader)?;
+        if let Err(error) = publish(&mut index_writer, previous, &mut prepared) {
             if index_writer.is_failed() {
                 // An uncertain partial publication fences all mutation paths.
                 self.index_publication_failed.store(true, Ordering::Release);
@@ -1441,10 +1388,7 @@ impl DataSet {
 
     pub fn read_latest(&self) -> Result<Option<(i64, Vec<u8>)>> {
         self.begin_read()?;
-        match self.latest_written_timestamp() {
-            Some(timestamp) => self.read_point(timestamp),
-            None => Ok(None),
-        }
+        self.read_point(self.committed_timestamp.load())
     }
 
     /// Read a record with its fixed-length index data.
@@ -1475,10 +1419,7 @@ impl DataSet {
     #[allow(clippy::type_complexity)]
     pub fn read_latest_with_index_data(&self) -> Result<Option<(i64, Vec<u8>, Vec<u8>)>> {
         self.begin_read()?;
-        match self.latest_written_timestamp() {
-            Some(timestamp) => self.read_point_with_index_data(timestamp),
-            None => Ok(None),
-        }
+        self.read_point_with_index_data(self.committed_timestamp.load())
     }
 
     /// Read only the custom index data for an exact existing timestamp.
@@ -1490,12 +1431,8 @@ impl DataSet {
     /// Read the custom index data for the latest written timestamp.
     pub fn read_latest_index_data(&self) -> Result<Option<(i64, Vec<u8>)>> {
         self.begin_read()?;
-        match self.latest_written_timestamp() {
-            Some(timestamp) => {
-                self.with_point_index(timestamp, |guard| Ok((timestamp, guard.index_data()?)))
-            }
-            None => Ok(None),
-        }
+        let timestamp = self.committed_timestamp.load();
+        self.with_point_index(timestamp, |guard| Ok((timestamp, guard.index_data()?)))
     }
 
     pub fn read_exist(&self, timestamp: i64) -> Result<bool> {
@@ -1557,10 +1494,7 @@ impl DataSet {
     ) -> Result<Option<(i64, Vec<u8>)>> {
         self.begin_read()?;
         index_filter.validate_size(self.index_data_size)?;
-        match self.latest_written_timestamp() {
-            Some(timestamp) => self.read_point_with_filter(timestamp, index_filter),
-            None => Ok(None),
-        }
+        self.read_point_with_filter(self.committed_timestamp.load(), index_filter)
     }
 
     /// Check whether an exact timestamp has visible data matching `filter`.
@@ -1974,8 +1908,9 @@ impl DataSet {
             .unwrap_or(false)
     }
 
+    /// Latest successfully written timestamp, or `Some(i64::MIN)` when empty.
     pub fn latest_written_timestamp(&self) -> Option<i64> {
-        self.committed_timestamp.load()
+        Some(self.committed_timestamp.load())
     }
 
     pub fn reclaim_expired_segments(&self) -> Result<usize> {
@@ -2769,7 +2704,7 @@ impl DataSetInner {
         validate_record_data_len(data.len())?;
         self.ensure_not_expired(timestamp)?;
 
-        let latest = self.latest_written_timestamp();
+        let latest = self.materialized_latest()?;
 
         // Correction write: same timestamp as latest; in-place overwrite in
         // the last pending raw block of the latest data segment.
@@ -2785,7 +2720,7 @@ impl DataSetInner {
         }
 
         // Normal write: timestamp > latest
-        self.write_forward(timestamp, data, index_data)
+        self.write_forward(latest, timestamp, data, index_data)
     }
 
     /// Shared forward-write path for `write` and forward `append`.
@@ -2796,12 +2731,12 @@ impl DataSetInner {
     /// entry is materialized.
     fn write_forward(
         &mut self,
+        previous_latest: Option<i64>,
         timestamp: i64,
         data: &[u8],
         index_data: Option<&[u8]>,
     ) -> Result<WriteOutcome> {
         let entry = self.prepare_forward_record(timestamp, data)?;
-        let previous_latest = self.latest_written_timestamp();
         let mut index_sink = self.dataset_state.index_archive_sink();
         if self.config.index_continuous == 0 {
             self.time_index
@@ -2960,8 +2895,7 @@ impl DataSetInner {
     ) -> Result<Option<AppendOutcome>> {
         validate_record_data_len(data.len())?;
         self.ensure_not_expired(timestamp)?;
-        let latest = self.latest_written_timestamp();
-        if latest.is_some_and(|latest| timestamp < latest) {
+        if timestamp < self.committed_timestamp.load() {
             return Err(TmslError::InvalidData(
                 "append timestamp is older than latest_written_timestamp".into(),
             ));
@@ -2969,8 +2903,9 @@ impl DataSetInner {
         if data.is_empty() {
             return Ok(None);
         }
+        let latest = self.materialized_latest()?;
         if latest.is_none_or(|latest| timestamp > latest) {
-            let outcome = self.write_forward(timestamp, data, index_data)?;
+            let outcome = self.write_forward(latest, timestamp, data, index_data)?;
             return Ok(Some(AppendOutcome {
                 index_entry: outcome.index_entry,
                 data_offset: 0,
@@ -3248,7 +3183,7 @@ impl DataSetInner {
         timestamp: i64,
         cache: Option<&BlockCache>,
     ) -> Result<DeleteOutcome> {
-        if self.latest_written_timestamp().is_none() {
+        if self.materialized_latest()?.is_none() {
             return Err(TmslError::NotFound(format!(
                 "no entry to delete at timestamp {} (dataset is empty)",
                 timestamp
@@ -3329,9 +3264,7 @@ impl DataSetInner {
 
     /// Read the record at latest_written_timestamp without searching backward.
     pub fn read_latest(&mut self) -> Result<Option<(i64, Vec<u8>)>> {
-        let Some(timestamp) = self.latest_written_timestamp() else {
-            return Ok(None);
-        };
+        let timestamp = self.committed_timestamp.load();
         let cache = self.scoped_block_cache();
         self.read_with_cache(timestamp, cache.as_deref())
     }
@@ -3368,10 +3301,7 @@ impl DataSetInner {
     /// Read the latest record with its index data; no fallback when deleted.
     #[allow(clippy::type_complexity)]
     pub fn read_latest_with_index_data(&mut self) -> Result<Option<(i64, Vec<u8>, Vec<u8>)>> {
-        let Some(timestamp) = self.latest_written_timestamp() else {
-            return Ok(None);
-        };
-        self.read_with_index_data(timestamp)
+        self.read_with_index_data(self.committed_timestamp.load())
     }
 
     /// Read only a copy of the custom index data for an exact timestamp.
@@ -3390,10 +3320,7 @@ impl DataSetInner {
 
     /// Read the latest written timestamp's custom index data; no fallback.
     pub fn read_latest_index_data(&mut self) -> Result<Option<(i64, Vec<u8>)>> {
-        let Some(timestamp) = self.latest_written_timestamp() else {
-            return Ok(None);
-        };
-        self.read_index_data(timestamp)
+        self.read_index_data(self.committed_timestamp.load())
     }
 
     /// Check if index entry exists for the given timestamp.
@@ -3466,10 +3393,7 @@ impl DataSetInner {
         index_filter: &CompiledIndexFilter,
     ) -> Result<Option<(i64, Vec<u8>)>> {
         index_filter.validate_size(self.config.index_data_size)?;
-        let Some(timestamp) = self.latest_written_timestamp() else {
-            return Ok(None);
-        };
-        self.read_with_index_filter(timestamp, index_filter)
+        self.read_with_index_filter(self.committed_timestamp.load(), index_filter)
     }
 
     /// Check whether an exact timestamp has visible data matching `filter`.
@@ -4575,12 +4499,20 @@ impl DataSetInner {
         self.config.enable_journal
     }
 
-    /// Latest successfully written timestamp (None = dataset is empty).
+    /// Latest successfully written timestamp, or `Some(i64::MIN)` when empty.
     ///
     /// Recovered from index segments on `open`, then maintained in memory.
     /// Used by `read_latest()` and retention threshold calculation.
     pub fn latest_written_timestamp(&self) -> Option<i64> {
-        self.committed_timestamp.load()
+        Some(self.committed_timestamp.load())
+    }
+
+    fn materialized_latest(&self) -> Result<Option<i64>> {
+        let timestamp = self.committed_timestamp.load();
+        if timestamp != i64::MIN {
+            return Ok(Some(timestamp));
+        }
+        materialized_latest(timestamp, &self.time_index.reader())
     }
 
     /// Current wall-clock timestamp mapped into dataset timestamp units.
@@ -4627,6 +4559,9 @@ impl DataSetInner {
         let Some(threshold) = self.retention_threshold()? else {
             return Ok(0);
         };
+        if self.config.timestamp_units_per_seconds == 0 && self.materialized_latest()?.is_none() {
+            return Ok(0);
+        }
         if self.config.timestamp_units_per_seconds != 0 {
             // Floor durability precedes physical reclaim: rollback, restart or a
             // failed reclaim must never lower the effective floor.
@@ -4714,7 +4649,9 @@ impl DataSetInner {
 
         let persisted_floor = self.dataset_state.snapshot().retention_floor;
         let state = DataSetState {
-            latest_written_timestamp: self.latest_written_timestamp(),
+            latest_written_timestamp: self
+                .latest_written_timestamp()
+                .filter(|&timestamp| timestamp != i64::MIN || max_timestamp.is_some()),
             retention_floor: (persisted_floor != TIMESTAMP_MIN_SENTINEL).then_some(persisted_floor),
             open_data_segments: self.segments.open_len() as u32,
             data_segments: self.segments.total_len() as u32,
@@ -5098,7 +5035,7 @@ mod tests {
                 ),
             )
             .is_err());
-        assert_eq!(dataset.latest_written_timestamp(), None);
+        assert_eq!(dataset.latest_written_timestamp(), Some(i64::MIN));
         assert_eq!(dataset.read(10).unwrap(), None);
         for error in [
             dataset.write(11, b"forward").unwrap_err(),
@@ -5455,30 +5392,89 @@ mod tests {
     }
 
     #[test]
-    fn older_activity_observation_does_not_overwrite_newer_last_used_at() {
-        let dataset = DataSet::new(make_cache_dataset("activity_monotonic_fetch_max"));
+    fn new_dataset_records_creation_time_relative_to_shared_start() {
+        let _first = make_cache_dataset("activity_first_dataset");
+        let before = Instant::now();
+        let dataset = make_cache_dataset("activity_second_dataset");
+        assert!((before..=Instant::now()).contains(&dataset.last_used_at()));
+        assert!(
+            dataset
+                .shared_state
+                .inner
+                .activity_offset_nanos
+                .load(Ordering::Relaxed)
+                > 0
+        );
+    }
+
+    #[test]
+    fn touch_replaces_last_used_at_with_current_time() {
+        let dataset = DataSet::new(make_cache_dataset("activity_overwrite"));
         let newer = Instant::now() + Duration::from_secs(60);
         dataset.set_last_used_at_for_test(newer);
+        let before = Instant::now();
         dataset.touch().unwrap();
-        assert_eq!(
-            dataset.last_used_at(),
-            newer,
-            "older activity observation must not rewind newer last_used_at"
-        );
+        assert!((before..=Instant::now()).contains(&dataset.last_used_at()));
     }
 
     #[test]
     fn latest_timestamp_retains_full_domain_and_survives_delete_and_close() {
         let dataset = DataSet::new(make_cache_dataset("latest_timestamp_domain"));
-        assert_eq!(dataset.latest_written_timestamp(), None);
+        assert_eq!(dataset.latest_written_timestamp(), Some(i64::MIN));
+        assert_eq!(dataset.read_latest().unwrap(), None);
         dataset.write(i64::MIN, b"minimum").unwrap();
         assert_eq!(dataset.latest_written_timestamp(), Some(i64::MIN));
+        assert_eq!(
+            dataset.read_latest().unwrap(),
+            Some((i64::MIN, b"minimum".to_vec()))
+        );
         dataset.write(-1, b"minus one").unwrap();
         dataset.delete(-1).unwrap();
         assert_eq!(dataset.latest_written_timestamp(), Some(-1));
         assert_eq!(dataset.read_latest().unwrap(), None);
         dataset.close().unwrap();
         assert_eq!(dataset.latest_written_timestamp(), Some(-1));
+    }
+
+    #[test]
+    fn minimum_timestamp_can_be_first_append_and_recovered() {
+        for continuous in [0, 1] {
+            let (key, dir, inner) = create_with_index_layout(
+                &format!("minimum_first_append_{continuous}"),
+                0,
+                continuous,
+                4096,
+                0,
+            );
+            let dataset = DataSet::new(inner);
+            dataset.close().unwrap();
+            let dataset = DataSet::open(key.clone(), dir.clone()).unwrap();
+            assert_eq!(dataset.latest_written_timestamp(), Some(i64::MIN));
+            assert_eq!(dataset.read_latest().unwrap(), None);
+            assert_eq!(
+                dataset.inspect().unwrap().state.latest_written_timestamp,
+                None
+            );
+            dataset.append(i64::MIN, b"a").unwrap();
+            dataset.append(i64::MIN, b"b").unwrap();
+            dataset.close().unwrap();
+
+            let reopened = DataSet::open(key, dir).unwrap();
+            assert_eq!(reopened.latest_written_timestamp(), Some(i64::MIN));
+            assert_eq!(
+                reopened.read_latest().unwrap(),
+                Some((i64::MIN, b"ab".to_vec()))
+            );
+            reopened.delete(i64::MIN).unwrap();
+            assert_eq!(reopened.read_latest().unwrap(), None);
+            assert_eq!(
+                reopened.inspect().unwrap().state.latest_written_timestamp,
+                Some(i64::MIN)
+            );
+            assert!(reopened.append(i64::MIN, b"deleted").is_err());
+            reopened.write(i64::MIN + 1, b"next").unwrap();
+            assert_eq!(reopened.latest_written_timestamp(), Some(i64::MIN + 1));
+        }
     }
 
     #[test]
@@ -7844,7 +7840,7 @@ mod tests {
         )
         .unwrap();
 
-        // latest_written_timestamp is None, so the legacy threshold would be
+        // No timestamp has been written, so the legacy threshold would be
         // "no limit"; the wall-clock floor (now * 1000 - 50_000) must reject ts 100.
         assert!(matches!(ds.write(100, b"old"), Err(TmslError::Expired(_))));
 
@@ -8785,7 +8781,7 @@ mod tests {
         .unwrap();
 
         // Empty dataset
-        assert_eq!(ds.latest_written_timestamp(), None);
+        assert_eq!(ds.latest_written_timestamp(), Some(i64::MIN));
 
         // First write sets latest
         ds.write(100, b"a").unwrap();
@@ -8859,7 +8855,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(ds.latest_written_timestamp(), None);
+        assert_eq!(ds.latest_written_timestamp(), Some(i64::MIN));
         assert!(ds.read_latest().unwrap().is_none());
         assert!(ds.read(-1).unwrap().is_none());
     }
@@ -9801,14 +9797,8 @@ mod tests {
             .is_err());
     }
 
-    fn stale_instant() -> Instant {
-        Instant::now()
-            .checked_sub(std::time::Duration::from_secs(60))
-            .unwrap()
-    }
-
     fn mark_dataset_stale(ds: &DataSet) -> Instant {
-        let stale = stale_instant();
+        let stale = *ACTIVITY_START;
         ds.set_last_used_at_for_test(stale);
         stale
     }
@@ -10326,7 +10316,7 @@ mod tests {
                 seg.write().unwrap().set_last_accessed_at(stale);
             }
         }
-        ds.set_last_used_at_for_test(stale);
+        let stale = mark_dataset_stale(&ds);
         ds.idle_close_expired_segments(Duration::ZERO).unwrap();
         let after = ds.inspect().unwrap().state;
         assert_eq!(after.open_data_segments, before.open_data_segments);

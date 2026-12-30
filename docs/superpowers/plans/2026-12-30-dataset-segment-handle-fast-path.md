@@ -55,9 +55,9 @@
 
 ### Task 4: 原子活动时间、文档与整体验证
 
-**Interfaces:** 共享状态仍返回 `last_used_at(&self) -> Instant`，公开 getter 不变。`touch(&self)` 以实例单调时钟基准记录饱和纳秒偏移，原子 `fetch_max` 保证竞争下不倒退；测试时间设置器保留可注入的早于基准的时间（用带符号偏移）。独立的可替换 cache 引用用 `RwLock<Option<Arc<BlockCache>>>`，不更改全局缓存协议。
+**Interfaces:** 共享状态仍返回 `last_used_at(&self) -> Instant`，公开 getter 不变。所有 Dataset 共享一个懒初始化的时钟基准。创建和 `touch(&self)` 都记录相对基准的无符号纳秒偏移，活动时间的原子读写使用 `Relaxed`，不比较已有值。独立的可替换 cache 引用用 `RwLock<Option<Arc<BlockCache>>>`，不更改全局缓存协议。
 
-- [x] 原子活动时间较旧写入不能覆盖较新时间的回归，以及 `latest_timestamp_does_not_wait_for_dataset_inner`、idle-close 计时和 retention 交错回归均通过。
+- [x] 验证新 Dataset 从共享基准记录创建时间，且 `touch()` 以当前时间覆盖较新的值；保留 `latest_timestamp_does_not_wait_for_dataset_inner`、idle-close 计时和 retention 交错回归。
 - [x] 以 `DatasetSharedState` 表达共享所有权，原子记录 API 活动时间，缓存句柄使用 `RwLock`。同步设计文档和本计划。
 - [x] `cargo fmt -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test -- --test-threads=1`、`git diff --check` 均退出 0；全套 1,424 通过、0 失败、2 忽略。
 - [x] 使用两套 `CARGO_TARGET_DIR` 与同一 `bench_dataset_locking`，最终版本与本轮修改前的工作树快照按均衡顺序跑 12 对，24 次均退出 0。

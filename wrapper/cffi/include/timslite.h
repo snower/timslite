@@ -408,12 +408,13 @@ int tmsl_dataset_flush(void* dataset, char* err_buf, size_t err_buf_len);
  *
  * This is not necessarily the latest valid/undeleted record. Deleting the
  * current maximum timestamp keeps this value unchanged.
+ * An empty dataset returns INT64_MIN, which is also a valid timestamp.
  *
  * @param dataset      Opaque dataset pointer.
  * @param out_ts       Output: maximum written timestamp (valid when return=0).
  * @param err_buf      Buffer for error message.
  * @param err_buf_len  Length of error buffer.
- * @return 0=success, 1=empty dataset, -1=error.
+ * @return 0=success, -1=error.
  */
 int tmsl_dataset_latest_timestamp(void* dataset, int64_t* out_ts,
                                   char* err_buf, size_t err_buf_len);

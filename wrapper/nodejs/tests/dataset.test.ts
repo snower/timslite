@@ -152,7 +152,7 @@ describe("dataset", () => {
       withStore((store) => {
         store.createDataset("test", "data");
         const ds = store.openDataset("test", "data");
-        assert.equal(ds.latestTimestamp, null);
+        assert.equal(ds.latestTimestamp, -(2n ** 63n));
         ds.write(10n, Buffer.from("data"));
         assert.equal(ds.latestTimestamp, 10n);
         ds.write(20n, Buffer.from("more"));

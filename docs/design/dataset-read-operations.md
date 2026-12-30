@@ -70,7 +70,7 @@ pub fn read_latest(&self) -> Result<Option<(i64, Vec<u8>)>>
 读取 `latest_written_timestamp` 对应的完整记录。
 
 **语义**:
-- `latest_written_timestamp: Option<i64>` 为 `None` 时返回 `Ok(None)`
+- 读取提交水位指向的精确时间戳；空库水位为 `i64::MIN`，没有对应记录时返回 `Ok(None)`。
 - 最大已写 timestamp 对应 entry 不存在、已删除、为 filler 或已过期时返回 `Ok(None)`, 不回退到更早有效记录
 - `read_latest()` 是显式 latest 读取入口；`read(-1)` 读取精确 timestamp `-1`
 

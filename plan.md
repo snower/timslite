@@ -85,8 +85,11 @@
 
 - [x] Dataset 细粒度锁：独立读路径、双写者锁流水线和可撤销的关闭协议。见[设计](docs/design/dataset-fine-grained-locking.md)、[规格](docs/superpowers/specs/2026-12-29-dataset-fine-grained-locking-design.md)及[实施计划与基准](docs/superpowers/plans/2026-12-29-dataset-fine-grained-locking.md)。
 - [x] Dataset 段句柄快路径：同段复用句柄，关闭或引用冲突直接报错。见[规格](docs/superpowers/specs/2026-12-30-dataset-segment-handle-fast-path-design.md)及[实施计划与基准](docs/superpowers/plans/2026-12-30-dataset-segment-handle-fast-path.md)。
+- [x] Dataset 活动时间改为相对共享时钟基准的无符号原子偏移，直接赋值并允许覆盖较新的时间；不改变段级空闲关闭。
 
 Journal raw block、范围扫描与普通 dataset 压缩读写的内部减拷贝见[实施 checklist](docs/plan/internal-block-copy-reduction.md)。
+
+- [x] Dataset 提交水位简化为单个 `AtomicI64`；保留 getter 签名，空库返回 `Some(i64::MIN)`，保留最小时间戳的写入和重开行为。见[数据集操作](docs/design/dataset-operations.md#104-latest_written_timestamp)。
 
 DataSet 读写热路径专项的实现与验证见 [实施 checklist](docs/plan/dataset-io-hot-path.md)。
 

@@ -41,6 +41,13 @@ fn cffi_dataset_read_and_queue_roundtrip() {
     );
     assert!(!dataset.is_null());
 
+    let mut latest_ts = 0;
+    assert_eq!(
+        tmsl_dataset_latest_timestamp(dataset, &mut latest_ts, err.as_mut_ptr(), err.len()),
+        0
+    );
+    assert_eq!(latest_ts, i64::MIN);
+
     let payload_minus_two = b"minus-two";
     assert_eq!(
         tmsl_dataset_write(

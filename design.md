@@ -66,7 +66,7 @@
 
 **批量记录查询**: [`query` 按段扫描](docs/superpowers/specs/2026-12-11-query-record-segment-scan-design.md)，精确时间戳范围保留原游标路径。
 
-**分段空闲关闭**: [后台任务](docs/design/background-and-cache.md)按普通 Dataset 的每个数据段、索引段独立回收空闲 mmap，不影响 Dataset handle；[API 活动时间](docs/design/query-iterator.md)与回收独立，惰性查询在同一已打开的索引段或数据段内继续读取时不取时。Journal 不参与此策略。
+**分段空闲关闭**: [后台任务](docs/design/background-and-cache.md)按普通 Dataset 的每个数据段、索引段独立回收空闲 mmap，不影响 Dataset handle；[API 活动时间](docs/design/query-iterator.md)直接记录相对共享时钟基准的当前时间，与回收独立，惰性查询在同一已打开的索引段或数据段内继续读取时不取时。Journal 不参与此策略。
 
 ### 按功能查找
 - **写入数据**: [数据段管理](docs/design/data-segment.md) → [数据集操作·写入流程](docs/design/dataset-operations.md#九写入流程详解) → [压缩策略](docs/design/compression.md)
@@ -80,7 +80,7 @@
 - **索引专用读写**: [核心与 Journal 契约](docs/design/dataset-index-data.md)、[各语言绑定设计](docs/superpowers/specs/2026-12-22-wrapper-index-data-io-design.md)。
 - **定长索引数据编解码**: [编译布局、无损编码和类型化解码](docs/design/index-struct.md)。Rust API 复用已有索引字节布局，不改变存储格式。
 - **索引过滤读取与查询**: [显式编译与执行架构](docs/design/index-filter-query.md)、[各语言 wrapper 设计](docs/superpowers/specs/2026-12-08-wrapper-index-filter-design.md)。Phase 55 定义默认大端和时间戳余数字段；Phase 58 新增 Rust 过滤点读与纯索引范围计数，并[同步至各 wrapper](docs/superpowers/specs/2026-12-10-wrapper-index-filter-read-count-design.md)，不改变旧 API 行为。
-- **数据保留回收**: `retention_window == 0` 时禁用。`timestamp_units_per_seconds == 0` 保持基于 `latest_written_timestamp` 的 legacy 阈值; 非零值使用当前 Unix seconds × units 的 wall-clock 阈值、严格过期边界和持久化单调 floor。详见 [数据集操作·§11](docs/design/dataset-operations.md#十一数据保留-retention-与回收) → [后台任务·§17.8](docs/design/background-and-cache.md#178-retention-reclaim-数据保留回收)。
+- **数据保留回收**: `retention_window == 0` 时禁用。`timestamp_units_per_seconds == 0` 保持基于提交水位的 legacy 阈值（空库水位为 `i64::MIN`）；非零值使用当前 Unix seconds × units 的 wall-clock 阈值、严格过期边界和持久化单调 floor。详见 [数据集操作·§11](docs/design/dataset-operations.md#十一数据保留-retention-与回收) → [后台任务·§17.8](docs/design/background-and-cache.md#178-retention-reclaim-数据保留回收)。
 - **C ABI 集成**: [Store 与 C ABI Wrapper](docs/design/store-and-ffi.md)
 - **崩溃安全**: [内存与并发](docs/design/memory-and-concurrency.md#崩溃安全)
 - **磁盘优化**: [懒分配与扩容](docs/design/lazy-allocation.md)

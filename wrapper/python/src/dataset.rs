@@ -565,7 +565,7 @@ impl PyDataset {
         self.inner.identifier()
     }
 
-    /// Latest successfully written timestamp (None if the dataset is empty).
+    /// Latest successfully written timestamp, or the minimum i64 when empty.
     #[getter]
     fn latest_timestamp(&self) -> Option<i64> {
         self.inner.latest_written_timestamp()
