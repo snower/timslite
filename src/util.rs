@@ -12,47 +12,30 @@ pub(crate) static ACTIVITY_START: LazyLock<Instant> = LazyLock::new(Instant::now
 pub(crate) struct ActivityClock(AtomicU64);
 
 impl ActivityClock {
-    // Allow explicitly supplied instants on either side of the lazy baseline.
-    const ORIGIN: u64 = 1 << 63;
-
-    fn offset(duration: Duration) -> u64 {
-        duration.as_nanos().min((Self::ORIGIN - 1) as u128) as u64
-    }
-
-    fn encode(at: Instant) -> u64 {
-        let start = *ACTIVITY_START;
-        match at.checked_duration_since(start) {
-            Some(elapsed) => Self::ORIGIN + Self::offset(elapsed),
-            None => Self::ORIGIN - Self::offset(start.duration_since(at)),
-        }
-    }
-
     pub(crate) fn new(at: Instant) -> Self {
-        Self(AtomicU64::new(Self::encode(at)))
-    }
-
-    pub(crate) fn now() -> Self {
         Self(AtomicU64::new(
-            Self::ORIGIN + Self::offset(ACTIVITY_START.elapsed()),
+            at.saturating_duration_since(*ACTIVITY_START).as_nanos() as u64,
         ))
     }
 
+    pub(crate) fn now() -> Self {
+        Self(AtomicU64::new(ACTIVITY_START.elapsed().as_nanos() as u64))
+    }
+
     pub(crate) fn get(&self) -> Instant {
-        let value = self.0.load(Ordering::Relaxed);
-        if value >= Self::ORIGIN {
-            *ACTIVITY_START + Duration::from_nanos(value - Self::ORIGIN)
-        } else {
-            *ACTIVITY_START - Duration::from_nanos(Self::ORIGIN - value)
-        }
+        *ACTIVITY_START + Duration::from_nanos(self.0.load(Ordering::Relaxed))
     }
 
     pub(crate) fn set(&self, at: Instant) {
-        self.0.store(Self::encode(at), Ordering::Relaxed);
+        self.0.store(
+            at.saturating_duration_since(*ACTIVITY_START).as_nanos() as u64,
+            Ordering::Relaxed,
+        );
     }
 
     pub(crate) fn touch(&self) {
         self.0.store(
-            Self::ORIGIN + Self::offset(ACTIVITY_START.elapsed()),
+            ACTIVITY_START.elapsed().as_nanos() as u64,
             Ordering::Relaxed,
         );
     }
@@ -179,14 +162,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn activity_clock_round_trips_and_overwrites_older_instants() {
+    fn activity_clock_clamps_pre_baseline_instants() {
         let origin = *ACTIVITY_START;
         let earlier = origin - Duration::from_nanos(1);
         let later = origin + Duration::from_nanos(1);
+        assert_eq!(ActivityClock::new(earlier).get(), origin);
         let clock = ActivityClock::new(later);
         assert_eq!(clock.get(), later);
         clock.set(earlier);
-        assert_eq!(clock.get(), earlier);
+        assert_eq!(clock.get(), origin);
         let before = Instant::now();
         clock.touch();
         assert!((before..=Instant::now()).contains(&clock.get()));

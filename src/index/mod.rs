@@ -4901,6 +4901,7 @@ mod tests {
     use super::*;
     use crate::bg::{DataSetFlushTarget, SegmentDirtySink, SegmentFlushTarget};
     use crate::dataset::DataSetKey;
+    use crate::util::ACTIVITY_START;
     use std::fs;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -9176,9 +9177,7 @@ mod tests {
     }
 
     fn stale_segment_instant() -> Instant {
-        Instant::now()
-            .checked_sub(Duration::from_secs(120))
-            .unwrap()
+        *ACTIVITY_START
     }
 
     fn set_all_index_segments_accessed_at(idx: &mut TimeIndex, at: Instant) {
@@ -9338,8 +9337,12 @@ mod tests {
                 // The next step must surface the closed mapping instead of
                 // silently reopening that generation.
                 set_index_segment_accessed_at(&mut idx, other_segment, stale);
-                idx.idle_close_expired(Instant::now(), Duration::from_secs(30), true)
-                    .unwrap();
+                idx.idle_close_expired(
+                    stale + Duration::from_secs(120),
+                    Duration::from_secs(30),
+                    true,
+                )
+                .unwrap();
                 assert!(matches!(
                     idx.index_segments.get(&other_segment),
                     Some(IndexSegmentEntryState::Closed(_))
@@ -9498,8 +9501,13 @@ mod tests {
             IndexSegmentEntryState::Open(seg) => seg.write().unwrap().set_last_accessed_at(stale),
             IndexSegmentEntryState::Closed(_) => panic!("segment 100 must start open"),
         }
+        let fresh = stale + Duration::from_secs(100);
+        match idx.index_segments.get(&105).unwrap() {
+            IndexSegmentEntryState::Open(seg) => seg.write().unwrap().set_last_accessed_at(fresh),
+            IndexSegmentEntryState::Closed(_) => panic!("segment 105 must start open"),
+        }
 
-        let now = Instant::now();
+        let now = stale + Duration::from_secs(120);
         idx.idle_close_expired(now, Duration::from_secs(30), true)
             .unwrap();
         assert!(matches!(
@@ -9576,8 +9584,12 @@ mod tests {
             IndexSegmentEntryState::Closed(_) => panic!("segment 100 must stay open"),
         }
         idx.sync_all().unwrap();
-        idx.idle_close_expired(Instant::now(), Duration::from_secs(30), true)
-            .unwrap();
+        idx.idle_close_expired(
+            stale + Duration::from_secs(120),
+            Duration::from_secs(30),
+            true,
+        )
+        .unwrap();
         assert!(matches!(
             idx.index_segments.get(&100),
             Some(IndexSegmentEntryState::Closed(_))
@@ -9602,7 +9614,7 @@ mod tests {
             seg.write().unwrap().set_last_accessed_at(stale);
         }
 
-        let now = Instant::now();
+        let now = stale + Duration::from_secs(120);
         idx.idle_close_expired(now, Duration::from_secs(30), false)
             .unwrap();
         match idx.index_segments.get(&100).unwrap() {
@@ -9652,7 +9664,11 @@ mod tests {
         }
 
         let err = idx
-            .idle_close_expired(Instant::now(), Duration::from_secs(30), true)
+            .idle_close_expired(
+                stale + Duration::from_secs(120),
+                Duration::from_secs(30),
+                true,
+            )
             .unwrap_err();
         assert!(matches!(err, TmslError::MmapError(_)), "err: {err}");
         match idx.index_segments.get(&100).unwrap() {
@@ -9675,8 +9691,12 @@ mod tests {
         ));
 
         // The dirty open segment is retried on the next pass and closes cleanly.
-        idx.idle_close_expired(Instant::now(), Duration::from_secs(30), true)
-            .unwrap();
+        idx.idle_close_expired(
+            stale + Duration::from_secs(120),
+            Duration::from_secs(30),
+            true,
+        )
+        .unwrap();
         assert_eq!(idx.open_len(), 0);
         assert_eq!(idx.closed_len(), 3);
     }

@@ -94,13 +94,12 @@ impl Iterator for QueryLengthIterator {
 
 #[cfg(test)]
 mod tests {
+    use crate::segment::test_hooks;
+    use crate::util::ACTIVITY_START;
+    use crate::{DataSet, Store, StoreConfig};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{Duration, Instant};
-
-    use crate::segment::test_hooks;
-    use crate::{DataSet, Store, StoreConfig};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -173,7 +172,7 @@ mod tests {
         }
         let mut iter = ds.query_length_iter(1, 3).unwrap();
 
-        let initial_stale = Instant::now() - Duration::from_secs(120);
+        let initial_stale = *ACTIVITY_START;
         ds.set_data_segment_last_access_for_test(initial_stale);
         assert_eq!(iter.next_entry().unwrap().unwrap(), (1, 3));
         let times = ds.data_segment_access_times_for_test();
@@ -183,7 +182,7 @@ mod tests {
             "initial access refreshes timing"
         );
 
-        let same_segment_stale = Instant::now() - Duration::from_secs(60);
+        let same_segment_stale = *ACTIVITY_START;
         ds.set_data_segment_last_access_for_test(same_segment_stale);
         test_hooks::reset_find_or_open_segment_calls();
         assert_eq!(iter.next_entry().unwrap().unwrap(), (2, 3));
@@ -215,7 +214,7 @@ mod tests {
         assert_eq!(ds.inspect().unwrap().state.data_segments, 2);
 
         let mut iter = ds.query_length_iter(1, boundary + 3).unwrap();
-        let initial_stale = Instant::now() - Duration::from_secs(120);
+        let initial_stale = *ACTIVITY_START;
         ds.set_data_segment_last_access_for_test(initial_stale);
         assert_eq!(iter.next_entry().unwrap().unwrap().0, 1);
         let times = ds.data_segment_access_times_for_test();
@@ -227,7 +226,7 @@ mod tests {
         assert_eq!(times[1].1, initial_stale, "untouched segment stays stale");
 
         for ts in 2..boundary {
-            let same_segment_stale = Instant::now() - Duration::from_secs(60);
+            let same_segment_stale = *ACTIVITY_START;
             ds.set_data_segment_last_access_for_test(same_segment_stale);
             assert_eq!(iter.next_entry().unwrap().unwrap().0, ts);
             let times = ds.data_segment_access_times_for_test();
@@ -241,7 +240,7 @@ mod tests {
             );
         }
 
-        let switch_stale = Instant::now() - Duration::from_secs(30);
+        let switch_stale = *ACTIVITY_START;
         ds.set_data_segment_last_access_for_test(switch_stale);
         assert_eq!(iter.next_entry().unwrap().unwrap().0, boundary);
         let times = ds.data_segment_access_times_for_test();
@@ -254,7 +253,7 @@ mod tests {
             "switched segment refreshes timing"
         );
 
-        let after_switch_stale = Instant::now() - Duration::from_secs(20);
+        let after_switch_stale = *ACTIVITY_START;
         ds.set_data_segment_last_access_for_test(after_switch_stale);
         assert_eq!(iter.next_entry().unwrap().unwrap().0, boundary + 1);
         let times = ds.data_segment_access_times_for_test();
@@ -275,14 +274,14 @@ mod tests {
             Err(crate::TmslError::MmapError(_))
         ));
         let mut iter = ds.query_length_iter(boundary + 2, boundary + 3).unwrap();
-        let reopen_stale = Instant::now() - Duration::from_secs(10);
+        let reopen_stale = *ACTIVITY_START;
         assert_eq!(iter.next_entry().unwrap().unwrap().0, boundary + 2);
         let times = ds.data_segment_access_times_for_test();
         assert_eq!(times.len(), 1);
         assert_eq!(times[0].0, offset, "reopen uses the same segment offset");
         assert!(times[0].1 > reopen_stale, "reopen refreshes timing");
 
-        let reopened_stale = Instant::now() - Duration::from_secs(5);
+        let reopened_stale = *ACTIVITY_START;
         ds.set_data_segment_last_access_for_test(reopened_stale);
         test_hooks::reset_find_or_open_segment_calls();
         assert_eq!(iter.next_entry().unwrap().unwrap().0, boundary + 3);

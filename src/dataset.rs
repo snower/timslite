@@ -438,6 +438,8 @@ struct DatasetSharedStateInner {
     block_cache: RwLock<Option<Arc<BlockCache>>>,
     #[cfg(test)]
     wall_clock_unix_seconds: Mutex<Option<i64>>,
+    #[cfg(test)]
+    idle_close_now: Mutex<Option<Instant>>,
 }
 
 impl DatasetSharedState {
@@ -460,6 +462,8 @@ impl DatasetSharedState {
                 block_cache: RwLock::new(None),
                 #[cfg(test)]
                 wall_clock_unix_seconds: Mutex::new(None),
+                #[cfg(test)]
+                idle_close_now: Mutex::new(None),
             }),
         }
     }
@@ -580,6 +584,28 @@ impl DatasetSharedState {
             .wall_clock_unix_seconds
             .lock()
             .expect("dataset shared state clock mutex poisoned") = seconds;
+    }
+
+    fn idle_close_now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = *self
+            .inner
+            .idle_close_now
+            .lock()
+            .expect("dataset shared state idle close clock mutex poisoned")
+        {
+            return now;
+        }
+        Instant::now()
+    }
+
+    #[cfg(test)]
+    fn set_idle_close_now_for_test(&self, now: Option<Instant>) {
+        *self
+            .inner
+            .idle_close_now
+            .lock()
+            .expect("dataset shared state idle close clock mutex poisoned") = now;
     }
 }
 
@@ -1874,6 +1900,10 @@ impl DataSet {
     pub(crate) fn set_wall_clock_unix_seconds_for_test(&self, seconds: Option<i64>) {
         self.shared_state
             .set_wall_clock_unix_seconds_for_test(seconds);
+    }
+
+    pub(crate) fn set_idle_close_now_for_test(&self, now: Option<Instant>) {
+        self.shared_state.set_idle_close_now_for_test(now);
     }
 
     pub(crate) fn set_data_segment_last_access_for_test(&self, at: Instant) {
@@ -4326,7 +4356,7 @@ impl DataSetInner {
         if self.shared_state.is_closed() || self.runtime_context.read_only {
             return Ok(());
         }
-        let now = Instant::now();
+        let now = self.shared_state.idle_close_now();
         self.segments.idle_close_expired(now, timeout)?;
         let data_is_clean = !self.segments.open_segments().any(|seg| {
             !seg.read()
@@ -10070,22 +10100,33 @@ mod tests {
             "need multiple index segments"
         );
 
-        let stale = Instant::now() - Duration::from_secs(120);
+        let stale = *ACTIVITY_START;
+        let fresh_segment = stale + Duration::from_secs(140);
+        let idle_now = stale + Duration::from_secs(150);
         let fresh = Instant::now();
         {
             let inner = ds.inner.lock().unwrap();
             for (data_seen, seg) in inner.segments.open_segments().enumerate() {
                 seg.read()
                     .unwrap()
-                    .set_last_access_at_for_test(if data_seen == 0 { stale } else { fresh });
+                    .set_last_access_at_for_test(if data_seen == 0 {
+                        stale
+                    } else {
+                        fresh_segment
+                    });
             }
             for (index_seen, seg) in inner.time_index.open_index_segments().enumerate() {
                 seg.write()
                     .unwrap()
-                    .set_last_accessed_at(if index_seen == 0 { stale } else { fresh });
+                    .set_last_accessed_at(if index_seen == 0 {
+                        stale
+                    } else {
+                        fresh_segment
+                    });
             }
         }
         ds.set_last_used_at_for_test(fresh);
+        ds.set_idle_close_now_for_test(Some(idle_now));
 
         let bg = bg_for_dataset_test(
             key.clone(),
@@ -10095,6 +10136,7 @@ mod tests {
         );
         bg.force_idle_check_due_for_test();
         let tick = bg.tick();
+        ds.set_idle_close_now_for_test(None);
         assert!(tick.executed_tasks >= 1, "idle task should run");
 
         let after = ds.inspect().unwrap().state;
@@ -10128,7 +10170,8 @@ mod tests {
         ds.write(100, b"first").unwrap();
         assert!(!flush_queue.lock().unwrap().is_empty());
 
-        let stale = Instant::now() - Duration::from_secs(120);
+        let stale = *ACTIVITY_START;
+        let idle_now = stale + Duration::from_secs(120);
         {
             let inner = ds.inner.lock().unwrap();
             for seg in inner.segments.open_segments() {
@@ -10139,6 +10182,7 @@ mod tests {
             }
         }
         ds.set_last_used_at_for_test(Instant::now());
+        ds.set_idle_close_now_for_test(Some(idle_now));
 
         let bg = bg_for_dataset_test(
             key.clone(),
@@ -10148,6 +10192,7 @@ mod tests {
         );
         bg.force_idle_check_due_for_test();
         bg.tick();
+        ds.set_idle_close_now_for_test(None);
         let closed = ds.inspect().unwrap().state;
         assert_eq!(closed.open_data_segments, 0);
         assert_eq!(closed.open_index_segments, 0);
@@ -10203,7 +10248,8 @@ mod tests {
         ds_ok.write(201, b"d").unwrap();
         let ok_before = ds_ok.inspect().unwrap().state;
 
-        let stale = Instant::now() - Duration::from_secs(120);
+        let stale = *ACTIVITY_START;
+        let idle_now = stale + Duration::from_secs(120);
         let fresh = Instant::now();
         for ds in [&ds_fail, &ds_ok] {
             {
@@ -10216,6 +10262,7 @@ mod tests {
                 }
             }
             ds.set_last_used_at_for_test(fresh);
+            ds.set_idle_close_now_for_test(Some(idle_now));
         }
 
         let datasets = Arc::new(std::sync::RwLock::new(HashMap::from([
@@ -10267,6 +10314,8 @@ mod tests {
 
         bg.force_idle_check_due_for_test();
         bg.tick();
+        ds_fail.set_idle_close_now_for_test(None);
+        ds_ok.set_idle_close_now_for_test(None);
         let fail_retry = failed_ds.inspect().unwrap().state;
         assert_eq!(fail_retry.open_data_segments, 0);
         assert_eq!(fail_retry.open_index_segments, 0);
@@ -10282,7 +10331,7 @@ mod tests {
         ds.set_runtime_context(DataSetRuntimeContext::read_only())
             .unwrap();
         let before = ds.inspect().unwrap().state;
-        let stale = Instant::now() - Duration::from_secs(120);
+        let stale = *ACTIVITY_START;
         {
             let inner = ds.inner.lock().unwrap();
             for seg in inner.segments.open_segments() {

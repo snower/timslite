@@ -2023,6 +2023,7 @@ mod tests {
     use super::*;
     use crate::bg::{DataSetFlushTarget, SegmentDirtySink, SegmentFlushTarget};
     use crate::dataset::DataSetKey;
+    use crate::util::ACTIVITY_START;
     use std::fs;
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
@@ -2722,7 +2723,7 @@ mod tests {
         assert!(open_segment_access_time(&set, offset).unwrap() >= start);
         assert_eq!(test_hooks::access_refreshes(), 0);
 
-        set_open_segment_access_time(&set, offset, start - Duration::from_secs(1));
+        set_open_segment_access_time(&set, offset, *ACTIVITY_START);
         let (reused, _, _) = set.append(101, b"warm").unwrap();
         assert_eq!(reused, offset);
         assert!(open_segment_access_time(&set, offset).unwrap() >= start);
@@ -2779,9 +2780,12 @@ mod tests {
         assert_eq!(data, second.clone());
         assert_eq!(set.open_len(), 2);
 
-        let stale = Instant::now() - Duration::from_secs(200);
+        let stale = *ACTIVITY_START;
+        let fresh = stale + Duration::from_secs(150);
+        let idle_now = stale + Duration::from_secs(200);
         set_open_segment_access_time(&set, seg1, stale);
-        set.idle_close_expired(Instant::now(), timeout).unwrap();
+        set_open_segment_access_time(&set, seg2, fresh);
+        set.idle_close_expired(idle_now, timeout).unwrap();
 
         assert!(is_closed(&set, seg1));
         assert!(is_open(&set, seg2));
@@ -2790,7 +2794,7 @@ mod tests {
 
         // Historical read reopens the cold segment; reading the already-open
         // hot segment refreshes its own access clock.
-        let stale = Instant::now() - Duration::from_secs(200);
+        let stale = *ACTIVITY_START;
         set_open_segment_access_time(&set, seg2, stale);
         let before_reads = Instant::now();
         assert_eq!(set.read_at_index(&idx1, None).unwrap().1, first);
@@ -2860,7 +2864,7 @@ mod tests {
             _ => panic!("reopened pending tail must be open"),
         }
 
-        let stale = Instant::now() - Duration::from_secs(200);
+        let stale = *ACTIVITY_START;
         set_open_segment_access_time(&set, seg_offset, stale);
         let old_len = set
             .append_to_last_record(seg_offset + block_rel, in_block, b"!")
@@ -2918,7 +2922,7 @@ mod tests {
         assert_eq!(ts, 100);
         assert_eq!(data, b"cached-record".to_vec());
 
-        let old_access = Instant::now() - Duration::from_secs(200);
+        let old_access = *ACTIVITY_START;
         set_open_segment_access_time(&set, seg_offset, old_access);
         test_hooks::reset_access_refreshes();
         let (ts, data) = set
@@ -2938,7 +2942,8 @@ mod tests {
         );
 
         let timeout = Duration::from_secs(120);
-        set.idle_close_expired(Instant::now(), timeout).unwrap();
+        set.idle_close_expired(old_access + Duration::from_secs(200), timeout)
+            .unwrap();
         assert!(is_closed(&set, seg_offset));
     }
 
@@ -2953,7 +2958,7 @@ mod tests {
         assert_eq!(data, b"cached-record".to_vec());
         assert_eq!(cache.stats().entry_count, 1);
 
-        let old_access = Instant::now() - Duration::from_secs(200);
+        let old_access = *ACTIVITY_START;
         set_open_segment_access_time(&set, seg_offset, old_access);
         test_hooks::reset_access_refreshes();
         let before_second = Instant::now();
@@ -2992,7 +2997,7 @@ mod tests {
         };
         set.idle_close_all().unwrap();
         set.read_at_index(&idx, None).unwrap();
-        let tracked_access = Instant::now() - Duration::from_secs(100);
+        let tracked_access = *ACTIVITY_START;
         set_open_segment_access_time(&set, seg_offset, tracked_access);
         test_hooks::reset_access_refreshes();
 
@@ -3012,9 +3017,10 @@ mod tests {
             "maintenance must not refresh the segment access clock"
         );
         let timeout = Duration::from_secs(120);
-        set.idle_close_expired(Instant::now(), timeout).unwrap();
+        set.idle_close_expired(tracked_access + Duration::from_secs(30), timeout)
+            .unwrap();
         assert!(is_open(&set, seg_offset));
-        set.idle_close_expired(Instant::now() + Duration::from_secs(30), timeout)
+        set.idle_close_expired(tracked_access + Duration::from_secs(130), timeout)
             .unwrap();
         assert!(is_closed(&set, seg_offset));
     }
@@ -3024,7 +3030,7 @@ mod tests {
         let (mut set, seg1, seg2, idx1, _idx2, _first, _second) =
             create_rollover_set("idle_close_sync_failure");
         let timeout = Duration::from_secs(120);
-        let stale = Instant::now() - Duration::from_secs(200);
+        let stale = *ACTIVITY_START;
         set_open_segment_access_time(&set, seg1, stale);
         set.increment_invalid_record_count(idx1.block_offset)
             .unwrap();
@@ -3364,9 +3370,12 @@ mod tests {
     fn test_detached_reader_reads_closed_history_while_writer_advances_tail() {
         let (mut set, seg1, seg2, idx1, _idx2, first, _second) =
             create_rollover_set("detached_reader_history_writer_tail");
-        let stale = Instant::now() - Duration::from_secs(200);
+        let stale = *ACTIVITY_START;
+        let fresh = stale + Duration::from_secs(150);
+        let idle_now = stale + Duration::from_secs(200);
         set_open_segment_access_time(&set, seg1, stale);
-        set.idle_close_expired(Instant::now(), Duration::from_secs(120))
+        set_open_segment_access_time(&set, seg2, fresh);
+        set.idle_close_expired(idle_now, Duration::from_secs(120))
             .unwrap();
         assert!(is_closed(&set, seg1));
         assert!(is_open(&set, seg2));
@@ -3764,7 +3773,7 @@ mod tests {
         let (mut set, seg1, seg2, idx1, idx2, first, second) =
             create_rollover_set("pin_scan_activity_policy");
 
-        let stale = Instant::now() - Duration::from_secs(200);
+        let stale = *ACTIVITY_START;
         set_open_segment_access_time(&set, seg1, stale);
         test_hooks::reset_access_refreshes();
         let reader = set.reader();
@@ -3786,7 +3795,7 @@ mod tests {
         drop(pin);
         drop(reader);
 
-        let stale2 = Instant::now() - Duration::from_secs(150);
+        let stale2 = *ACTIVITY_START;
         set_open_segment_access_time(&set, seg2, stale2);
         test_hooks::reset_access_refreshes();
         let before_switch = Instant::now();

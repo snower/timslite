@@ -57,3 +57,4 @@
 
 - [x] Use the dataset's shared lazy monotonic baseline for data and index access clocks. Remove the data-segment mirror and the index-segment clock mutex; use relaxed stores without monotonic enforcement.
 - [x] Verify foreground acquisition, same-segment reuse, pure cache hits, and maintenance behavior. Idle-close still rechecks under the segment write lock. Formatting, Clippy and diff checks passed; serial Rust suite: 1,438 passed, 0 failed, 2 ignored.
+- [x] Remove the clock's midpoint encoding, clamp pre-baseline times to zero, and verify idle-close with representable test timestamps. Formatting, Clippy and diff checks passed; serial Rust suite: 1,438 passed, 0 failed, 2 ignored.

@@ -117,6 +117,7 @@ DataSet 索引读写复用见[验证记录](docs/plan/dataset-index-work-reuse.m
 - [x] 合并批量查询活动计时，跳过惰性迭代器局部热块命中的活动计时。验证热命中、空结果及部分读取后遇错的行为，见[查询设计](docs/design/query-iterator.md)。
 - [x] 普通 Dataset 改为逐段空闲关闭；保留独立的 Dataset API 活动时间，验证持续写入时冷段回收、按需重开与 pending tail，见[后台设计](docs/design/background-and-cache.md)及[实施计划](docs/superpowers/plans/2026-12-28-segment-idle-close.md)。
 - [x] 数据段和索引段改为单一 relaxed 原子访问时间，复用 Dataset 活动时钟基准；保留前台刷新、缓存复用跳过和段写锁下超时复查。见[逐段空闲关闭计划](docs/superpowers/plans/2026-12-28-segment-idle-close.md)。
+- [x] 简化访问时间编码，直接记录基准后的纳秒偏移，早于基准的时间按零处理。
 - [x] 惰性索引游标只在选段或重开时刷新分段计时，已验证同段快路径、跨段和超时续读，见[查询设计](docs/design/query-iterator.md)。
 - [x] 惰性记录和长度迭代器复用数据段偏移，同一打开段的读取跳过计时，见[实施计划](docs/superpowers/plans/2026-12-28-query-iterator-data-segment.md)。
 - [x] 批量记录与长度查询（含过滤）使用扫描局部的数据段偏移，移除段集合上的临时时间覆盖。
