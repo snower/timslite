@@ -109,6 +109,8 @@ pub fn idle_close_expired(&mut self, now: Instant, timeout: Duration, data_is_cl
 
 索引编码与边界校验必须在写 mmap 前完成。若 data 已追加但 index 范围校验失败，可留下不可见孤儿 payload；不得发布新索引、标记旧数据失效、发送成功通知或写成功 journal。发布失败不设置 dataset 实例级 fence，后续写入可继续，连续补填按实际已发布 `wrote_count` 续填；此边界不是事务或 WAL，不承诺崩溃一致性。
 
+Windows 扩容必须先释放旧映射。只在实际扩容即将解除映射时临时采集 `Closed` 元数据，成功则丢弃；若随后扩容或重映射失败，在段写锁下用该元数据将目录中的同一 `Open` 句柄转为 `Closed`，保留已发布的槽位和 `wrote_count`，并返回本次错误。后续访问按正常的 `Closed` 路径重开该段，按文件实际容量决定是否还需扩容。失败但旧映射仍可用时保持 `Open`。普通写入不采集该快照，段对象也不保留恢复状态。
+
 ### 7.4 IndexSegment
 
 ```rust

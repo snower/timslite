@@ -364,10 +364,53 @@ pub struct IndexSegment {
     /// Test hook to simulate a mapping failure after `set_len` succeeds.
     #[cfg(test)]
     fail_next_resize_remap: bool,
+    /// Test hook to drop the mapping before resize like Windows does.
+    #[cfg(test)]
+    fail_next_resize_remap_dropping_mapping: bool,
     /// Test hook to simulate a sync failure before the mapping is released.
     #[cfg(test)]
     fail_next_sync: bool,
 }
+
+/// Internal resize failure. `closed_meta` is present only when a resize
+/// dropped the mapping before failing, carrying the locally captured Closed
+/// metadata for the caller to publish through the segment directory.
+pub(crate) struct IndexSegmentResizeError {
+    pub(crate) error: TmslError,
+    pub(crate) closed_meta: Option<Box<IndexSegmentMeta>>,
+}
+
+impl From<TmslError> for IndexSegmentResizeError {
+    fn from(error: TmslError) -> Self {
+        Self {
+            error,
+            closed_meta: None,
+        }
+    }
+}
+
+impl From<std::io::Error> for IndexSegmentResizeError {
+    fn from(error: std::io::Error) -> Self {
+        Self::from(TmslError::from(error))
+    }
+}
+
+impl std::fmt::Debug for IndexSegmentResizeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexSegmentResizeError")
+            .field("error", &self.error)
+            .field("closed_meta", &self.closed_meta.is_some())
+            .finish()
+    }
+}
+
+impl std::fmt::Display for IndexSegmentResizeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
+pub(crate) type IndexResizeResult<T> = std::result::Result<T, IndexSegmentResizeError>;
 
 pub(crate) fn capacity_for_file_size(
     file_size: u64,
@@ -704,6 +747,8 @@ impl IndexSegment {
             #[cfg(test)]
             fail_next_resize_remap: false,
             #[cfg(test)]
+            fail_next_resize_remap_dropping_mapping: false,
+            #[cfg(test)]
             fail_next_sync: false,
         })
     }
@@ -760,6 +805,8 @@ impl IndexSegment {
             last_accessed_at: std::sync::Mutex::new(Instant::now()),
             #[cfg(test)]
             fail_next_resize_remap: false,
+            #[cfg(test)]
+            fail_next_resize_remap_dropping_mapping: false,
             #[cfg(test)]
             fail_next_sync: false,
         })
@@ -876,13 +923,14 @@ impl IndexSegment {
         entry_index: usize,
         entry: &IndexEntry,
         index_data: Option<&[u8]>,
-    ) -> Result<()> {
+    ) -> IndexResizeResult<()> {
         let prefix = self.prepare_entry_slot_insert(entry_index, entry, index_data)?;
         if self.wrote_count >= self.max_entries_capacity()? {
-            return Err(TmslError::SegmentFull);
+            return Err(TmslError::SegmentFull.into());
         }
         self.ensure_min_capacity(self.wrote_count + 1)?;
-        self.insert_prepared_entry_slot(entry_index, entry, &prefix, index_data)
+        self.insert_prepared_entry_slot(entry_index, entry, &prefix, index_data)?;
+        Ok(())
     }
 
     /// Insert a validated entry into a sparse segment, growing the physical
@@ -895,7 +943,7 @@ impl IndexSegment {
         entry: &IndexEntry,
         index_data: Option<&[u8]>,
         growth_slots: u64,
-    ) -> Result<()> {
+    ) -> IndexResizeResult<()> {
         let prefix = self.prepare_entry_slot_insert(entry_index, entry, index_data)?;
         if self.wrote_count >= self.entries_capacity {
             let needed = self
@@ -914,7 +962,8 @@ impl IndexSegment {
             // All fallible preparation happens before any slot is moved.
             self.resize_to_capacity(target)?;
         }
-        self.insert_prepared_entry_slot(entry_index, entry, &prefix, index_data)
+        self.insert_prepared_entry_slot(entry_index, entry, &prefix, index_data)?;
+        Ok(())
     }
 
     /// Shift later slots and write a prepared prefix plus custom region without
@@ -966,7 +1015,8 @@ impl IndexSegment {
         }
         // Expansion is the only fallible preparation step; it happens before
         // any slot is moved.
-        self.ensure_min_capacity(self.wrote_count + 1)?;
+        self.ensure_min_capacity(self.wrote_count + 1)
+            .map_err(|failure| failure.error)?;
         self.insert_raw_slot_assuming_capacity(entry_index, bytes)
     }
 
@@ -995,7 +1045,8 @@ impl IndexSegment {
                 .ok_or_else(|| TmslError::InvalidData("index segment capacity overflow".into()))?
                 .max(needed);
             // All fallible preparation happens before any slot is moved.
-            self.resize_to_capacity(target)?;
+            self.resize_to_capacity(target)
+                .map_err(|failure| failure.error)?;
         }
         self.insert_raw_slot_assuming_capacity(entry_index, bytes)
     }
@@ -1052,7 +1103,8 @@ impl IndexSegment {
         if self.wrote_count >= self.max_entries_capacity()? {
             return Err(TmslError::SegmentFull);
         }
-        self.ensure_min_capacity(self.wrote_count + 1)?;
+        self.ensure_min_capacity(self.wrote_count + 1)
+            .map_err(|failure| failure.error)?;
         let pos = self.header_size as usize + self.wrote_count * self.entry_stride;
         let end = pos + self.entry_stride;
         let mmap = self
@@ -1084,6 +1136,12 @@ impl IndexSegment {
     /// Expand the segment file by doubling (up to max_file_size).
     /// Unmaps → set_len → remaps → recalculates entries_capacity.
     pub fn expand(&mut self) -> Result<()> {
+        self.expand_with_resize().map_err(|failure| failure.error)
+    }
+
+    /// Scoped growth entry point that preserves locally captured Closed
+    /// metadata when the mapping was dropped before a failed resize.
+    pub(crate) fn expand_with_resize(&mut self) -> IndexResizeResult<()> {
         let current_capacity =
             capacity_for_file_size(self.current_file_size, self.header_size, self.entry_stride)?;
         let max_capacity =
@@ -1100,14 +1158,15 @@ impl IndexSegment {
             return Err(TmslError::InvalidData(format!(
                 "index segment already at max_file_size ({})",
                 self.max_file_size
-            )));
+            ))
+            .into());
         }
         self.expand_to_capacity(target_capacity)
     }
 
     /// Grow the file to at least `target_capacity` entries. The previous mmap is
     /// only replaced after the new mapping succeeds. Capped at `max_file_size`.
-    pub(crate) fn expand_to_capacity(&mut self, target_capacity: usize) -> Result<()> {
+    pub(crate) fn expand_to_capacity(&mut self, target_capacity: usize) -> IndexResizeResult<()> {
         let current_capacity =
             capacity_for_file_size(self.current_file_size, self.header_size, self.entry_stride)?;
         let max_capacity =
@@ -1119,7 +1178,8 @@ impl IndexSegment {
             return Err(TmslError::InvalidData(format!(
                 "index segment capacity {target_capacity} exceeds max_file_size ({})",
                 self.max_file_size
-            )));
+            ))
+            .into());
         }
         self.resize_to_capacity(target_capacity)
     }
@@ -1134,7 +1194,7 @@ impl IndexSegment {
     /// is kept until the new mapping succeeds, so a failed remap leaves the
     /// segment usable. Entry counts and capacity are only published once the new
     /// mapping exists, so a failed remap leaves the logical state untouched.
-    fn resize_to_capacity(&mut self, target_capacity: usize) -> Result<()> {
+    fn resize_to_capacity(&mut self, target_capacity: usize) -> IndexResizeResult<()> {
         let current_capacity =
             capacity_for_file_size(self.current_file_size, self.header_size, self.entry_stride)?;
         if target_capacity <= current_capacity {
@@ -1158,33 +1218,71 @@ impl IndexSegment {
         let target = target.max(actual);
 
         // Windows rejects extending a file while a mapped view of it is live.
-        // Drop the view first; a later `ensure_open` remaps if this fails.
-        #[cfg(windows)]
+        // Capture Closed metadata locally before dropping the view, matching
+        // idle-close publication; it is discarded on a successful resize.
+        #[cfg(test)]
+        let drop_mapping_before_resize = self.fail_next_resize_remap_dropping_mapping;
+        #[cfg(not(test))]
+        let drop_mapping_before_resize = false;
+        #[cfg(test)]
         {
+            self.fail_next_resize_remap_dropping_mapping = false;
+        }
+        let mut unmapped_meta = None;
+        if self.mmap.is_some() && (cfg!(windows) || drop_mapping_before_resize) {
             if let Some(previous) = self.mmap.as_ref() {
                 previous.flush()?;
             }
+            let first_timestamp = self.first_timestamp_cached();
+            let last_timestamp = self.last_timestamp_cached();
             self.mmap = None;
+            unmapped_meta = Some(IndexSegmentMeta::new_with_timestamp_range(
+                self.path.clone(),
+                self.start_timestamp,
+                self.entries_capacity,
+                self.wrote_count,
+                self.header_size,
+                self.base_block_offset,
+                self.index_data_size,
+                first_timestamp,
+                last_timestamp,
+            ));
         }
 
-        if target != actual {
-            file.set_len(target)?;
+        let resize_result: Result<()> = (|| {
+            if target != actual {
+                file.set_len(target)?;
+            }
+            #[cfg(test)]
+            if self.fail_next_resize_remap {
+                self.fail_next_resize_remap = false;
+                return Err(TmslError::MmapError("injected index remap failure".into()));
+            }
+            let new_mmap = unsafe { MmapMut::map_mut(&file)? };
+            // Publish the new mapping and bookkeeping only after it exists. On
+            // Unix a failed remap left the previous view in place; on Windows it
+            // is lazily recovered. The enlarged aligned file is reused next time.
+            self.mmap = Some(new_mmap);
+            self.current_file_size = target;
+            self.entries_capacity =
+                capacity_for_file_size(target, self.header_size, self.entry_stride)?;
+            self.mark_dirty();
+            Ok(())
+        })();
+        match resize_result {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let closed_meta = if self.mmap.is_none() {
+                    unmapped_meta
+                } else {
+                    None
+                };
+                Err(IndexSegmentResizeError {
+                    error,
+                    closed_meta: closed_meta.map(Box::new),
+                })
+            }
         }
-        #[cfg(test)]
-        if self.fail_next_resize_remap {
-            self.fail_next_resize_remap = false;
-            return Err(TmslError::MmapError("injected index remap failure".into()));
-        }
-        let new_mmap = unsafe { MmapMut::map_mut(&file)? };
-        // Publish the new mapping and bookkeeping only after it exists. On Unix a
-        // failed remap left the previous view in place; on Windows it is lazily
-        // recovered. The enlarged aligned file is reused by the next attempt.
-        self.mmap = Some(new_mmap);
-        self.current_file_size = target;
-        self.entries_capacity =
-            capacity_for_file_size(target, self.header_size, self.entry_stride)?;
-        self.mark_dirty();
-        Ok(())
     }
 
     pub(crate) fn max_entries_capacity(&self) -> Result<usize> {
@@ -1192,7 +1290,7 @@ impl IndexSegment {
     }
 
     /// Ensure the physical file can hold at least `required` entries.
-    pub(crate) fn ensure_min_capacity(&mut self, required: usize) -> Result<()> {
+    pub(crate) fn ensure_min_capacity(&mut self, required: usize) -> IndexResizeResult<()> {
         let current_capacity =
             capacity_for_file_size(self.current_file_size, self.header_size, self.entry_stride)?;
         if required <= current_capacity {
@@ -1202,7 +1300,8 @@ impl IndexSegment {
         if required > max_capacity {
             return Err(TmslError::InvalidData(format!(
                 "index segment needs {required} entries but max capacity is {max_capacity}"
-            )));
+            ))
+            .into());
         }
         let doubled = current_capacity.saturating_mul(2).max(required);
         self.expand_to_capacity(doubled.min(max_capacity))
@@ -2188,6 +2287,17 @@ impl IndexSegment {
     #[cfg(test)]
     pub(crate) fn inject_next_sync_failure(&mut self) {
         self.fail_next_sync = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_next_resize_remap_failure(&mut self) {
+        self.fail_next_resize_remap = true;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_next_resize_remap_failure_dropping_mapping(&mut self) {
+        self.fail_next_resize_remap = true;
+        self.fail_next_resize_remap_dropping_mapping = true;
     }
 
     pub fn ensure_open(&mut self) -> Result<()> {

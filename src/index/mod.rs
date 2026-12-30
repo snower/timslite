@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 pub use self::segment::INDEX_ENTRY_SIZE;
 use self::segment::{
-    inspect_index_file, IndexEntry, IndexSegment, IndexSegmentMeta, BLOCK_OFFSET_FILLER,
-    IN_BLOCK_OFFSET_FILLER,
+    inspect_index_file, IndexEntry, IndexResizeResult, IndexSegment, IndexSegmentMeta,
+    IndexSegmentResizeError, BLOCK_OFFSET_FILLER, IN_BLOCK_OFFSET_FILLER,
 };
 use crate::bg::SegmentDirtySink;
 use crate::config::index_entry_stride;
@@ -3166,13 +3166,16 @@ impl TimeIndex {
                 TmslError::InvalidData("continuous index filler timestamp overflow".into())
             })?;
             let entry = IndexEntry::new(ts, BLOCK_OFFSET_FILLER, IN_BLOCK_OFFSET_FILLER);
-            Self::append_with_expansion(&mut seg, &entry, None).map_err(|e| match e {
-                TmslError::SegmentFull => TmslError::InvalidData(format!(
-                    "continuous index segment {} is full before timestamp {}",
-                    segment_start, ts
-                )),
-                other => other,
-            })?;
+            if let Err(failure) = Self::append_with_expansion(&mut seg, &entry, None) {
+                let error = self.resize_failure_error(&handle, failure);
+                return Err(match error {
+                    TmslError::SegmentFull => TmslError::InvalidData(format!(
+                        "continuous index segment {} is full before timestamp {}",
+                        segment_start, ts
+                    )),
+                    other => other,
+                });
+            }
         }
         Ok(())
     }
@@ -3565,10 +3568,13 @@ impl TimeIndex {
             // Validation and any needed expansion happen before the segment moves a
             // slot. The fixed prefix is written directly with borrowed custom bytes,
             // so implicit zero extension does not allocate a temporary slot buffer.
-            if seg.wrote_count < max_capacity {
-                seg.insert_entry_slot_at(insert_index, entry, index_data)?;
+            let insert_result = if seg.wrote_count < max_capacity {
+                seg.insert_entry_slot_at(insert_index, entry, index_data)
             } else {
-                seg.insert_entry_slot_at_growing(insert_index, entry, index_data, growth_slots)?;
+                seg.insert_entry_slot_at_growing(insert_index, entry, index_data, growth_slots)
+            };
+            if let Err(failure) = insert_result {
+                return Err(self.resize_failure_error(&handle, failure));
             }
             insert_index == 0 || insert_index == wrote_count_before
         };
@@ -3798,11 +3804,50 @@ impl TimeIndex {
         )))
     }
 
+    /// Publish locally captured Closed(meta) when a resize dropped the mapping
+    /// and failed. The caller holds the segment write lock, matching the
+    /// idle-close order (segment, then directory); only the exact current Open
+    /// handle is replaced.
+    fn publish_closed_segment_after_resize(
+        &self,
+        handle: &IndexSegmentHandle,
+        meta: IndexSegmentMeta,
+    ) {
+        let Ok(mut directory) = self.index_segments.write() else {
+            return;
+        };
+        let key = meta.start_timestamp;
+        let same = matches!(
+            directory.segments.get(&key),
+            Some(IndexSegmentEntryState::Open(current)) if Arc::ptr_eq(current, handle)
+        );
+        if !same {
+            return;
+        }
+        directory
+            .segments
+            .insert(key, IndexSegmentEntryState::Closed(meta));
+        IndexDirectory::bump_generation(&mut directory, key);
+    }
+
+    /// Publish any Closed metadata carried by a resize-specific failure and
+    /// preserve the original operation error.
+    fn resize_failure_error(
+        &self,
+        handle: &IndexSegmentHandle,
+        failure: IndexSegmentResizeError,
+    ) -> TmslError {
+        if let Some(meta) = failure.closed_meta {
+            self.publish_closed_segment_after_resize(handle, *meta);
+        }
+        failure.error
+    }
+
     fn append_with_expansion(
         seg: &mut IndexSegment,
         entry: &IndexEntry,
         index_data: Option<&[u8]>,
-    ) -> Result<()> {
+    ) -> IndexResizeResult<()> {
         loop {
             match seg.append_entry_with_index_data(entry, index_data) {
                 Ok(()) => return Ok(()),
@@ -3810,11 +3855,11 @@ impl TimeIndex {
                     if seg.current_file_size >= seg.max_file_size {
                         seg.seal()?;
                         seg.sync()?;
-                        return Err(TmslError::SegmentFull);
+                        return Err(TmslError::SegmentFull.into());
                     }
-                    seg.expand()?;
+                    seg.expand_with_resize()?;
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(e.into()),
             }
         }
     }
@@ -3927,8 +3972,13 @@ impl TimeIndex {
                 let mut latest = write_index_segment(&handle)?;
                 match Self::append_with_expansion(&mut latest, entry, index_data) {
                     Ok(()) => return Ok(()),
-                    Err(TmslError::SegmentFull) => {}
-                    Err(e) => return Err(e),
+                    Err(failure) => {
+                        let error = self.resize_failure_error(&handle, failure);
+                        match error {
+                            TmslError::SegmentFull => {}
+                            other => return Err(other),
+                        }
+                    }
                 }
             }
         } else {
@@ -3949,8 +3999,13 @@ impl TimeIndex {
             let mut seg = write_index_segment(&handle)?;
             match Self::append_with_expansion(&mut seg, entry, index_data) {
                 Ok(()) => return Ok(()),
-                Err(TmslError::SegmentFull) => continue,
-                Err(e) => return Err(e),
+                Err(failure) => {
+                    let error = self.resize_failure_error(&handle, failure);
+                    match error {
+                        TmslError::SegmentFull => continue,
+                        other => return Err(other),
+                    }
+                }
             }
         }
     }
@@ -3995,13 +4050,19 @@ impl TimeIndex {
                 entry_index, seg.wrote_count
             )));
         }
-        Self::append_with_expansion(&mut seg, entry, index_data).map_err(|e| match e {
-            TmslError::SegmentFull => TmslError::InvalidData(format!(
-                "continuous index segment {} is full before timestamp {}",
-                segment_start, entry.timestamp
-            )),
-            other => other,
-        })
+        match Self::append_with_expansion(&mut seg, entry, index_data) {
+            Ok(()) => Ok(()),
+            Err(failure) => {
+                let error = self.resize_failure_error(&handle, failure);
+                Err(match error {
+                    TmslError::SegmentFull => TmslError::InvalidData(format!(
+                        "continuous index segment {} is full before timestamp {}",
+                        segment_start, entry.timestamp
+                    )),
+                    other => other,
+                })
+            }
+        }
     }
 
     fn get_or_create_segment_for_ts_with_sink(
@@ -4022,7 +4083,9 @@ impl TimeIndex {
             {
                 let mut latest = write_index_segment(&handle)?;
                 if latest.wrote_count > 0 {
-                    latest.ensure_min_capacity(max_capacity)?;
+                    if let Err(failure) = latest.ensure_min_capacity(max_capacity) {
+                        return Err(self.resize_failure_error(&handle, failure));
+                    }
                     latest.sync()?;
                 }
             }
@@ -7122,6 +7185,255 @@ mod tests {
         assert_eq!(idx.find_entry(100).unwrap().unwrap().block_offset, 1_000);
         assert_eq!(idx.find_entry(400).unwrap().unwrap().block_offset, 4_000);
         assert!(idx.find_entry(101).unwrap().is_none());
+    }
+
+    #[test]
+    fn unmapped_resize_failure_closes_continuous_segment_and_cold_reopens() {
+        let sub = fresh_subdir("unmapped_resize_failure_continuous");
+        let max_size = segment_capacity_size(8);
+        let initial_size = segment_capacity_size(2);
+        let mut idx = TimeIndex::new(&sub, max_size, initial_size, true, 0).unwrap();
+        idx.add_sparse_continuous_entry(None, 100, 1_000, 0)
+            .unwrap();
+        let old_handle = match idx.index_segments.get(&100).unwrap() {
+            IndexSegmentEntryState::Open(handle) => {
+                handle
+                    .write()
+                    .unwrap()
+                    .inject_next_resize_remap_failure_dropping_mapping();
+                handle
+            }
+            IndexSegmentEntryState::Closed(_) => panic!("segment must start open"),
+        };
+
+        // Filling 101 succeeds; growing for 102 drops the mapping then fails.
+        let err = idx
+            .add_sparse_continuous_entry(Some(100), 105, 1_005, 0)
+            .unwrap_err();
+        assert!(format!("{err}").contains("injected"), "err: {err}");
+        let closed_meta = match idx.index_segments.get(&100).unwrap() {
+            IndexSegmentEntryState::Closed(meta) => meta,
+            IndexSegmentEntryState::Open(_) => panic!("unmapped failure must publish Closed"),
+        };
+        assert_eq!(closed_meta.wrote_count, 2);
+        assert_eq!(closed_meta.first_timestamp, Some(100));
+        assert_eq!(closed_meta.last_timestamp, Some(101));
+        assert_eq!(
+            closed_meta.entries_capacity, 2,
+            "failed resize must not publish new capacity"
+        );
+        assert_eq!(idx.open_len(), 0);
+        assert_eq!(idx.timestamp_range_snapshot(), Some((100, 101)));
+
+        // Already-published prefix reads via a fresh cold open, without a
+        // dataset reopen.
+        assert_eq!(
+            idx.find_entry(100).unwrap().unwrap(),
+            IndexEntry::new(100, 1_000, 0)
+        );
+        let reopened = match idx.index_segments.get(&100).unwrap() {
+            IndexSegmentEntryState::Open(handle) => handle,
+            IndexSegmentEntryState::Closed(_) => panic!("lookup must cold reopen"),
+        };
+        assert!(!Arc::ptr_eq(&old_handle, &reopened));
+        assert_eq!(visible_timestamps(&mut idx, 100, 105), vec![100]);
+
+        // The next write resumes from the preserved wrote_count and can use the
+        // partially enlarged file, then grow again once it is full.
+        idx.add_sparse_continuous_entry(Some(100), 105, 1_005, 0)
+            .unwrap();
+        assert_eq!(segment_wrote_count(&idx, 100), 6);
+        assert_eq!(visible_timestamps(&mut idx, 100, 105), vec![100, 105]);
+    }
+
+    #[test]
+    fn unmapped_resize_failure_closes_sparse_segment_and_reuses_enlarged_file() {
+        let sub = fresh_subdir("unmapped_resize_failure_sparse");
+        let capacity = 4;
+        let size = segment_capacity_size(capacity);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [100, 200, 300, 400] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+        let old_handle = match idx.index_segments.get(&100).unwrap() {
+            IndexSegmentEntryState::Open(handle) => {
+                handle
+                    .write()
+                    .unwrap()
+                    .inject_next_resize_remap_failure_dropping_mapping();
+                handle
+            }
+            IndexSegmentEntryState::Closed(_) => panic!("segment must start open"),
+        };
+
+        let err = idx.upsert_sparse_entry(101, 1_010, 2, None).unwrap_err();
+        assert!(format!("{err}").contains("injected"), "err: {err}");
+        let closed_meta = match idx.index_segments.get(&100).unwrap() {
+            IndexSegmentEntryState::Closed(meta) => meta,
+            IndexSegmentEntryState::Open(_) => panic!("unmapped failure must publish Closed"),
+        };
+        assert_eq!(closed_meta.wrote_count, capacity);
+        assert_eq!(closed_meta.entries_capacity, capacity);
+        assert_eq!(closed_meta.first_timestamp, Some(100));
+        assert_eq!(closed_meta.last_timestamp, Some(400));
+        assert_eq!(idx.timestamp_range_snapshot(), Some((100, 400)));
+
+        // Existing entries cold-open and remain readable on the same handle.
+        assert_eq!(idx.find_entry(400).unwrap().unwrap().block_offset, 4_000);
+        match idx.index_segments.get(&100).unwrap() {
+            IndexSegmentEntryState::Open(handle) => assert!(!Arc::ptr_eq(&old_handle, &handle)),
+            IndexSegmentEntryState::Closed(_) => panic!("lookup must cold reopen"),
+        }
+        // The file was enlarged before the failed remap; the next sparse insert
+        // reuses that aligned capacity without dataset reopen.
+        assert_eq!(idx.upsert_sparse_entry(101, 1_010, 2, None).unwrap(), None);
+        assert_eq!(segment_wrote_count(&idx, 100), capacity + 1);
+        assert_eq!(segment_entries_capacity(&idx, 100), capacity + 16);
+        assert_eq!(
+            visible_timestamps(&mut idx, 100, 400),
+            vec![100, 101, 200, 300, 400]
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_remap_failure_retaining_mapping_keeps_segment_open() {
+        let sub = fresh_subdir("unix_remap_failure_keeps_open");
+        let capacity = 4;
+        let size = segment_capacity_size(capacity);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [100, 200, 300, 400] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+        let old_handle = match idx.index_segments.get(&100).unwrap() {
+            IndexSegmentEntryState::Open(handle) => {
+                handle.write().unwrap().inject_next_resize_remap_failure();
+                handle
+            }
+            IndexSegmentEntryState::Closed(_) => panic!("segment must start open"),
+        };
+
+        let err = idx.upsert_sparse_entry(101, 1_010, 2, None).unwrap_err();
+        assert!(format!("{err}").contains("injected"), "err: {err}");
+        match idx.index_segments.get(&100).unwrap() {
+            IndexSegmentEntryState::Open(handle) => {
+                assert!(Arc::ptr_eq(&old_handle, &handle));
+                let seg = handle.read().unwrap();
+                assert!(seg.mmap.is_some());
+                assert_eq!(seg.wrote_count, capacity);
+                assert_eq!(seg.entries_capacity, capacity);
+            }
+            IndexSegmentEntryState::Closed(_) => {
+                panic!("failure with retained mapping must stay Open")
+            }
+        }
+        assert_eq!(idx.find_entry(100).unwrap().unwrap().block_offset, 1_000);
+        assert_eq!(idx.upsert_sparse_entry(101, 1_010, 2, None).unwrap(), None);
+        assert_eq!(segment_wrote_count(&idx, 100), capacity + 1);
+    }
+
+    #[test]
+    fn stale_closed_handle_does_not_replace_newer_closed_generation() {
+        let sub = fresh_subdir("stale_closed_handle_resize_failure");
+        let size = segment_capacity_size(2);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        idx.add_entry(100, 1_000, 0).unwrap();
+        idx.add_entry(200, 2_000, 0).unwrap();
+        let old_handle = match idx.index_segments.get(&100).unwrap() {
+            IndexSegmentEntryState::Open(handle) => handle,
+            IndexSegmentEntryState::Closed(_) => panic!("segment must start open"),
+        };
+        idx.idle_close_all().unwrap();
+        let before = match idx.index_segments.get(&100).unwrap() {
+            IndexSegmentEntryState::Closed(meta) => meta.clone(),
+            IndexSegmentEntryState::Open(_) => panic!("idle close must publish Closed"),
+        };
+
+        let meta = IndexSegmentMeta::new_with_timestamp_range(
+            before.path.clone(),
+            before.start_timestamp,
+            99,
+            99,
+            before.header_size,
+            before.base_block_offset,
+            before.index_data_size,
+            Some(1),
+            Some(2),
+        );
+        {
+            let seg = old_handle.read().unwrap();
+            assert!(seg.mmap.is_none());
+        }
+        let result = idx.resize_failure_error(
+            &old_handle,
+            IndexSegmentResizeError {
+                error: TmslError::MmapError("stale".into()),
+                closed_meta: Some(Box::new(meta)),
+            },
+        );
+        assert!(matches!(result, TmslError::MmapError(_)));
+        match idx.index_segments.get(&100).unwrap() {
+            IndexSegmentEntryState::Closed(meta) => {
+                assert_eq!(meta.wrote_count, before.wrote_count);
+                assert_eq!(meta.entries_capacity, before.entries_capacity);
+                assert_eq!(meta.first_timestamp, before.first_timestamp);
+                assert_eq!(meta.last_timestamp, before.last_timestamp);
+            }
+            IndexSegmentEntryState::Open(_) => panic!("stale handle must not revive Open"),
+        }
+        assert_eq!(idx.find_entry(100).unwrap().unwrap().block_offset, 1_000);
+        match idx.index_segments.get(&100).unwrap() {
+            IndexSegmentEntryState::Open(handle) => assert!(!Arc::ptr_eq(&old_handle, &handle)),
+            IndexSegmentEntryState::Closed(_) => panic!("read must cold reopen"),
+        }
+    }
+
+    #[test]
+    fn retired_directory_remains_unreopenable_after_unmapped_transition() {
+        let sub = fresh_subdir("retired_unmapped_transition");
+        let size = segment_capacity_size(2);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        idx.add_entry(100, 1_000, 0).unwrap();
+        let handle = match idx.index_segments.get(&100).unwrap() {
+            IndexSegmentEntryState::Open(handle) => handle,
+            IndexSegmentEntryState::Closed(_) => panic!("segment must start open"),
+        };
+        let reader = idx.reader();
+        reader.retire().unwrap();
+
+        let meta = {
+            let mut seg = handle.write().unwrap();
+            seg.mmap = None;
+            IndexSegmentMeta::new_with_timestamp_range(
+                seg.path.clone(),
+                seg.start_timestamp,
+                seg.entries_capacity,
+                seg.wrote_count,
+                seg.header_size,
+                seg.base_block_offset,
+                seg.index_data_size,
+                Some(100),
+                Some(100),
+            )
+        };
+        let result = idx.resize_failure_error(
+            &handle,
+            IndexSegmentResizeError {
+                error: TmslError::MmapError("injected".into()),
+                closed_meta: Some(Box::new(meta)),
+            },
+        );
+        assert!(matches!(result, TmslError::MmapError(_)));
+        assert!(matches!(
+            idx.index_segments.get(&100),
+            Some(IndexSegmentEntryState::Closed(_))
+        ));
+        assert_eq!(idx.open_len(), 0);
+        let err = match reader.pin_entry(100) {
+            Err(err) => err,
+            Ok(_) => panic!("retired directory must not revive the segment"),
+        };
+        assert!(format!("{err}").contains("retired"), "err: {err}");
     }
 
     #[test]

@@ -54,6 +54,7 @@
 - [x] 集成测试: TimeIndex 写入 10000 entries → flush → reopen → query_range 验证
 - [x] 集成测试: in_memory_buffer threshold 触发 flush 测试
 - [x] `cargo test --lib` all pass
+- [x] 注入释放旧映射后的扩容失败：保留已发布槽位，目录转为 `Closed`，同一 dataset 内可重读和续写；旧映射仍可用时保持 `Open`。
 
 ---
 

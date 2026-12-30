@@ -31,3 +31,10 @@
 ## Reconciliation
 
 - [x] Update current designs and the project checklist; verify formatting, Clippy, `git diff --check`, and `cargo test -- --test-threads=1`. Leave changes uncommitted. Full Rust suite: 1,431 passed, 0 failed, 2 ignored.
+
+## Follow-up: Windows resize failure
+
+**Design:** [TimeIndex publication failure](../../design/time-index.md). Reuse `Closed` and the normal cold-open path. Do not change the dataset watermark, filler semantics, or the file format.
+
+- [x] Inject a resize failure after unmapping a published segment. Verify the original error, normal reads and retries within the same dataset, and preservation of the published prefix. Also exercise failure with the old mapping retained.
+- [x] Transition only the current open handle under segment-to-directory lock order. Capture metadata locally before unmapping on actual resize; no persistent snapshots or generic write wrappers. Formatting, Clippy, and diff checks passed; serial Rust suite: 1,436 passed, 0 failed, 2 ignored. The Windows mapping-loss branch was simulated by fault injection on macOS; no native Windows run. Leave changes uncommitted.
