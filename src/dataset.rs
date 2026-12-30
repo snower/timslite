@@ -596,7 +596,6 @@ impl DatasetSharedState {
 pub struct DataSet {
     inner: Arc<Mutex<DataSetInner>>,
     index_writer: Arc<Mutex<IndexForwardWriter>>,
-    index_publication_failed: Arc<AtomicBool>,
     committed_timestamp: CommittedTimestamp,
     shared_state: DatasetSharedState,
     index_reader: crate::index::IndexReader,
@@ -618,7 +617,6 @@ impl DataSet {
         Self {
             inner: Arc::new(Mutex::new(inner)),
             index_writer: Arc::new(Mutex::new(index_writer)),
-            index_publication_failed: Arc::new(AtomicBool::new(false)),
             committed_timestamp,
             shared_state,
             index_reader,
@@ -638,15 +636,6 @@ impl DataSet {
         self.index_writer
             .lock()
             .map_err(|_| TmslError::InvalidData("index writer mutex poisoned".into()))
-    }
-
-    fn ensure_index_writable(&self) -> Result<()> {
-        if self.index_publication_failed.load(Ordering::Acquire) {
-            return Err(TmslError::InvalidData(
-                "index publication failed; close and reopen the dataset before mutating it".into(),
-            ));
-        }
-        Ok(())
     }
 
     fn with_inner<T>(&self, f: impl FnOnce(&mut DataSetInner) -> Result<T>) -> Result<T> {
@@ -1034,10 +1023,9 @@ impl DataSet {
             &mut PreparedForwardWrite,
         ) -> Result<()>,
     ) -> Result<i64> {
-        self.shared_state.ensure_open()?;
         let mut data_writer = self.lock_inner()?;
+        // Close waits for the writer locks before tearing down mappings.
         self.begin_read()?;
-        self.ensure_index_writable()?;
         let timestamp = match timestamp {
             WriteTimestamp::Exact(timestamp) => timestamp,
             WriteTimestamp::WallClock => data_writer.wall_clock_timestamp()?,
@@ -1062,8 +1050,6 @@ impl DataSet {
             None
         } else {
             let index_writer = self.lock_index_writer()?;
-            self.shared_state.ensure_open()?;
-            self.ensure_index_writable()?;
             if !creates_record || timestamp <= self.committed_timestamp.load() {
                 let notify = match mutation {
                     RecordMutation::Write => {
@@ -1092,16 +1078,8 @@ impl DataSet {
             None => self.lock_index_writer()?,
         };
         drop(data_writer);
-        self.shared_state.ensure_open()?;
-        self.ensure_index_writable()?;
         let previous = materialized_latest(self.committed_timestamp.load(), &self.index_reader)?;
-        if let Err(error) = publish(&mut index_writer, previous, &mut prepared) {
-            if index_writer.is_failed() {
-                // An uncertain partial publication fences all mutation paths.
-                self.index_publication_failed.store(true, Ordering::Release);
-            }
-            return Err(error);
-        }
+        publish(&mut index_writer, previous, &mut prepared)?;
         #[cfg(test)]
         if let Some(hook) = AFTER_FORWARD_INDEX_WRITE.with(|hook| hook.borrow_mut().take()) {
             hook();
@@ -1240,7 +1218,6 @@ impl DataSet {
         index_data: &[u8],
     ) -> Result<()> {
         let notify = self.with_open_foreground_inner(|inner| {
-            self.ensure_index_writable()?;
             inner.write_index_data_inner(timestamp, index_data_offset, index_data)
         })?;
         run_journal_callbacks(notify);
@@ -1248,10 +1225,7 @@ impl DataSet {
     }
 
     pub fn delete(&self, timestamp: i64) -> Result<()> {
-        let notify = self.with_open_foreground_inner(|inner| {
-            self.ensure_index_writable()?;
-            inner.delete_inner(timestamp)
-        })?;
+        let notify = self.with_open_foreground_inner(|inner| inner.delete_inner(timestamp))?;
         run_journal_callbacks(notify);
         Ok(())
     }
@@ -5003,8 +4977,8 @@ mod tests {
     }
 
     #[test]
-    fn uncertain_index_publication_failure_fences_slow_and_forward_mutations() {
-        let (_, _, inner) = create_with_index_layout("forward_uncertain", 0, 1, 4096, 0);
+    fn index_publication_failure_does_not_fence_later_mutations() {
+        let (_, _, inner) = create_with_index_layout("forward_failure_recovery", 0, 1, 4096, 0);
         let dataset = DataSet::new(inner);
         assert!(dataset
             .mutate_record_with(
@@ -5022,15 +4996,13 @@ mod tests {
             .is_err());
         assert_eq!(dataset.latest_written_timestamp(), Some(i64::MIN));
         assert_eq!(dataset.read(10).unwrap(), None);
-        for error in [
-            dataset.write(11, b"forward").unwrap_err(),
-            dataset.delete(10).unwrap_err(),
-        ] {
-            assert!(
-                error.to_string().contains("index publication failed"),
-                "{error}"
-            );
-        }
+        dataset.write(11, b"forward").unwrap();
+        assert_eq!(
+            dataset.read_latest().unwrap(),
+            Some((11, b"forward".to_vec()))
+        );
+        dataset.delete(11).unwrap();
+        assert_eq!(dataset.read(11).unwrap(), None);
     }
 
     #[test]
@@ -5164,7 +5136,7 @@ mod tests {
     }
 
     #[test]
-    fn close_during_forward_handoff_preserves_only_published_indexes() {
+    fn close_during_forward_handoff_allows_admitted_writes_to_finish() {
         for (name, published) in [
             ("close_prepared_forward", false),
             ("close_published_forward", true),
@@ -5201,18 +5173,16 @@ mod tests {
             marked.recv_timeout(Duration::from_secs(2)).unwrap();
             let read_on_closed = dataset.read(11);
             resume.send(()).unwrap();
-            assert_eq!(write.join().unwrap().is_ok(), published);
+            write.join().unwrap().unwrap();
             close.join().unwrap().unwrap();
             assert!(read_on_closed.is_err());
+            assert!(dataset.write(12, b"closed").is_err());
 
-            let latest = if published { Some(11) } else { Some(10) };
+            let latest = Some(11);
             assert_eq!(dataset.latest_written_timestamp(), latest);
             let reopened = DataSet::open(key, dir).unwrap();
             assert_eq!(reopened.latest_written_timestamp(), latest);
-            assert_eq!(
-                reopened.read(11).unwrap(),
-                published.then(|| (11, b"pending".to_vec()))
-            );
+            assert_eq!(reopened.read(11).unwrap(), Some((11, b"pending".to_vec())));
             reopened.close().unwrap();
         }
     }

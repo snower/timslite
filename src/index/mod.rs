@@ -2467,7 +2467,6 @@ impl TimeIndex {
     pub(crate) fn forward_writer(&self) -> IndexForwardWriter {
         IndexForwardWriter {
             index: self.private_view(),
-            publish_failed: false,
         }
     }
 
@@ -3010,23 +3009,48 @@ impl TimeIndex {
         let curr_segment_start = self.segment_start_for(timestamp)?;
         self.preflight_real_entry(&real_entry, curr_segment_start)?;
 
-        if let Some(previous_latest) = previous_latest {
-            let prev_segment_start = self.segment_start_for(previous_latest)?;
-            // checked: i64::MIN timestamps have no predecessor, so the
-            // filler gap before them is empty rather than an overflow.
-            if let (Some(gap_start), Some(gap_end)) =
-                (previous_latest.checked_add(1), timestamp.checked_sub(1))
-            {
-                if prev_segment_start == curr_segment_start {
-                    self.push_filler_range(gap_start, gap_end, block_offset)?;
-                } else {
-                    let segment_capacity = self.segment_capacity()? as i64;
-                    // A boundary segment truncated by i64::MAX ends at MAX.
-                    let prev_segment_end = prev_segment_start.saturating_add(segment_capacity - 1);
-                    self.push_filler_range(gap_start, prev_segment_end, block_offset)?;
-                    self.push_filler_range(curr_segment_start, gap_end, block_offset)?;
+        let previous_segment_start = match previous_latest {
+            Some(previous_latest) => Some(self.segment_start_for(previous_latest)?),
+            None => None,
+        };
+        let same_segment_hint = previous_segment_start == Some(curr_segment_start);
+        let capacity = self.segment_capacity()?;
+        let capacity_i64 = i64::try_from(capacity).map_err(|_| {
+            TmslError::InvalidData("continuous index segment capacity overflow".into())
+        })?;
+        let target_entry_index = (timestamp - curr_segment_start) as usize;
+
+        // Previous relative to committed is only a same-segment fast-path
+        // hint. For a crossing, resume the actual nearest existing segment
+        // before the target instead of trusting the committed watermark.
+        if !same_segment_hint {
+            if let Some(pred_start) = self.index_segments.previous_key_before(curr_segment_start) {
+                let pred_count = self.materialized_count_for_segment(pred_start)?;
+                if pred_count < capacity {
+                    let pred_end = pred_start.saturating_add(capacity_i64.saturating_sub(1));
+                    self.fill_continuous_segment_missing_fillers(
+                        pred_start,
+                        pred_end,
+                        block_offset,
+                    )?;
                 }
             }
+        }
+
+        // Filler start per segment comes from its published wrote_count, so a
+        // retry resumes a partially materialized prefix. Consecutive same
+        // segment appends have no filler gap to inspect or open.
+        let consecutive_with_previous =
+            previous_latest.and_then(|previous| previous.checked_add(1)) == Some(timestamp);
+        if target_entry_index > 0 && !(same_segment_hint && consecutive_with_previous) {
+            let gap_end = timestamp.checked_sub(1).ok_or_else(|| {
+                TmslError::InvalidData("continuous filler range underflow".into())
+            })?;
+            self.fill_continuous_segment_missing_fillers(
+                curr_segment_start,
+                gap_end,
+                block_offset,
+            )?;
         }
 
         self.append_continuous_entry_to_disk(
@@ -3091,9 +3115,8 @@ impl TimeIndex {
                 let segment_start = self.segment_start_for(start)?;
                 let segment_end = segment_start.saturating_add(capacity - 1);
                 if end <= segment_end {
-                    return self.push_filler_range_same_segment(
+                    return self.fill_continuous_segment_missing_fillers(
                         segment_start,
-                        start,
                         end,
                         base_block_offset,
                     );
@@ -3106,27 +3129,42 @@ impl TimeIndex {
         Ok(())
     }
 
-    /// Fill a range that is proven to live inside one continuous grid segment.
+    /// Fill missing filler slots in one continuous grid segment up to
+    /// `end_timestamp` (inclusive), resuming from the segment's actual
+    /// published `wrote_count`.
     ///
-    /// The segment is located once, but every slot still keeps its own
-    /// wrote-position check, expansion attempt and published write.
-    fn push_filler_range_same_segment(
+    /// The segment is located once and every filler still keeps its own
+    /// wrote-position update, expansion attempt and published write.
+    fn fill_continuous_segment_missing_fillers(
         &mut self,
         segment_start: i64,
-        start: i64,
-        end: i64,
+        end_timestamp: i64,
         base_block_offset: u64,
     ) -> Result<()> {
-        let first_entry_index = (start - segment_start) as usize;
+        if end_timestamp < segment_start {
+            return Ok(());
+        }
+        let capacity = self.segment_capacity()?;
+        let capacity_i64 = i64::try_from(capacity).map_err(|_| {
+            TmslError::InvalidData("continuous index segment capacity overflow".into())
+        })?;
+        let segment_end = segment_start.saturating_add(capacity_i64.saturating_sub(1));
+        let end = end_timestamp.min(segment_end);
+        let end_index = (end - segment_start) as usize;
+
         let handle = self.get_or_create_segment_by_start(segment_start, base_block_offset)?;
         let mut seg = write_index_segment(&handle)?;
-        for (ts, expected_entry_index) in (start..=end).zip(first_entry_index..) {
-            if seg.wrote_count != expected_entry_index {
-                return Err(TmslError::InvalidData(format!(
-                    "continuous index append expected entry_index {}, got wrote_count {}",
-                    expected_entry_index, seg.wrote_count
-                )));
-            }
+        let start_index = seg.wrote_count;
+        if start_index > end_index {
+            return Ok(());
+        }
+        for entry_index in start_index..=end_index {
+            let offset = i64::try_from(entry_index).map_err(|_| {
+                TmslError::InvalidData("continuous index entry index overflow".into())
+            })?;
+            let ts = segment_start.checked_add(offset).ok_or_else(|| {
+                TmslError::InvalidData("continuous index filler timestamp overflow".into())
+            })?;
             let entry = IndexEntry::new(ts, BLOCK_OFFSET_FILLER, IN_BLOCK_OFFSET_FILLER);
             Self::append_with_expansion(&mut seg, &entry, None).map_err(|e| match e {
                 TmslError::SegmentFull => TmslError::InvalidData(format!(
@@ -3939,6 +3977,19 @@ impl TimeIndex {
         )?;
         let mut seg = write_index_segment(&handle)?;
         if seg.wrote_count != entry_index {
+            // A retry may find the target timestamp already materialized as a
+            // filler while committed watermark has not advanced. Replace that
+            // filler in place with validation, but never overwrite a real slot.
+            if seg.wrote_count > entry_index && !entry.is_filler() {
+                if let Some((found_index, old_entry)) =
+                    seg.find_entry_index_and_entry_cs(entry.timestamp, true, None)
+                {
+                    if found_index == entry_index && old_entry.is_filler() {
+                        seg.overwrite_entry_with_index_data(entry_index, entry, index_data)?;
+                        return Ok(());
+                    }
+                }
+            }
             return Err(TmslError::InvalidData(format!(
                 "continuous index append expected entry_index {}, got wrote_count {}",
                 entry_index, seg.wrote_count
@@ -4564,27 +4615,15 @@ pub(crate) struct IndexForwardWriter {
     /// `PathBuf` and directory `Arc` clones. It owns no independent segment
     /// state and closes nothing on drop.
     index: TimeIndex,
-    publish_failed: bool,
-}
-
-fn index_forward_writer_failed_error() -> TmslError {
-    TmslError::InvalidData(
-        "index forward publish failed; close and reopen the dataset before mutating it".into(),
-    )
 }
 
 impl IndexForwardWriter {
-    pub(crate) fn is_failed(&self) -> bool {
-        self.publish_failed
-    }
-
     /// Publish one ordered forward index entry.
     ///
-    /// Pure pre-mutation rejections (index-data width, retired directory,
-    /// ordering or continuous base validation) leave the writer usable. Any
-    /// error after the index mutation begins is treated as uncertain and
-    /// permanently poisons this writer instance so later calls refuse instead
-    /// of retrying against possibly partial index state.
+    /// Pre-mutation rejections (index-data width, retired directory, ordering
+    /// or continuous base validation) fail before any index mutation. Later
+    /// failures leave any published filler prefix visible only as logical
+    /// holes; a retry resumes from each segment's actual published wrote count.
     pub(crate) fn publish(
         &mut self,
         previous_committed: Option<i64>,
@@ -4592,9 +4631,6 @@ impl IndexForwardWriter {
         index_data: Option<&[u8]>,
         archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
     ) -> Result<()> {
-        if self.publish_failed {
-            return Err(index_forward_writer_failed_error());
-        }
         let index = &mut self.index;
         validate_index_data(index_data, index.index_data_size)?;
         index.index_segments.ensure_not_retired()?;
@@ -4642,7 +4678,7 @@ impl IndexForwardWriter {
             }
         }
 
-        let result = if index.index_continuous {
+        if index.index_continuous {
             index.add_sparse_continuous_entry_with_index_data_and_archived_range_sink(
                 previous_committed,
                 entry.timestamp,
@@ -4659,11 +4695,7 @@ impl IndexForwardWriter {
                 index_data,
                 archived_range_sink,
             )
-        };
-        if result.is_err() {
-            self.publish_failed = true;
         }
-        result
     }
 }
 
@@ -6260,6 +6292,201 @@ mod tests {
         assert_eq!(timestamps, vec![100, 101, 102, 103, 104, 110, 111, 112]);
         assert!(entries[1..7].iter().all(IndexEntry::is_filler));
         assert_eq!(entries[7], IndexEntry::new(112, 9_000, 4));
+    }
+
+    #[test]
+    fn test_continuous_sparse_add_resumes_partial_same_segment_fillers() {
+        let sub = fresh_subdir("continuous_sparse_resume_same_segment");
+        let size = segment_capacity_size(8);
+        let initial = segment_capacity_size(4);
+        let mut idx = TimeIndex::new(&sub, size, initial, true, 0).unwrap();
+        idx.add_sparse_continuous_entry(None, 100, 4_000, 0)
+            .unwrap();
+        idx.open_index_segment(100)
+            .unwrap()
+            .write()
+            .unwrap()
+            .max_file_size = segment_capacity_size(4);
+
+        let err = idx
+            .add_sparse_continuous_entry(Some(100), 105, 5_000, 0)
+            .unwrap_err();
+        assert!(matches!(err, TmslError::InvalidData(_)), "err: {err}");
+        assert!(
+            format!("{err}").contains("full before timestamp 104"),
+            "err: {err}"
+        );
+        assert_eq!(segment_wrote_count(&idx, 100), 4);
+        assert!(idx.find_entry(104).unwrap().is_none());
+
+        idx.open_index_segment(100)
+            .unwrap()
+            .write()
+            .unwrap()
+            .max_file_size = size;
+        idx.add_sparse_continuous_entry(Some(100), 105, 5_000, 0)
+            .unwrap();
+
+        assert_eq!(segment_wrote_count(&idx, 100), 6);
+        for ts in 101..=104 {
+            assert!(idx.find_entry(ts).unwrap().unwrap().is_filler());
+        }
+        assert_eq!(
+            idx.find_entry(105).unwrap().unwrap(),
+            IndexEntry::new(105, 5_000, 0)
+        );
+    }
+
+    #[test]
+    fn test_continuous_sparse_add_resumes_partial_cross_segment_fillers() {
+        let sub = fresh_subdir("continuous_sparse_resume_cross_segment");
+        let size = segment_capacity_size(5);
+        let mut idx = TimeIndex::new(&sub, size, size, true, 0).unwrap();
+        idx.add_sparse_continuous_entry(None, 100, 4_000, 0)
+            .unwrap();
+        // Simulate an interrupted earlier crossing: the predecessor has a
+        // partial filler tail and the target has a partial filler head while
+        // the fully absent middle segment stays a logical hole.
+        idx.add_filler_entry(101, 4_500).unwrap();
+        idx.add_filler_entry(102, 4_500).unwrap();
+        idx.add_filler_entry(110, 9_000).unwrap();
+        assert_eq!(segment_wrote_count(&idx, 100), 3);
+        assert_eq!(segment_wrote_count(&idx, 110), 1);
+
+        idx.add_sparse_continuous_entry(Some(100), 112, 9_000, 4)
+            .unwrap();
+
+        assert_eq!(idx.index_segments.keys(), vec![100, 110]);
+        assert_eq!(segment_wrote_count(&idx, 100), 5);
+        assert_eq!(segment_wrote_count(&idx, 110), 3);
+        for ts in 101..=104 {
+            assert!(idx.find_entry(ts).unwrap().unwrap().is_filler());
+        }
+        assert!(idx.find_entry(110).unwrap().unwrap().is_filler());
+        assert!(idx.find_entry(111).unwrap().unwrap().is_filler());
+        assert_eq!(
+            idx.find_entry(112).unwrap().unwrap(),
+            IndexEntry::new(112, 9_000, 4)
+        );
+    }
+
+    #[test]
+    fn test_continuous_sparse_add_completes_nearest_existing_predecessor_tail() {
+        let sub = fresh_subdir("continuous_sparse_nearest_predecessor");
+        let size = segment_capacity_size(5);
+        let mut idx = TimeIndex::new(&sub, size, size, true, 0).unwrap();
+        idx.add_sparse_continuous_entry(None, 100, 1_000, 0)
+            .unwrap();
+        // A failed forward attempt toward 112 already completed the committed
+        // predecessor tail and materialized a partial segment at 110.
+        for ts in [101, 102, 103, 104, 110] {
+            idx.add_filler_entry(ts, 2_000).unwrap();
+        }
+        assert_eq!(segment_wrote_count(&idx, 100), 5);
+        assert_eq!(segment_wrote_count(&idx, 110), 1);
+        assert!(!idx.index_segments.contains_key(&105));
+        assert!(!idx.index_segments.contains_key(&115));
+
+        idx.add_sparse_continuous_entry(Some(100), 120, 3_000, 0)
+            .unwrap();
+
+        assert_eq!(idx.index_segments.keys(), vec![100, 110, 120]);
+        assert!(!idx.index_segments.contains_key(&105));
+        assert!(!idx.index_segments.contains_key(&115));
+        assert_eq!(segment_wrote_count(&idx, 110), 5);
+        for ts in 110..=114 {
+            assert!(idx.find_entry(ts).unwrap().unwrap().is_filler());
+        }
+        assert_eq!(
+            idx.find_entry(120).unwrap().unwrap(),
+            IndexEntry::new(120, 3_000, 0)
+        );
+    }
+
+    #[test]
+    fn test_continuous_sparse_add_replaces_filler_target_but_never_real_slot() {
+        let sub = fresh_subdir("continuous_sparse_replace_filler_target");
+        let size = index_data_segment_capacity_size(8, 2);
+        let mut idx = TimeIndex::new(&sub, size, size, true, 2).unwrap();
+        idx.add_sparse_continuous_entry_with_index_data_and_archived_range_sink(
+            None,
+            100,
+            1_000,
+            0,
+            Some(&[1, 2]),
+            None,
+        )
+        .unwrap();
+        // Simulate an interrupted forward write at 106 that materialized
+        // fillers 101..=105 before failing to publish the real record.
+        idx.push_filler_range(101, 105, 2_000).unwrap();
+        assert_eq!(segment_wrote_count(&idx, 100), 6);
+        assert!(idx.find_entry(105).unwrap().unwrap().is_filler());
+
+        let err = idx
+            .add_sparse_continuous_entry_with_index_data_and_archived_range_sink(
+                Some(100),
+                105,
+                9_000,
+                3,
+                Some(&[7]),
+                None,
+            )
+            .unwrap_err();
+        assert!(format!("{err}").contains("index data length"), "err: {err}");
+        let err = idx
+            .add_sparse_continuous_entry_with_index_data_and_archived_range_sink(
+                Some(100),
+                105,
+                500,
+                3,
+                Some(&[7, 8]),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("below segment base"),
+            "err: {err}"
+        );
+        let (entry, custom) = idx.find_entry_with_index_data(105).unwrap().unwrap();
+        assert!(entry.is_filler());
+        assert_eq!(custom, vec![0, 0]);
+
+        idx.add_sparse_continuous_entry_with_index_data_and_archived_range_sink(
+            Some(100),
+            105,
+            9_000,
+            3,
+            Some(&[7, 8]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(segment_wrote_count(&idx, 100), 6);
+        let (entry, custom) = idx.find_entry_with_index_data(105).unwrap().unwrap();
+        assert_eq!(entry, IndexEntry::new(105, 9_000, 3));
+        assert_eq!(custom, vec![7, 8]);
+        let (filler, custom) = idx.find_entry_with_index_data(104).unwrap().unwrap();
+        assert!(filler.is_filler());
+        assert_eq!(custom, vec![0, 0]);
+
+        // A target slot that already holds a real entry must never be replaced.
+        let err = idx
+            .add_sparse_continuous_entry_with_index_data_and_archived_range_sink(
+                Some(100),
+                105,
+                9_500,
+                4,
+                Some(&[5, 6]),
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("expected entry_index 5"),
+            "err: {err}"
+        );
+        let (entry, custom) = idx.find_entry_with_index_data(105).unwrap().unwrap();
+        assert_eq!(entry, IndexEntry::new(105, 9_000, 3));
+        assert_eq!(custom, vec![7, 8]);
     }
 
     #[test]
@@ -10394,33 +10621,6 @@ mod tests {
         assert_eq!(reader.base_timestamp().unwrap(), Some(100));
     }
 
-    #[test]
-    fn forward_writer_poisons_instance_after_uncertain_publish_error() {
-        let sub = fresh_subdir("forward_writer_uncertain_poison");
-        let size = segment_capacity_size(4);
-        let idx = TimeIndex::new(&sub, size, size, true, 0).unwrap();
-        let reader = idx.reader();
-        let mut writer = idx.forward_writer();
-
-        // This passes the pure prechecks, then fails in the mutation path
-        // after the continuous base timestamp was already installed.
-        let invalid = IndexEntry::new(100, crate::index::segment::BLOCK_OFFSET_FILLER, 0);
-        let err = writer.publish(None, invalid, None, None).unwrap_err();
-        assert!(
-            format!("{err}").contains("block-offset sentinel"),
-            "err: {err}"
-        );
-        assert_eq!(reader.base_timestamp().unwrap(), Some(100));
-
-        let err = writer
-            .publish(None, IndexEntry::new(101, 1_000, 0), None, None)
-            .unwrap_err();
-        assert!(
-            format!("{err}").contains("index forward publish failed"),
-            "err: {err}"
-        );
-        assert_eq!(reader.base_timestamp().unwrap(), Some(100));
-    }
     // ─── IndexReader range skip / count / for_each ───────────────────────
 
     fn skip_visible_cursor_reference(

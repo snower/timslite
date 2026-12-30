@@ -85,6 +85,7 @@
 
 - [x] Dataset 细粒度锁：独立读路径、双写者锁流水线和可撤销的关闭协议。见[设计](docs/design/dataset-fine-grained-locking.md)、[规格](docs/superpowers/specs/2026-12-29-dataset-fine-grained-locking-design.md)及[实施计划与基准](docs/superpowers/plans/2026-12-29-dataset-fine-grained-locking.md)。
 - [x] Dataset 段句柄快路径：同段复用句柄，关闭映射直接报错且不自动重开；点读与扫描投影在选条后不再做第二次索引引用或过滤复核，并发替换、删除或过滤变化不触发读取冲突或重试。见[规格](docs/superpowers/specs/2026-12-30-dataset-segment-handle-fast-path-design.md)及[实施计划与基准](docs/superpowers/plans/2026-12-30-dataset-segment-handle-fast-path.md)。
+- [x] Dataset 索引发布恢复：移除发布失败标记与重开要求；`mutate_record_with` 只在数据写者锁下通过 `begin_read` 检查关闭，`close()` 等待写者锁后解除映射；连续补填从边界分段的 `wrote_count` 续填，提交水位保持业务水位与有序发布。见[设计](docs/design/dataset-fine-grained-locking.md)及[实施计划](docs/superpowers/plans/2026-12-30-index-publication-resume.md)。
 - [x] Dataset 活动时间改为相对共享时钟基准的无符号原子偏移，直接赋值并允许覆盖较新的时间；不改变段级空闲关闭。
 
 Journal raw block、范围扫描与普通 dataset 压缩读写的内部减拷贝见[实施 checklist](docs/plan/internal-block-copy-reduction.md)。

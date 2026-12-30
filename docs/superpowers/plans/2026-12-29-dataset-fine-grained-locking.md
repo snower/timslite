@@ -72,8 +72,8 @@
 - [x] 拆开有序的 queue waiter 唤醒与外部 callback；`queue_callbacks_do_not_hold_dataset_writer_locks` 覆盖普通 queue 和 Journal 回调重入。
 
 - [x] `forward_pipeline_overlaps_payload_and_orders_index_before_latest` 验证可重叠的准备及发布顺序；并发 push、 retained iterator 关闭及 data flush 失败后不得先完成 index 的验证分别见集成、生命周期和 flush 测试。
-- [x] 普通递增写入流水线在取得索引写者锁后读取连续 filler 的提交基准。稀疏/连续安全失败留下不可见空洞；commit 顺序与 waiter/Journal 顺序保持一致。
-- [x] 选用保守策略：进入索引变更阶段后失败则拒绝后续写入，不尝试继续部分 filler；`forward_writer_poisons_instance_after_uncertain_publish_error` 与 `uncertain_index_publication_failure_fences_slow_and_forward_mutations` 覆盖该边界。重开仍沿用原格式和索引尾部恢复，不提供严格崩溃事务。
+- [x] 普通递增写入流水线在取得索引写者锁后读取连续 filler 的提交基准。稀疏/连续安全失败留下不可见空洞；commit 顺序与 waiter/Journal 顺序保持一致。**（历史证据：连续 filler 续填基准已改为触达边界分段实际已发布 `wrote_count`；提交水位仅作业务水位与有序发布。）**
+- [x] 选用保守策略：进入索引变更阶段后失败则拒绝后续写入，不尝试继续部分 filler；`forward_writer_poisons_instance_after_uncertain_publish_error` 与 `uncertain_index_publication_failure_fences_slow_and_forward_mutations` 覆盖该边界。重开仍沿用原格式和索引尾部恢复，不提供严格崩溃事务。**（历史证据：该保守 fence 已被 [2026-12-30 索引发布恢复](2026-12-30-index-publication-resume.md) 取代；当前设计不再拒绝后续写入或要求重开。）**
 - [x] 数据与索引归档 sink 共用短持有的 state 锁，轮换保持原有 state 同步协议。
 - [x] 仍在旧串行边界内时，数据与索引归档 sink 共用独立同步的 state 句柄。`shared_state_data_and_index_archive_sinks_persist_both_domains` 和 `write_rollover_persists_data_and_index_archive_state_on_reopen` 覆盖 state 文件及真实数据/索引换段后的持久化。
 - [x] 仅排队的 queue ACK flush 使用独立的 flush sink，不进入 Dataset mutex。`enqueue_queue_state_flush_does_not_wait_for_dataset_inner` 基线超时（exit 101），修正后通过；flush 聚焦测试 21 passed。

@@ -65,23 +65,12 @@ DataSet::write(timestamp, data):
   │    │    └─ append real entry
   │    │
   │    └─ index_continuous=true:
-  │         ├─ if latest_written_timestamp is None:
-  │         │    ├─ base_timestamp = timestamp (内存态)
-  │         │    ├─ create segment at segment_start = timestamp
-  │         │    └─ append real entry at entry_index=0
-  │         │
-  │         └─ else:
-  │              ├─ prev_seg = segment_start(latest_written_timestamp)
-  │              ├─ curr_seg = segment_start(timestamp)
-  │              ├─ if prev_seg == curr_seg:
-  │              │    ├─ fill latest+1 .. timestamp-1 in same segment
-  │              │    └─ append real entry
-  │              └─ else:
-  │                   ├─ fill latest+1 .. prev_seg_end in previous segment
-  │                   ├─ skip all full middle segments (no files, no fillers)
-  │                   ├─ create/open curr_seg
-  │                   ├─ fill curr_seg_start .. timestamp-1
-  │                   └─ append real entry
+  │         ├─ initialize base_timestamp if absent
+  │         ├─ find target segment from timestamp
+  │         ├─ on a segment transition, complete the existing predecessor's tail
+  │         ├─ skip missing middle segments (no files, no fillers)
+  │         ├─ fill the target segment from its next unwritten slot up to (excluding) the target slot
+  │         └─ append the real entry or replace an already published filler
   │
   ├─ 情况B: latest_written_timestamp = Some(latest) and timestamp < latest (乱序/回填)
   │    │
@@ -94,12 +83,14 @@ DataSet::write(timestamp, data):
   │         ├─ 若 entry 已存在且是 filler: append 新数据 + overwrite filler
   │         └─ 若 entry 位于逻辑空洞:
   │              ├─ create/open timestamp 所属 segment
-  │              ├─ fill segment_start .. timestamp-1 中尚未物化的部分
+  │              ├─ fill from the next unwritten slot up to (excluding) the target slot
   │              └─ append real entry
   │
   └─ 情况C: latest_written_timestamp == Some(timestamp)
        └─ 纠正写入; 失败时回退到情况B
 ```
+
+> **前缀续填**: 正序写入和回填的 filler 补齐以触达边界分段实际已发布的 `wrote_count` 为起点，不重放或覆盖已发布槽位；已发布槽位的前缀与自定义数据在写位置推进前完整写入。完整缺失的中间分段仍保持逻辑空洞。若此前填充失败留下已发布 filler 前缀，后续真实写入可替换该 filler，补齐路径不会覆盖已有真实槽位。提交水位只表示业务水位与有序发布，不是 filler 续填游标；本路径不承诺事务或崩溃一致性。
 
 ### 23.4.1 填充上界
 

@@ -91,7 +91,7 @@ pub fn idle_close_expired(&mut self, now: Instant, timeout: Duration, data_is_cl
 
 稀疏正序追加在目标段有容量时复用预检取得的段；预检仍使用该段的实际基址。需要换段时保留原有归档、创建和重试流程。
 
-连续索引补齐 filler 时，可在范围确定属于同一索引段的前提下复用段定位。每个 filler 仍单独检查槽序、按需扩容并发布写位置；失败时已写入前缀保留。跨段或无法证明同段时仍按原方式逐槽定位。
+连续索引补齐 filler 时，可在范围确定属于同一索引段的前提下复用段定位。续填起点取该触达边界段实际已发布的 `wrote_count`，不重放或覆盖已发布槽位；每个 filler 仍单独检查槽序、按需扩容并发布写位置，真实槽位前缀与自定义数据在写位置推进前完整写入。失败时已发布前缀保留，不承诺事务或崩溃一致性；跨段或无法证明同段时仍按原方式逐槽定位。后续真实写入可以替换此前失败遗留的已发布 filler，续填不会覆盖已有真实槽位；完整缺失的中间分段保持逻辑空洞。
 
 `count` 和 `count_with_index_filter` 在单次 dataset 持锁期间逐段计数，不用 lazy cursor 逐条重新取得索引段。计数仍传播槽位解码错误，并维持原游标的严格递增扫描下界；不会像存在位图扫描那样跳过坏槽位。
 
@@ -103,11 +103,11 @@ pub fn idle_close_expired(&mut self, now: Instant, timeout: Duration, data_is_cl
 
 稀疏 upsert 在候选段打开并确认没有可覆盖条目之后，扫描所有索引段取物化最大时间戳。如果确认属于正序追加，后续直接复用该次判断，不再扫描。普通正序追加仍执行全段检查；段键顺序和 dataset 写入水位都不代替这个最大值。
 
-索引新增和覆盖先验证编码条件，在栈上构建 16 字节前缀，再写入 mmap 槽位，不分配临时完整槽位。新增先校验 header 写入位置字段，再写槽位并发布位置；覆盖仍先校验旧槽位。真实条目更新且未传扩展数据时，保留原位字节，不读出再写回。稀疏插入移动的路径不变。
+索引新增和覆盖先验证编码条件，在栈上构建 16 字节前缀，再写入 mmap 槽位，不分配临时完整槽位。新增先校验 header 写入位置字段，再写槽位前缀及自定义数据，完整写入后才发布写位置；覆盖仍先校验旧槽位。真实条目更新且未传扩展数据时，保留原位字节，不读出再写回。稀疏插入移动的路径不变。
 
 本次为不兼容格式调整：索引版本升级，旧版本拒绝打开，不提供迁移、兼容读取或自动升级。新 dataset meta 必须包含 index_data_size；segment meta 的该值必须与 dataset 一致。JournalIndexInfo 保持独立 18 字节绝对定位编码，不记录扩展数据。
 
-索引编码与边界校验必须在写 mmap 前完成。若 data 已追加但 index 范围校验失败，可留下不可见孤儿 payload；不得发布新索引、标记旧数据失效、发送成功通知或写成功 journal。此边界不是事务或 WAL。
+索引编码与边界校验必须在写 mmap 前完成。若 data 已追加但 index 范围校验失败，可留下不可见孤儿 payload；不得发布新索引、标记旧数据失效、发送成功通知或写成功 journal。发布失败不设置 dataset 实例级 fence，后续写入可继续，连续补填按实际已发布 `wrote_count` 续填；此边界不是事务或 WAL，不承诺崩溃一致性。
 
 ### 7.4 IndexSegment
 
@@ -186,7 +186,7 @@ impl IndexSegment {
 索引段 state 仅保存 wrote_position；entry count 为 `(wrote_position - 128) / entry_stride`。新增 immutable TLV 仍位于固定 128B header 保留区内，header 内容不得越界。initial/max index segment 必须至少容纳一条 entry。
 创建时最大文件大小归一化为 `128 + floor((configured_max - 128) / entry_stride) * entry_stride`；加载时必须与持久化最大大小一致。连续模式加载验证每条 slot 的 timestamp 等于 segment_start + slot，并验证分段起点处于最大容量网格。非连续模式验证段内严格递增及跨段不重叠；损坏文件导致 open 失败，不按空段处理。
 
-**发布边界**: `IndexEntry` 是 record 对查询可见的发布点。Data segment append 必须先写 payload 与 block/header state, 最后才追加或覆盖 index entry。若 crash 发生在 index 写入前, data segment 中的孤儿 payload 不可见并按丢失处理。若 crash/reopen 后出现已持久化 index 指向不完整 data 的情况, 读取路径必须通过 block 边界和 record timestamp 校验拒绝返回错误数据; 本库不通过索引事务恢复该写入。
+**发布边界**: `IndexEntry` 是 record 对查询可见的发布点。Data segment append 必须先写 payload 与 block/header state, 最后才追加或覆盖 index entry；索引段真实槽位前缀和自定义数据在写位置推进前完整写入。若 crash 发生在 index 写入前, data segment 中的孤儿 payload 不可见并按丢失处理。若 crash/reopen 后出现已持久化 index 指向不完整 data 的情况, 读取路径必须通过 block 边界和 record timestamp 校验拒绝返回错误数据; 本库不通过索引事务恢复该写入，运行期发布失败也不阻断后续写入，但不承诺事务或崩溃一致性。
 
 ### 7.6 查找算法
 
@@ -239,9 +239,10 @@ entry_index      = ts - segment_start
 **关键约束**:
 - 第一次真实写入只初始化 `base_timestamp` 并写入真实 entry, 不从 0、Unix epoch 或其它固定起点补 filler。
 - 不新增单独的 `base_timestamp` 文件; 第一次 flush 创建的首个数值 index segment 文件名即为可恢复基准。
-- 跨大 gap 正序写入时, 只物化上一个真实写入所在分段的尾部和当前写入所在分段的前缀; 中间完整分段不创建、不写 filler。
+- 跨大 gap 正序写入时, 只补目标段与其最近的已存在前驱段（各自从实际已发布 `wrote_count` 续填）; 缺失的中间分段不创建、不写 filler。
 - 已创建分段内 `entry_index >= wrote_count` 的位置视为逻辑空洞, `read/query/delete` 行为等价于不存在真实数据。
 - 后续回填落在逻辑空洞时, 按需创建目标分段, 只物化该分段起点到目标 timestamp 前一位的 filler, 再写入真实 entry。
+- 连续正序写入和回填的 gap fill 不重放或覆盖已发布槽位；此前失败遗留的已发布 filler 可被后续真实写入替换，续填不覆盖真实槽位。提交水位只表示业务水位与有序发布，不充当 filler 续填游标；完整缺失的中间分段保持逻辑空洞。
 
 因此一次正序写入的最坏 filler 访问量小于两个索引分段容量之和减 2, 不随真实 timestamp 跨度增长。
 

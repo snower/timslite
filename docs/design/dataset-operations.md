@@ -263,10 +263,11 @@ DataSet::write(timestamp, data):
 **连续模式稀疏 filler 规则**:
 
 1. 第一次真实写入: `TimeIndex` 初始化内存态 `base_timestamp = timestamp`, 不补任何 filler; flush 后首个 index segment 文件名承载该基准。
-2. 同一 index segment 内正序写入: 从上一个存在的写入 timestamp + 1 物化 filler 到当前 timestamp - 1。
-3. 跨 index segment 正序写入: 只物化上一个写入所在分段未写满的尾部, 以及当前写入所在分段前面无数据的前缀; 中间完整分段不创建。
-4. 回填逻辑空洞: 只创建目标 timestamp 所属分段, 并物化该分段内必要前缀。
+2. 同一 index segment 内正序写入: 从该段实际已发布的 `wrote_count` 对应位置物化 filler 到当前 timestamp - 1（正常无失败时即上一个已发布 timestamp + 1）。
+3. 跨 index segment 正序写入: 只物化触达边界分段尚未发布的部分（各自从实际已发布 `wrote_count` 续填）; 中间完整分段保持缺失、不创建。
+4. 回填逻辑空洞: 只创建目标 timestamp 所属分段, 并从该段实际已发布 `wrote_count` 起物化到 timestamp - 1 的必要前缀。
 5. `time_step` 固定为 1 个 timestamp 单位; 调用方通常以秒为单位写入时, filler 即按秒递增。
+6. 续填不重放或覆盖已发布槽位；此前失败遗留的已发布 filler 可被后续真实写入替换，补齐路径不覆盖真实槽位。提交水位只表示业务水位与有序发布，不是 filler 续填游标；本路径不承诺事务或崩溃一致性。
 
 **flush queue 入队规则**: `DataSetRuntimeContext` 为 `DataSegmentSet` / `TimeIndex` 安装 Store 级 dirty sink。实际触达 data/index segment 的 mmap 写入路径将该 segment 首次 dirty transition 直接入队, 不由 `DataSet` 在 `write` / `append` 成功后统一补 enqueue, 也不遍历所有 open data/index segment。data target 使用 `DataSegment.file_offset`; index target 使用 `IndexSegment.start_timestamp`。同时间戳 append 只修改 data segment, 因此不产生 index target。连续模式跨分段正序写入时, 上一个 edge index segment 在填充尾部 filler 后直接 `sync()`, 当前 timestamp 所在 index segment 在写入时作为 dirty target 入队。
 
@@ -351,7 +352,7 @@ Rust `DataSet` 提供 `write_with_index_data(ts, data, index_data)`、`write_now
 `DataSet::write_index_data(timestamp: i64, index_data_offset: i32, index_data: &[u8]) -> Result<()>` 只原地更新已存在、未过期记录的扩展区，不新建或复活记录。偏移从扩展区首字节开始，写入不越过 `index_data_size`。非空更新走索引段 dirty/flush，可写独立的 `0x14` Journal 事件，但不改变 latest、不通知普通 dataset queue、不失效业务数据缓存。详见[索引数据读写架构](dataset-index-data.md#索引专用部分写入)。
 > - **连续模式**: 先用 `base_timestamp` 计算逻辑 `seg_start_ts` 和 `entry_index`; 如果 segment 不存在或 `entry_index >= wrote_count`, 该位置是逻辑空洞
 > - **非连续模式**: 段内二分查找，命中才原地覆盖；未命中时的插入行为见下方「稀疏索引补点」。
-> - **崩溃边界**: 索引条目不是原子事务写入。本库不保证 crash 后保留该次更新; reopen/query 必须依靠 entry 边界、padding zero 校验、filler sentinel 和 record timestamp 校验避免返回错位数据。
+> - **崩溃边界**: 真实槽位的固定前缀与自定义数据在段写位置推进前完整写入，但索引条目仍不是原子事务写入，本库不承诺事务或崩溃一致性。不保证 crash 后保留该次更新; reopen/query 必须依靠 entry 边界、padding zero 校验、filler sentinel 和 record timestamp 校验避免返回错位数据。
 >
 > **invalid_record_count 更新**: 通过 `block_offset` 计算旧数据所在数据段 (段路由: `segment.file_offset = (block_offset / segment_size) × segment_size`), 再对该段 `invalid_record_count` 字段 +1。段可能已关闭, 需通过 `lazy_open` 临时打开以更新 mmap state 字段。
 >
@@ -359,7 +360,7 @@ Rust `DataSet` 提供 `write_with_index_data(ts, data, index_data)`、`write_now
 
 #### 稀疏索引补点
 
-`write(ts, data)` 在 `ts < latest_written_timestamp` 且目标从未建索引时，允许按[稀疏索引补点设计](time-index.md#79-稀疏索引乱序补点)插入。payload 仍写 data tail；原有历史点覆盖、删除后复活、只读和 retention 校验不变。仅替换实际旧记录时才递增失效计数并失效旧 cache；新插入和其他索引槽搬移不产生数据失效。成功补点不推进 `latest_written_timestamp`，不补投普通 dataset queue，启用 Journal 时仍记录一次 dataset write。索引发布失败可能留下不可见的孤儿 payload，不写成功 Journal。`append()` 仍拒绝比 latest 更早的时间戳。
+`write(ts, data)` 在 `ts < latest_written_timestamp` 且目标从未建索引时，允许按[稀疏索引补点设计](time-index.md#79-稀疏索引乱序补点)插入。payload 仍写 data tail；原有历史点覆盖、删除后复活、只读和 retention 校验不变。仅替换实际旧记录时才递增失效计数并失效旧 cache；新插入和其他索引槽搬移不产生数据失效。成功补点不推进 `latest_written_timestamp`，不补投普通 dataset queue，启用 Journal 时仍记录一次 dataset write。索引发布失败可能留下不可见的孤儿 payload 或已发布的 filler 前缀，不写成功 Journal；该失败不设置实例级 fence，dataset 仍可继续写入，连续补填按实际已发布 `wrote_count` 续填且不重放或覆盖已发布槽位。`append()` 仍拒绝比 latest 更早的时间戳。
 
 ### 9.2 Flush 行为 (mmap sync only)
 
@@ -627,7 +628,7 @@ read(timestamp) → Option<(i64, Vec<u8>)>
 - 用于:
   - `read_latest()` 解析到最大已写 timestamp; 若该 entry 不存在、已删除或已过期, 返回 `None`, 不反向搜索更早有效记录
   - legacy 数据保留阈值计算 (`latest.saturating_sub(retention_window as i64)`, 仅 scale 为 `0`)
-  - 连续模式稀疏 filler 的上一个真实写入边界判定
+- 提交水位不是连续模式稀疏 filler 的续填游标；续填从触达边界分段实际已发布的 `wrote_count` 开始，提交水位仅保持业务水位与有序发布语义。
 
 > **读操作接口总览**: 完整的读操作接口文档（含新增的 read_exist/query_exist/read_length/query_length/query_length_iter）见 [数据集读操作](dataset-read-operations.md)。
 
