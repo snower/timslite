@@ -1,4 +1,5 @@
-﻿use std::thread;
+use std::sync::Barrier;
+use std::thread;
 
 use timslite::{Store, StoreConfig};
 
@@ -16,7 +17,7 @@ fn temp_dir() -> std::path::PathBuf {
 }
 
 #[test]
-fn store_dataset_handle_serializes_direct_dataset_api_calls() {
+fn store_dataset_handle_keeps_latest_record_consistent_during_writes() {
     let dir = temp_dir();
     let mut store = Store::open(&dir, StoreConfig::default()).unwrap();
     store
@@ -38,7 +39,9 @@ fn store_dataset_handle_serializes_direct_dataset_api_calls() {
         let dataset = dataset.clone();
         thread::spawn(move || {
             for _ in 0..128 {
-                let _ = dataset.read_latest().unwrap();
+                if let Some((timestamp, data)) = dataset.read_latest().unwrap() {
+                    assert_eq!(data, timestamp.to_le_bytes());
+                }
             }
         })
     };
@@ -49,4 +52,106 @@ fn store_dataset_handle_serializes_direct_dataset_api_calls() {
     let latest = dataset.read_latest().unwrap().unwrap();
     assert_eq!(latest.0, 128);
     assert_eq!(latest.1, 128_i64.to_le_bytes());
+}
+
+#[test]
+fn point_reads_return_whole_records_or_conflict_during_correction_and_delete() {
+    let dir = temp_dir();
+    let mut store = Store::open(&dir, StoreConfig::default()).unwrap();
+    store
+        .create_dataset("shared", "data", 1024 * 1024, 64 * 1024, 6, 0, 0)
+        .unwrap();
+    let dataset = store.open_dataset("shared", "data").unwrap();
+    let before = vec![0x3a; 129];
+    let after = vec![0xb7; 997];
+    dataset.write(7, &before).unwrap();
+    let start = Barrier::new(2);
+    thread::scope(|scope| {
+        let writer = dataset.clone();
+        let start = &start;
+        let before = &before;
+        let after = &after;
+        scope.spawn(move || {
+            start.wait();
+            for _ in 0..128 {
+                writer.write(7, after).unwrap();
+                writer.delete(7).unwrap();
+                writer.write(7, before).unwrap();
+            }
+        });
+        start.wait();
+        for _ in 0..256 {
+            match dataset.read(7) {
+                Ok(Some((timestamp, data))) => {
+                    assert_eq!(timestamp, 7);
+                    assert!(data == *before || data == *after);
+                }
+                Ok(None) => {}
+                Err(timslite::TmslError::Io(error))
+                    if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("unexpected point read error: {error}"),
+            }
+        }
+    });
+    assert_eq!(dataset.read(7).unwrap(), Some((7, before)));
+}
+
+#[test]
+fn queue_push_rejects_timestamp_overflow_without_overwriting_latest() {
+    let dir = temp_dir();
+    let mut store = Store::open(&dir, StoreConfig::default()).unwrap();
+    let dataset = store
+        .create_dataset("shared", "data", 1024 * 1024, 64 * 1024, 6, 0, 0)
+        .unwrap();
+    dataset.write(i64::MAX, b"last").unwrap();
+    let queue = dataset.open_queue().unwrap();
+
+    let push = queue.push(b"oops");
+    assert!(push.is_err(), "push reused the maximum timestamp: {push:?}");
+    assert_eq!(
+        dataset.read_latest().unwrap(),
+        Some((i64::MAX, b"last".to_vec()))
+    );
+}
+
+#[test]
+fn queue_push_allocates_distinct_timestamps_under_contention() {
+    let dir = temp_dir();
+    let mut store = Store::open(&dir, StoreConfig::default()).unwrap();
+    let dataset = store
+        .create_dataset("shared", "data", 1024 * 1024, 64 * 1024, 6, 0, 0)
+        .unwrap();
+    let queue = dataset.open_queue().unwrap();
+    let start = Barrier::new(4);
+    let writes = thread::scope(|scope| {
+        let producers: Vec<_> = (0_u8..4)
+            .map(|producer| {
+                let queue = &queue;
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    (0_u8..16)
+                        .map(|sequence| {
+                            let payload = [producer, sequence];
+                            (queue.push(&payload).unwrap(), payload)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        producers
+            .into_iter()
+            .flat_map(|producer| producer.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+
+    let mut timestamps: Vec<_> = writes.iter().map(|(timestamp, _)| *timestamp).collect();
+    timestamps.sort_unstable();
+    assert_eq!(timestamps, (1..=64).collect::<Vec<_>>());
+    for (timestamp, payload) in writes {
+        assert_eq!(
+            dataset.read(timestamp).unwrap(),
+            Some((timestamp, payload.to_vec()))
+        );
+    }
 }

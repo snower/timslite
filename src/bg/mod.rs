@@ -7,8 +7,7 @@
 //!
 //! Both modes share a `Mutex<ExecutorState>` for concurrency safety.
 
-use std::collections::HashMap;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -384,8 +383,7 @@ impl BackgroundTasks {
     }
 
     fn run_flush(&self) {
-        let grouped_targets = self.drain_flush_targets_by_dataset();
-        for (key, targets) in grouped_targets {
+        for key in self.snapshot_flush_dataset_keys() {
             if JournalManager::is_journal_key(&key) {
                 continue;
             }
@@ -398,7 +396,7 @@ impl BackgroundTasks {
             let Some(ds_arc) = ds_arc else {
                 continue;
             };
-            if let Err(e) = ds_arc.sync_queued_flush_targets(targets) {
+            if let Err(e) = ds_arc.flush_queued() {
                 log::error!("[bg flush] failed for {:?}: {}", key, e);
             }
         }
@@ -407,19 +405,16 @@ impl BackgroundTasks {
         }
     }
 
-    fn drain_flush_targets_by_dataset(&self) -> Vec<(DataSetKey, Vec<SegmentFlushTarget>)> {
-        let targets: Vec<DataSetFlushTarget> = {
-            let mut queue = self.flush_queue.lock().unwrap();
-            queue.drain(..).collect()
-        };
-        let mut grouped = HashMap::<DataSetKey, Vec<SegmentFlushTarget>>::new();
-        for target in targets {
-            grouped
-                .entry(target.dataset)
-                .or_default()
-                .push(target.segment);
+    fn snapshot_flush_dataset_keys(&self) -> Vec<DataSetKey> {
+        let queue = self.flush_queue.lock().unwrap();
+        let mut seen = HashSet::new();
+        let mut keys = Vec::new();
+        for target in queue.iter() {
+            if seen.insert(target.dataset.clone()) {
+                keys.push(target.dataset.clone());
+            }
         }
-        grouped.into_iter().collect()
+        keys
     }
 
     fn run_idle_check(&self) {
@@ -898,6 +893,93 @@ mod tests {
 
         let result = tick_handle.join().unwrap();
         assert_eq!(result.executed_tasks, 1);
+    }
+
+    #[test]
+    fn bg_flush_keeps_unregistered_dataset_targets_until_registered() {
+        let dir_a = tempfile::Builder::new()
+            .prefix("timslite_bg_flush_missing_a_")
+            .tempdir()
+            .unwrap();
+        let dir_b = tempfile::Builder::new()
+            .prefix("timslite_bg_flush_missing_b_")
+            .tempdir()
+            .unwrap();
+        let key_a = DataSetKey {
+            name: "bg_flush_missing_a".into(),
+            dataset_type: "data".into(),
+        };
+        let key_b = DataSetKey {
+            name: "bg_flush_missing_b".into(),
+            dataset_type: "data".into(),
+        };
+        let ds_a = DataSet::create(
+            key_a.clone(),
+            dir_a.path().to_path_buf(),
+            4096,
+            512,
+            0,
+            0,
+            4096,
+            512,
+            0,
+            0,
+        )
+        .unwrap();
+        let ds_b = DataSet::create(
+            key_b.clone(),
+            dir_b.path().to_path_buf(),
+            4096,
+            512,
+            0,
+            0,
+            4096,
+            512,
+            0,
+            0,
+        )
+        .unwrap();
+        let flush_queue = crate::dataset::DataSetRuntimeContext::new_flush_queue();
+        for ds in [&ds_a, &ds_b] {
+            ds.set_runtime_context(crate::dataset::DataSetRuntimeContext::new(
+                None,
+                None,
+                Some(Arc::clone(&flush_queue)),
+            ))
+            .unwrap();
+            ds.write(100, b"row").unwrap();
+        }
+        assert_eq!(flush_queue.lock().unwrap().len(), 4);
+
+        let datasets = Arc::new(RwLock::new(HashMap::from([(
+            key_a.clone(),
+            Arc::new(ds_a),
+        )])));
+        let bg = BackgroundTasks::new(
+            Arc::clone(&datasets),
+            Arc::clone(&flush_queue),
+            Arc::new(JournalManager::Disabled),
+            Arc::new(BlockCache::new(0)),
+            Duration::from_secs(600),
+            Duration::from_secs(1800),
+            Duration::from_secs(1800),
+            0,
+        );
+
+        bg.run_flush();
+        let remaining: Vec<DataSetKey> = {
+            let queue = flush_queue.lock().unwrap();
+            queue.iter().map(|target| target.dataset.clone()).collect()
+        };
+        assert_eq!(remaining.len(), 2);
+        assert!(remaining.iter().all(|key| key == &key_b));
+
+        datasets
+            .write()
+            .unwrap()
+            .insert(key_b.clone(), Arc::new(ds_b));
+        bg.run_flush();
+        assert!(flush_queue.lock().unwrap().is_empty());
     }
 
     // ── Lane D regression (unique tempdir; safe to run standalone) ──

@@ -32,11 +32,55 @@ use crate::util::{read_i64_le, read_u32_le};
 #[cfg(test)]
 pub(crate) mod test_hooks {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
 
     static DECOMPRESSIONS: AtomicUsize = AtomicUsize::new(0);
     static BLOCK_HEADER_READS: AtomicUsize = AtomicUsize::new(0);
     static FAIL_NEXT_IDLE_CLOSE: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
+
+    type ReadHook = Box<dyn FnOnce() + Send>;
+
+    static READ_AT_INDEX_HOOK: OnceLock<Mutex<Option<ReadHook>>> = OnceLock::new();
+    static OPEN_AT_HOOK: OnceLock<Mutex<Option<ReadHook>>> = OnceLock::new();
+
+    fn read_hook_slot() -> &'static Mutex<Option<ReadHook>> {
+        READ_AT_INDEX_HOOK.get_or_init(|| Mutex::new(None))
+    }
+
+    fn open_hook_slot() -> &'static Mutex<Option<ReadHook>> {
+        OPEN_AT_HOOK.get_or_init(|| Mutex::new(None))
+    }
+
+    pub(crate) fn arm_read_at_index_hook(hook: impl FnOnce() + Send + 'static) {
+        *read_hook_slot().lock().unwrap() = Some(Box::new(hook));
+    }
+
+    pub(crate) fn clear_read_at_index_hook() {
+        *read_hook_slot().lock().unwrap() = None;
+    }
+
+    pub(super) fn run_read_at_index_hook() {
+        let hook = read_hook_slot().lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub(crate) fn arm_open_at_hook(hook: impl FnOnce() + Send + 'static) {
+        *open_hook_slot().lock().unwrap() = Some(Box::new(hook));
+    }
+
+    pub(crate) fn clear_open_at_hook() {
+        *open_hook_slot().lock().unwrap() = None;
+    }
+
+    pub(super) fn run_open_at_hook() {
+        let hook = open_hook_slot().lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 
     pub(crate) fn reset_decompressions() {
         DECOMPRESSIONS.store(0, Ordering::SeqCst);
@@ -107,12 +151,17 @@ pub struct DataSegment {
     pub created_at: i64,
     pub compress_type: u8,
     /// Runtime access clock; only present while this segment is registered open.
+    /// The owning open-segment handle keeps the live clock; this field mirrors it
+    /// for existing accessors and is adopted on the next clock observation.
     pub(crate) last_access_at: Instant,
     pub mmap: Option<MmapMut>,
     pub lifecycle: SegmentLifecycle,
     pub is_flushed: bool,
     pub queued_for_flush: bool,
     dirty_sink: Option<SegmentDirtySink>,
+    /// Manager-retired handles may finish an already-guarded access but never
+    /// remap themselves after idle-close or reclamation.
+    retired: bool,
 
     // ─── Pending block state (from header state) ──────────────────────────
     pub pending_block_offset: Option<u64>,
@@ -237,6 +286,7 @@ impl DataSegment {
             is_flushed: true,
             queued_for_flush: false,
             dirty_sink: None,
+            retired: false,
             pending_block_offset: None,
             pending_wrote_position: 0,
             pending_record_count: 0,
@@ -279,6 +329,9 @@ impl DataSegment {
             );
         }
 
+        #[cfg(test)]
+        test_hooks::run_open_at_hook();
+
         let mut seg = Self {
             path: path.to_path_buf(),
             file_offset,
@@ -298,6 +351,7 @@ impl DataSegment {
             is_flushed: true,
             queued_for_flush: false,
             dirty_sink: None,
+            retired: false,
             pending_block_offset: None,
             pending_wrote_position: 0,
             pending_record_count: 0,
@@ -374,6 +428,10 @@ impl DataSegment {
         self.ensure_open_at(compress_level, Instant::now())
     }
 
+    pub(crate) fn mark_retired(&mut self) {
+        self.retired = true;
+    }
+
     pub(crate) fn ensure_open_at(
         &mut self,
         _compress_level: u8,
@@ -381,6 +439,11 @@ impl DataSegment {
     ) -> Result<()> {
         if self.mmap.is_some() {
             return Ok(());
+        }
+        if self.retired {
+            return Err(TmslError::MmapError(
+                "data segment handle is retired and cannot be reopened".into(),
+            ));
         }
 
         let file = OpenOptions::new().read(true).write(true).open(&self.path)?;
@@ -425,6 +488,26 @@ impl DataSegment {
         self.is_flushed = true;
         self.queued_for_flush = false;
         Ok(())
+    }
+
+    /// Permanently close this handle after a dataset-level permanent close.
+    ///
+    /// Unlike `idle_close`, the handle stays retired even if the final flush
+    /// fails, and cleanup is safe when no mapping is present (for example,
+    /// read-only data or a retried close). Idle-close keeps its own retryable
+    /// path and is not changed by this entry.
+    #[allow(dead_code)]
+    pub(crate) fn permanent_close(&mut self) -> Result<()> {
+        self.retired = true;
+        let flush_result = match self.mmap.as_mut() {
+            Some(mmap) => mmap.flush().map_err(TmslError::from),
+            None => Ok(()),
+        };
+        self.mmap = None;
+        self.lifecycle = SegmentLifecycle::Closed;
+        self.is_flushed = true;
+        self.queued_for_flush = false;
+        flush_result
     }
 
     /// Sync only (flush loop). Does NOT seal or compress pending blocks.
@@ -1526,6 +1609,8 @@ impl DataSegment {
         entry: &ReadIndexEntry,
         cache: Option<&BlockCache>,
     ) -> Result<(i64, Vec<u8>)> {
+        #[cfg(test)]
+        test_hooks::run_read_at_index_hook();
         let mmap = self
             .mmap
             .as_ref()
@@ -3167,6 +3252,31 @@ mod tests {
         assert_eq!(seg.lifecycle, SegmentLifecycle::OpenReady);
         assert_eq!(seg.pending_block_offset, Some(block_off));
         assert_eq!(block_flags(&seg, block_off), 0);
+    }
+
+    #[test]
+    fn test_permanent_close_retires_handle_and_is_safe_without_mapping() {
+        let (mut seg, _path) = make_segment("test_permanent_close");
+        seg.append_record(100, b"permanent", 6).unwrap();
+        seg.permanent_close().unwrap();
+        assert!(seg.mmap.is_none());
+        assert_eq!(seg.lifecycle, SegmentLifecycle::Closed);
+        assert!(
+            matches!(seg.ensure_open(6), Err(TmslError::MmapError(_))),
+            "permanently closed handle must not reopen"
+        );
+        // Repeating cleanup on an already-unmapped retired handle is safe.
+        seg.permanent_close().unwrap();
+
+        // A handle whose mapping was already released (for example, read-only
+        // or idle-closed data) is also safe to permanently close.
+        let (mut seg, _path) = make_segment("test_permanent_close_no_mmap");
+        seg.idle_close(6).unwrap();
+        assert!(seg.mmap.is_none());
+        seg.permanent_close().unwrap();
+        assert!(seg.mmap.is_none());
+        assert_eq!(seg.lifecycle, SegmentLifecycle::Closed);
+        assert!(matches!(seg.ensure_open(6), Err(TmslError::MmapError(_))));
     }
 
     fn entry(ts: i64, block_offset: u64, in_block_offset: u16) -> ReadIndexEntry {

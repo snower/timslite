@@ -42,6 +42,8 @@
 
 ## 快速导航
 
+- **Dataset 并发**：[细粒度锁与写入流水线](docs/design/dataset-fine-grained-locking.md)、[段句柄快路径](docs/superpowers/specs/2026-12-30-dataset-segment-handle-fast-path-design.md)，以及[内存与并发](docs/design/memory-and-concurrency.md)中的 mmap 生命周期和锁约束。
+
 **存储加固与性能调整**: 当前实施边界与验证要求见 [storage-hardening-performance.md](docs/plan/storage-hardening-performance.md)。保持公开 API 和磁盘格式兼容；不自动截断不一致的 pending tail。
 
 **DataSet 读写热路径**: [局部优化设计](docs/superpowers/specs/2026-12-10-dataset-io-hot-path-design.md)覆盖正序写入、点读和 pending block 密封，不改变存储契约。

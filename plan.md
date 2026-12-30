@@ -83,6 +83,9 @@
 
 ### 存储加固与性能调整
 
+- [x] Dataset 细粒度锁：独立读路径、双写者锁流水线和可撤销的关闭协议。见[设计](docs/design/dataset-fine-grained-locking.md)、[规格](docs/superpowers/specs/2026-12-29-dataset-fine-grained-locking-design.md)及[实施计划与基准](docs/superpowers/plans/2026-12-29-dataset-fine-grained-locking.md)。
+- [x] Dataset 段句柄快路径：同段复用句柄，关闭或引用冲突直接报错。见[规格](docs/superpowers/specs/2026-12-30-dataset-segment-handle-fast-path-design.md)及[实施计划与基准](docs/superpowers/plans/2026-12-30-dataset-segment-handle-fast-path.md)。
+
 Journal raw block、范围扫描与普通 dataset 压缩读写的内部减拷贝见[实施 checklist](docs/plan/internal-block-copy-reduction.md)。
 
 DataSet 读写热路径专项的实现与验证见 [实施 checklist](docs/plan/dataset-io-hot-path.md)。

@@ -1,12 +1,11 @@
-use crate::dataset::DataSetInner;
-use crate::error::{Result, TmslError};
+use crate::dataset::DataSet;
+use crate::error::Result;
 use crate::index::segment::IndexEntry;
-use crate::index::IndexEntryPosition;
+use crate::index::{IndexCursorEntry, IndexEntryPosition};
 use crate::CompiledIndexFilter;
-use std::sync::{Arc, Mutex};
 
 pub(crate) struct IndexQueryIterator {
-    dataset: Arc<Mutex<DataSetInner>>,
+    dataset: DataSet,
     start_ts: i64,
     end_ts: i64,
     cursor: Option<IndexEntryPosition>,
@@ -24,12 +23,12 @@ enum QueryDirection {
 }
 
 impl IndexQueryIterator {
-    pub(crate) fn new(dataset: Arc<Mutex<DataSetInner>>, start_ts: i64, end_ts: i64) -> Self {
+    pub(crate) fn new(dataset: DataSet, start_ts: i64, end_ts: i64) -> Self {
         Self::new_with_index_filter(dataset, start_ts, end_ts, None)
     }
 
     pub(crate) fn new_with_index_filter(
-        dataset: Arc<Mutex<DataSetInner>>,
+        dataset: DataSet,
         start_ts: i64,
         end_ts: i64,
         index_filter: Option<CompiledIndexFilter>,
@@ -52,7 +51,10 @@ impl IndexQueryIterator {
             QueryDirection::Forward => QueryDirection::Reverse,
             QueryDirection::Reverse => QueryDirection::Forward,
         };
-        self.cursor = None;
+        if let Some(position) = self.cursor.as_mut() {
+            // Select from the other bound, but do not reopen the held segment.
+            position.held_only = true;
+        }
         self
     }
 
@@ -65,28 +67,29 @@ impl IndexQueryIterator {
                 self.pending_skip_high = self.pending_skip_high.saturating_add(count);
             }
         }
-        self.cursor = None;
         self
     }
 
     pub(crate) fn next_entry(&mut self) -> Result<Option<IndexEntry>> {
-        self.next_with(|_inner, entry| Ok(Some(*entry)))
+        self.next_with(|_dataset, cursor_entry, _filter| Ok(Some(cursor_entry.entry)))
     }
 
-    /// Advance the scan and read one result while holding the dataset lock once.
+    /// Advance the scan and project one result through the dataset facade.
     ///
-    /// Index seek and record read share the same lock acquisition, and filler
-    /// entries are skipped inside the loop instead of re-locking per filler.
+    /// Filler entries are skipped inside the loop; the dataset methods own
+    /// their synchronization and revalidate the current index entry before
+    /// reading data.
     pub(crate) fn next_with<T>(
         &mut self,
-        mut read: impl FnMut(&mut DataSetInner, &IndexEntry) -> Result<Option<T>>,
+        mut read: impl FnMut(
+            &DataSet,
+            &IndexCursorEntry,
+            Option<&CompiledIndexFilter>,
+        ) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
-        let dataset = Arc::clone(&self.dataset);
-        let mut inner = dataset
-            .lock()
-            .map_err(|_| TmslError::InvalidData("dataset mutex poisoned".into()))?;
+        self.dataset.check_iter_open()?;
         if self.pending_skip_low > 0 || self.pending_skip_high > 0 {
-            self.apply_pending_skips_locked(&mut inner)?;
+            self.apply_pending_skips()?;
         }
 
         loop {
@@ -94,49 +97,32 @@ impl IndexQueryIterator {
                 return Ok(None);
             }
 
-            let next = match (self.direction, self.index_filter.as_ref()) {
-                (QueryDirection::Forward, Some(filter)) => inner
-                    .next_filtered_query_index_entry_from_position(
-                        self.start_ts,
-                        self.end_ts,
-                        self.cursor,
-                        filter,
-                    )?,
-                (QueryDirection::Reverse, Some(filter)) => inner
-                    .previous_filtered_query_index_entry_from_position(
-                        self.start_ts,
-                        self.end_ts,
-                        self.cursor,
-                        filter,
-                    )?,
-                (QueryDirection::Forward, None) => inner.next_query_index_entry_from_position(
-                    self.start_ts,
-                    self.end_ts,
-                    self.cursor,
-                )?,
-                (QueryDirection::Reverse, None) => inner.previous_query_index_entry_from_position(
-                    self.start_ts,
-                    self.end_ts,
-                    self.cursor,
-                )?,
-            };
+            let reverse = matches!(self.direction, QueryDirection::Reverse);
+            let next = self.dataset.seek_query_index_entry(
+                self.start_ts,
+                self.end_ts,
+                self.cursor.as_ref(),
+                reverse,
+                self.index_filter.as_ref(),
+            )?;
 
-            let Some((cursor, entry)) = next else {
+            let Some(cursor_entry) = next else {
                 self.done = true;
                 return Ok(None);
             };
 
-            self.cursor = Some(cursor);
+            self.cursor = Some(cursor_entry.position.clone());
+            let entry_timestamp = cursor_entry.entry.timestamp;
             match self.direction {
                 QueryDirection::Forward => {
-                    if let Some(next) = entry.timestamp.checked_add(1) {
+                    if let Some(next) = entry_timestamp.checked_add(1) {
                         self.start_ts = next;
                     } else {
                         self.done = true;
                     }
                 }
                 QueryDirection::Reverse => {
-                    if let Some(previous) = entry.timestamp.checked_sub(1) {
+                    if let Some(previous) = entry_timestamp.checked_sub(1) {
                         self.end_ts = previous;
                     } else {
                         self.done = true;
@@ -144,13 +130,104 @@ impl IndexQueryIterator {
                 }
             }
 
-            if let Some(value) = read(&mut inner, &entry)? {
+            if let Some(value) = read(&self.dataset, &cursor_entry, self.index_filter.as_ref())? {
                 return Ok(Some(value));
             }
         }
     }
 
-    fn apply_pending_skips_locked(&mut self, inner: &mut DataSetInner) -> Result<()> {
+    /// Skip visible entries while reusing the established cursor segment.
+    ///
+    /// Same-direction advancement stays on the held segment handle, so an
+    /// idle-closed mapping reports `MmapError` instead of reopening. Returns
+    /// `false` when the range is exhausted.
+    fn skip_visible_with_cursor(&mut self, count: usize, reverse: bool) -> Result<bool> {
+        if count == 0 {
+            return Ok(true);
+        }
+        let same_direction = matches!(
+            (self.direction, reverse),
+            (QueryDirection::Forward, false) | (QueryDirection::Reverse, true)
+        );
+        // An opposite-side skip must trim the far bound, not continue from the
+        // near-side cursor. Keep the original cursor for ordinary iteration
+        // and pass a held-only hint so the far segment reuses that open handle
+        // only when the directory selects the same key.
+        let saved_cursor = if same_direction {
+            None
+        } else {
+            self.cursor.clone()
+        };
+        let mut skip_cursor = if same_direction {
+            self.cursor.clone()
+        } else {
+            self.cursor.clone().map(|mut position| {
+                position.held_only = true;
+                position
+            })
+        };
+        let mut skipped = 0usize;
+        let outcome = loop {
+            if self.start_ts > self.end_ts {
+                self.done = true;
+                break Ok(false);
+            }
+            let next = self.dataset.seek_query_index_entry(
+                self.start_ts,
+                self.end_ts,
+                skip_cursor.as_ref(),
+                reverse,
+                self.index_filter.as_ref(),
+            )?;
+            let Some(cursor_entry) = next else {
+                self.done = true;
+                break Ok(false);
+            };
+            let timestamp = cursor_entry.entry.timestamp;
+            let visible = !cursor_entry.entry.is_filler();
+            skip_cursor = Some(cursor_entry.position);
+            if same_direction {
+                self.cursor = skip_cursor.clone();
+            }
+            let next_bound = if reverse {
+                match timestamp.checked_sub(1) {
+                    Some(previous) => {
+                        self.end_ts = previous;
+                        true
+                    }
+                    None => false,
+                }
+            } else {
+                match timestamp.checked_add(1) {
+                    Some(next) => {
+                        self.start_ts = next;
+                        true
+                    }
+                    None => false,
+                }
+            };
+            if !next_bound {
+                self.done = true;
+                break Ok(false);
+            }
+            if visible {
+                skipped += 1;
+                if skipped == count {
+                    break Ok(true);
+                }
+            }
+            if self.start_ts > self.end_ts {
+                self.done = true;
+                break Ok(false);
+            }
+        };
+        if !same_direction {
+            self.cursor = saved_cursor;
+        }
+        outcome
+    }
+
+    fn apply_pending_skips(&mut self) -> Result<()> {
         if self.done {
             self.pending_skip_low = 0;
             self.pending_skip_high = 0;
@@ -159,50 +236,51 @@ impl IndexQueryIterator {
 
         if self.pending_skip_low > 0 {
             let count = std::mem::take(&mut self.pending_skip_low);
-            let skipped = match self.index_filter.as_ref() {
-                Some(filter) => inner.skip_query_index_entries_forward_filtered(
+            if self.cursor.is_some() {
+                if !self.skip_visible_with_cursor(count, false)? {
+                    self.pending_skip_high = 0;
+                    return Ok(());
+                }
+            } else {
+                let skipped = self.dataset.skip_query_index_entries(
                     self.start_ts,
                     self.end_ts,
                     count,
-                    filter,
-                )?,
-                None => {
-                    inner.skip_query_index_entries_forward(self.start_ts, self.end_ts, count)?
-                }
-            };
-            match skipped {
-                Some(next_start) => {
-                    self.start_ts = next_start;
-                    self.cursor = None;
-                }
-                None => {
-                    self.done = true;
-                    self.pending_skip_high = 0;
-                    return Ok(());
+                    false,
+                    self.index_filter.as_ref(),
+                )?;
+                match skipped {
+                    Some(next_start) => {
+                        self.start_ts = next_start;
+                    }
+                    None => {
+                        self.done = true;
+                        self.pending_skip_high = 0;
+                        return Ok(());
+                    }
                 }
             }
         }
 
         if self.pending_skip_high > 0 {
             let count = std::mem::take(&mut self.pending_skip_high);
-            let skipped = match self.index_filter.as_ref() {
-                Some(filter) => inner.skip_query_index_entries_reverse_filtered(
+            if self.cursor.is_some() {
+                let _ = self.skip_visible_with_cursor(count, true)?;
+            } else {
+                let skipped = self.dataset.skip_query_index_entries(
                     self.start_ts,
                     self.end_ts,
                     count,
-                    filter,
-                )?,
-                None => {
-                    inner.skip_query_index_entries_reverse(self.start_ts, self.end_ts, count)?
-                }
-            };
-            match skipped {
-                Some(next_end) => {
-                    self.end_ts = next_end;
-                    self.cursor = None;
-                }
-                None => {
-                    self.done = true;
+                    true,
+                    self.index_filter.as_ref(),
+                )?;
+                match skipped {
+                    Some(next_end) => {
+                        self.end_ts = next_end;
+                    }
+                    None => {
+                        self.done = true;
+                    }
                 }
             }
         }
@@ -243,7 +321,7 @@ mod tests {
         ds.write(10, b"ten").unwrap();
         ds.write(30, b"thirty").unwrap();
 
-        let mut iter = IndexQueryIterator::new(ds.inner_arc(), 10, 30);
+        let mut iter = IndexQueryIterator::new(ds.clone(), 10, 30);
         let first = iter.next_entry().unwrap().unwrap();
         assert_eq!(first.timestamp, 10);
         assert!(!first.is_filler());
@@ -259,5 +337,227 @@ mod tests {
         assert_eq!(last.timestamp, 30);
         assert!(!last.is_filler());
         assert!(iter.next_entry().unwrap().is_none());
+    }
+
+    fn multi_segment_dataset(name: &str) -> (Store, crate::DataSet) {
+        let dir = temp_dir().join(name);
+        let config = StoreConfig::builder()
+            .enable_journal(false)
+            .enable_background_thread(false)
+            .build();
+        let mut store = Store::open(&dir, config).unwrap();
+        let index_segment_size =
+            crate::header::INDEX_HEADER_SIZE + 2 * crate::INDEX_ENTRY_SIZE as u64;
+        let ds = store
+            .create_dataset_with_config(
+                "multi",
+                "data",
+                Some(
+                    crate::DataSetConfigBuilder::from_store(store.config())
+                        .index_segment_size(index_segment_size)
+                        .initial_index_segment_size(index_segment_size)
+                        .index_reserved_size(0)
+                        .index_continuous(1)
+                        .data_segment_size(64 * 1024 * 1024),
+                ),
+            )
+            .unwrap();
+        for timestamp in 100..=105 {
+            ds.write(timestamp, b"row").unwrap();
+        }
+        let inspect = ds.inspect().unwrap();
+        assert!(
+            inspect.state.index_segments > 1,
+            "test requires multiple index segments, got {}",
+            inspect.state.index_segments
+        );
+        (store, ds)
+    }
+
+    #[test]
+    fn opposite_direction_skip_uses_far_bound_and_restores_forward_cursor() {
+        let (_store, ds) = multi_segment_dataset("opposite_skip_forward");
+
+        let mut iter = IndexQueryIterator::new(ds, 100, 105);
+        let first = iter.next_entry().unwrap().unwrap();
+        assert_eq!(first.timestamp, 100);
+
+        // Simulate a high-side skip while the cursor still points into the
+        // first segment from forward iteration.
+        iter.pending_skip_high = 1;
+        let second = iter.next_entry().unwrap().unwrap();
+        assert_eq!(second.timestamp, 101);
+
+        let mut rest = Vec::new();
+        while let Some(entry) = iter.next_entry().unwrap() {
+            rest.push(entry.timestamp);
+        }
+        assert_eq!(rest, vec![102, 103, 104]);
+    }
+
+    #[test]
+    fn opposite_direction_skip_uses_far_bound_and_restores_reverse_cursor() {
+        let (_store, ds) = multi_segment_dataset("opposite_skip_reverse");
+
+        let mut iter = IndexQueryIterator::new(ds, 100, 105).reverse();
+        let first = iter.next_entry().unwrap().unwrap();
+        assert_eq!(first.timestamp, 105);
+
+        // Simulate a low-side skip while the cursor points into the last
+        // segment from reverse iteration.
+        iter.pending_skip_low = 1;
+        let second = iter.next_entry().unwrap().unwrap();
+        assert_eq!(second.timestamp, 104);
+
+        let mut rest = Vec::new();
+        while let Some(entry) = iter.next_entry().unwrap() {
+            rest.push(entry.timestamp);
+        }
+        assert_eq!(rest, vec![103, 102, 101]);
+    }
+
+    #[test]
+    fn reversing_an_active_cursor_does_not_reopen_its_closed_segment() {
+        let (_store, ds) = multi_segment_dataset("reverse_closed_cursor");
+        let mut iter = IndexQueryIterator::new(ds.clone(), 100, 101);
+        assert_eq!(iter.next_entry().unwrap().unwrap().timestamp, 100);
+        ds.idle_close_segments().unwrap();
+
+        assert!(matches!(
+            iter.reverse().next_entry(),
+            Err(crate::TmslError::MmapError(_))
+        ));
+        assert_eq!(ds.inspect().unwrap().state.open_index_segments, 0);
+    }
+
+    #[test]
+    fn opposite_direction_skip_reuses_held_closed_segment_without_reopen() {
+        let (_store, ds) = multi_segment_dataset("opposite_skip_closed_held");
+
+        // Restrict the range to the first segment so the opposite-direction
+        // target is the held segment itself.
+        let mut iter = IndexQueryIterator::new(ds.clone(), 100, 101);
+        let first = iter.next_entry().unwrap().unwrap();
+        assert_eq!(first.timestamp, 100);
+        ds.idle_close_segments().unwrap();
+        assert_eq!(ds.inspect().unwrap().state.open_index_segments, 0);
+
+        iter.pending_skip_high = 1;
+        let err = match iter.next_entry() {
+            Err(err) => err,
+            Ok(_) => panic!("closed held segment must return MmapError, not reopen"),
+        };
+        assert!(
+            matches!(err, crate::TmslError::MmapError(ref msg) if msg == "index segment closed"),
+            "err: {err}"
+        );
+    }
+
+    #[test]
+    fn same_direction_skip_after_cursor_reuses_held_segment() {
+        let (_store, ds) = multi_segment_dataset("same_direction_skip_cursor");
+
+        let mut iter = IndexQueryIterator::new(ds, 100, 105);
+        let first = iter.next_entry().unwrap().unwrap();
+        assert_eq!(first.timestamp, 100);
+
+        let mut skipped = iter.skip(1);
+        let second = skipped.next_entry().unwrap().unwrap();
+        assert_eq!(second.timestamp, 102);
+        let mut rest = Vec::new();
+        while let Some(entry) = skipped.next_entry().unwrap() {
+            rest.push(entry.timestamp);
+        }
+        assert_eq!(rest, vec![103, 104, 105]);
+    }
+
+    #[test]
+    fn same_direction_skip_after_reverse_cursor_reuses_held_segment() {
+        let (_store, ds) = multi_segment_dataset("same_direction_skip_reverse_cursor");
+
+        let mut iter = IndexQueryIterator::new(ds, 100, 105).reverse();
+        let first = iter.next_entry().unwrap().unwrap();
+        assert_eq!(first.timestamp, 105);
+
+        let mut skipped = iter.skip(1);
+        let second = skipped.next_entry().unwrap().unwrap();
+        assert_eq!(second.timestamp, 103);
+        let mut rest = Vec::new();
+        while let Some(entry) = skipped.next_entry().unwrap() {
+            rest.push(entry.timestamp);
+        }
+        assert_eq!(rest, vec![102, 101, 100]);
+    }
+
+    #[test]
+    fn same_direction_skip_after_reverse_cursor_does_not_reopen_closed_held_segment() {
+        let (_store, ds) = multi_segment_dataset("same_direction_skip_reverse_closed");
+
+        let mut iter = IndexQueryIterator::new(ds.clone(), 100, 105).reverse();
+        let first = iter.next_entry().unwrap().unwrap();
+        assert_eq!(first.timestamp, 105);
+        ds.idle_close_segments().unwrap();
+        assert_eq!(ds.inspect().unwrap().state.open_index_segments, 0);
+
+        let mut skipped = iter.skip(1);
+        let err = match skipped.next_entry() {
+            Err(err) => err,
+            Ok(_) => panic!("closed held segment must return MmapError, not reopen"),
+        };
+        assert!(
+            matches!(err, crate::TmslError::MmapError(ref msg) if msg == "index segment closed"),
+            "err: {err}"
+        );
+        assert_eq!(ds.inspect().unwrap().state.open_index_segments, 0);
+    }
+
+    #[test]
+    fn same_direction_skip_after_cursor_does_not_reopen_closed_held_segment() {
+        let (_store, ds) = multi_segment_dataset("same_direction_skip_closed");
+
+        let mut iter = IndexQueryIterator::new(ds.clone(), 100, 105);
+        let first = iter.next_entry().unwrap().unwrap();
+        assert_eq!(first.timestamp, 100);
+        ds.idle_close_segments().unwrap();
+        assert_eq!(ds.inspect().unwrap().state.open_index_segments, 0);
+
+        let mut skipped = iter.skip(1);
+        let err = match skipped.next_entry() {
+            Err(err) => err,
+            Ok(_) => panic!("closed held segment must return MmapError, not reopen"),
+        };
+        assert!(
+            matches!(err, crate::TmslError::MmapError(ref msg) if msg == "index segment closed"),
+            "err: {err}"
+        );
+        assert_eq!(ds.inspect().unwrap().state.open_index_segments, 0);
+    }
+
+    #[test]
+    fn index_query_iterator_checks_closed_even_when_empty_or_done() {
+        let dir = temp_dir();
+        let config = StoreConfig::builder().enable_journal(false).build();
+        let mut store = Store::open(&dir, config).unwrap();
+        store
+            .create_dataset("ds", "type", 64 * 1024 * 1024, 256, 6, 0, 0)
+            .unwrap();
+        let ds = store.open_dataset("ds", "type").unwrap();
+        ds.write(10, b"ten").unwrap();
+
+        let mut empty = IndexQueryIterator::new(ds.clone(), 20, 10);
+        let mut done = IndexQueryIterator::new(ds.clone(), 10, 10);
+        assert_eq!(done.next_entry().unwrap().unwrap().timestamp, 10);
+        assert!(done.next_entry().unwrap().is_none());
+        assert!(empty.next_entry().unwrap().is_none());
+
+        ds.close().unwrap();
+        assert!(
+            empty.next_entry().is_err(),
+            "empty iterator must check closed"
+        );
+        assert!(
+            done.next_entry().is_err(),
+            "done iterator must check closed"
+        );
     }
 }

@@ -118,7 +118,7 @@ impl QueueNotifier {
         }
     }
 
-    fn run_callbacks(&self) {
+    pub(crate) fn run_callbacks(&self) {
         let mut ready = Vec::new();
         let Ok(mut callbacks) = self.callbacks.lock() else {
             return;
@@ -1311,10 +1311,8 @@ impl DatasetQueueConsumer {
                 continue;
             }
 
-            // Resolve the timestamp against the current index under one
-            // dataset lock. The seek snapshot may have been deleted or
-            // corrected between the two locks; reading its old block offsets
-            // could return stale payload.
+            // Resolve the current index reference; the seek result may have
+            // been deleted or corrected before the point read.
             let Some((read_ts, data)) = self.read_current_candidate(timestamp)? else {
                 let Some(next) = timestamp.checked_add(1) else {
                     return Ok(None);
@@ -1451,6 +1449,7 @@ impl DatasetQueueConsumer {
             .lock()
             .map_err(|_| TmslError::InvalidData("state file mutex poisoned".into()))?;
 
+        self.ensure_open()?;
         sf.ack_pending(timestamp)?;
         sf.cleanup_acked();
         let should_queue = sf.take_flush_enqueue_marker();

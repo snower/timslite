@@ -8,7 +8,7 @@
 
 `DataSet` is a public Store-managed operation view, not a public constructor or raw lock container. External Rust callers use `Store::create_dataset*`, `Store::open_dataset*`, and `Store::drop_dataset*` for dataset lifecycle; record operations and ordinary queue open/close live directly on the returned `DataSet`. Direct `DataSet::create`, `DataSet::open`, `DataSet::drop_dataset`, raw `DataSet::lock`, raw queue construction, and physical index-entry read helpers are crate-internal only.
 
-The safe public `DataSet` methods always enter through the outer `DataSet` wrapper. They call `ensure_open`, honor read-only runtime context, use the Store-injected cache/journal/dirty-flush/lifecycle hooks, and keep mutation/read synchronization inside the dataset mutex. `Store::create_dataset*` and `Store::open_dataset*` return this wrapper directly.
+Public methods enter through `DataSet`, check lifecycle as applicable, honor read-only mode, and use Store-injected runtime hooks. Point and range readers use shared directories and segment locks; mutations coordinate through the data and index writer locks. See [Dataset locking](dataset-fine-grained-locking.md).
 
 When a `Store` is opened in read-only mode, ordinary datasets are opened with a read-only runtime context. That context does not install a journal sink or dirty flush queue, and dataset state files are read if present but are not created or written. The view only needs to include data already persisted when the read-only Store opens; it is not a live reader over another writer's in-memory state.
 
@@ -541,7 +541,7 @@ DataSet::delete(timestamp):
     │      └─ collect_take(n) 最多读取 n 条实际结果
     │
     └─ 调用 next() 时:
-           ├─ 2. DataSetInner::next_query_index_entry(next_ts, end_ts)
+├─ 2. DataSet::seek_query_index_entry(...)
            │      ├─ 通过当前 TimeIndex 查找下一条可见 IndexEntry
            │      ├─ 正向时推进到 entry.timestamp + 1, 反向时推进到 entry.timestamp - 1
            │      └─ filler/deleted entries (block_offset == 0xFFFFFFFFFFFFFFFF) 不作为 skip 计数, 读取阶段继续跳过

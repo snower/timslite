@@ -8,6 +8,7 @@ use crate::config::StoreConfig;
 use crate::dataset::{DataSetJournalSink, DataSetKey};
 use crate::error::{Result, TmslError};
 use crate::index::segment::IndexEntry;
+use crate::queue::QueueNotifier;
 
 pub const JOURNAL_DATASET_NAME: &str = ".journal";
 pub const JOURNAL_DATASET_TYPE: &str = "logs";
@@ -146,11 +147,7 @@ impl JournalManager {
         entry: IndexEntry,
         index_data: Option<&[u8]>,
     ) -> Result<Option<i64>> {
-        let mut record = JournalRecord::data_write(identifier, entry);
-        record.index_data = index_data
-            .filter(|bytes| !bytes.is_empty())
-            .map(<[u8]>::to_vec);
-        self.append(record)
+        self.append(Self::data_write_record(identifier, entry, index_data))
     }
 
     pub(crate) fn append_data_delete(
@@ -169,11 +166,39 @@ impl JournalManager {
         data_len: u32,
         index_data: Option<&[u8]>,
     ) -> Result<Option<i64>> {
+        self.append(Self::data_append_record(
+            identifier,
+            entry,
+            data_offset,
+            data_len,
+            index_data,
+        ))
+    }
+
+    fn data_write_record(
+        identifier: u64,
+        entry: IndexEntry,
+        index_data: Option<&[u8]>,
+    ) -> JournalRecord {
+        let mut record = JournalRecord::data_write(identifier, entry);
+        record.index_data = index_data
+            .filter(|bytes| !bytes.is_empty())
+            .map(<[u8]>::to_vec);
+        record
+    }
+
+    fn data_append_record(
+        identifier: u64,
+        entry: IndexEntry,
+        data_offset: u32,
+        data_len: u32,
+        index_data: Option<&[u8]>,
+    ) -> JournalRecord {
         let mut record = JournalRecord::data_append(identifier, entry, data_offset, data_len);
         record.index_data = index_data
             .filter(|bytes| !bytes.is_empty())
             .map(<[u8]>::to_vec);
-        self.append(record)
+        record
     }
 
     pub(crate) fn flush(&self) -> Result<()> {
@@ -268,8 +293,19 @@ impl JournalManager {
     }
 
     fn append(&self, record: JournalRecord) -> Result<Option<i64>> {
+        let (sequence, notifier) = self.append_prepared(record)?;
+        if let Some(notifier) = notifier {
+            let _ = notifier.notify_data_available();
+        }
+        Ok(sequence)
+    }
+
+    fn append_prepared(
+        &self,
+        record: JournalRecord,
+    ) -> Result<(Option<i64>, Option<Arc<QueueNotifier>>)> {
         match self {
-            JournalManager::Disabled => Ok(None),
+            JournalManager::Disabled => Ok((None, None)),
             JournalManager::ReadOnly { .. } => Err(TmslError::InvalidData(
                 "read-only journal cannot append records".into(),
             )),
@@ -286,16 +322,23 @@ impl JournalManager {
                         .map_err(|_| TmslError::InvalidData("journal log mutex poisoned".into()))?
                         .append(&payload)?
                 };
-                if let Some(q) = queue
-                    .lock()
-                    .map_err(|_| TmslError::InvalidData("journal queue mutex poisoned".into()))?
-                    .as_ref()
-                {
-                    q.notify_record_appended();
-                }
-                Ok(Some(sequence))
+                let notifier = {
+                    let guard = queue.lock().map_err(|_| {
+                        TmslError::InvalidData("journal queue mutex poisoned".into())
+                    })?;
+                    guard.as_ref().map(JournalQueue::notifier)
+                };
+                Ok((Some(sequence), notifier))
             }
         }
+    }
+
+    fn append_notify_waiters(&self, record: JournalRecord) -> Result<Option<Arc<QueueNotifier>>> {
+        let (_, notifier) = self.append_prepared(record)?;
+        if let Some(notifier) = notifier.as_ref() {
+            let _ = notifier.notify_waiters();
+        }
+        Ok(notifier)
     }
 }
 
@@ -325,13 +368,16 @@ impl DataSetJournalSink for JournalManager {
         identifier: u64,
         entry: IndexEntry,
         index_data: Option<&[u8]>,
-    ) -> Result<()> {
-        self.append_data_write(identifier, entry, index_data)
-            .map(|_| ())
+    ) -> Result<Option<Arc<QueueNotifier>>> {
+        self.append_notify_waiters(Self::data_write_record(identifier, entry, index_data))
     }
 
-    fn record_delete(&self, identifier: u64, entry: IndexEntry) -> Result<()> {
-        self.append_data_delete(identifier, entry).map(|_| ())
+    fn record_delete(
+        &self,
+        identifier: u64,
+        entry: IndexEntry,
+    ) -> Result<Option<Arc<QueueNotifier>>> {
+        self.append_notify_waiters(JournalRecord::data_delete(identifier, entry))
     }
 
     fn record_append(
@@ -341,9 +387,14 @@ impl DataSetJournalSink for JournalManager {
         data_offset: u32,
         data_len: u32,
         index_data: Option<&[u8]>,
-    ) -> Result<()> {
-        self.append_data_append(identifier, entry, data_offset, data_len, index_data)
-            .map(|_| ())
+    ) -> Result<Option<Arc<QueueNotifier>>> {
+        self.append_notify_waiters(Self::data_append_record(
+            identifier,
+            entry,
+            data_offset,
+            data_len,
+            index_data,
+        ))
     }
 
     fn record_index_data_write(
@@ -352,14 +403,13 @@ impl DataSetJournalSink for JournalManager {
         timestamp: i64,
         index_data_offset: u32,
         index_data: &[u8],
-    ) -> Result<()> {
-        self.append(JournalRecord::index_data_write(
+    ) -> Result<Option<Arc<QueueNotifier>>> {
+        self.append_notify_waiters(JournalRecord::index_data_write(
             identifier,
             timestamp,
             index_data_offset,
             index_data.to_vec(),
         ))
-        .map(|_| ())
     }
 }
 

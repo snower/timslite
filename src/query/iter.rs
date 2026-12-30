@@ -1,27 +1,30 @@
 //! QueryIterator: lazy query iteration with HotBlockCache.
 
-use crate::dataset::DataSetInner;
+use crate::dataset::DataSet;
 use crate::error::Result;
+use crate::segment::OpenDataSegmentReader;
 use crate::CompiledIndexFilter;
-use std::sync::{Arc, Mutex};
 
 use super::hot_block::HotBlockCache;
 use super::index_iter::IndexQueryIterator;
 
 /// Public lazy query iterator backed by a Store-managed dataset.
+///
+/// A held segment closed between calls is not reopened by this iterator.
+/// Start a new query to continue after a closed-mapping error.
 pub struct QueryIterator {
     index_iter: IndexQueryIterator,
     hot_block: HotBlockCache,
-    last_data_segment_offset: Option<u64>,
+    data_segment: Option<OpenDataSegmentReader>,
 }
 
 impl QueryIterator {
-    pub(crate) fn new(dataset: Arc<Mutex<DataSetInner>>, start_ts: i64, end_ts: i64) -> Self {
+    pub(crate) fn new(dataset: DataSet, start_ts: i64, end_ts: i64) -> Self {
         Self::new_with_index_filter(dataset, start_ts, end_ts, None)
     }
 
     pub(crate) fn new_with_index_filter(
-        dataset: Arc<Mutex<DataSetInner>>,
+        dataset: DataSet,
         start_ts: i64,
         end_ts: i64,
         index_filter: Option<CompiledIndexFilter>,
@@ -34,35 +37,31 @@ impl QueryIterator {
                 index_filter,
             ),
             hot_block: HotBlockCache::new(),
-            last_data_segment_offset: None,
+            data_segment: None,
         }
     }
 
     pub fn reverse(mut self) -> Self {
         self.index_iter = self.index_iter.reverse();
-        self.hot_block = HotBlockCache::new();
-        self.last_data_segment_offset = None;
         self
     }
 
     pub fn skip(mut self, count: usize) -> Self {
         self.index_iter = self.index_iter.skip(count);
-        self.hot_block = HotBlockCache::new();
-        self.last_data_segment_offset = None;
         self
     }
 
     pub fn next_entry(&mut self) -> Result<Option<(i64, Vec<u8>)>> {
-        // Seek and record read run under the single lock held by `next_with`.
+        // Seek and projection use the dataset iterator entry points.
         let Self {
             index_iter,
             hot_block,
-            last_data_segment_offset,
+            data_segment,
         } = self;
-        index_iter.next_with(|inner, entry| {
+        index_iter.next_with(|dataset, cursor_entry, filter| {
             #[cfg(test)]
             crate::query::test_hooks::record_projection_attempt();
-            inner.read_entry_with_hot_cache_lazy(entry, hot_block, last_data_segment_offset)
+            dataset.read_iter_record(cursor_entry, filter, hot_block, data_segment)
         })
     }
 
@@ -172,6 +171,29 @@ mod tests {
     }
 
     #[test]
+    fn hot_block_does_not_mask_idle_closed_data_segment() {
+        let (_store, ds) = open_iter_dataset("closed_hot", 64 * 1024 * 1024, 4096);
+        let payload = vec![0xAB; 20_000];
+        for ts in 1..=20 {
+            ds.write(ts, &payload).unwrap();
+        }
+
+        let mut iter = ds.query_iter(1, 2).unwrap();
+        assert_eq!(iter.next_entry().unwrap(), Some((1, payload.clone())));
+        ds.set_data_segment_last_access_for_test(Instant::now() - Duration::from_secs(120));
+        ds.idle_close_expired_segments(Duration::from_secs(60))
+            .unwrap();
+        assert!(ds.data_segment_access_times_for_test().is_empty());
+        test_hooks::reset_find_or_open_segment_calls();
+        assert!(matches!(
+            iter.next_entry(),
+            Err(crate::TmslError::MmapError(_))
+        ));
+        assert_eq!(test_hooks::find_or_open_segment_calls(), 0);
+        assert_eq!(ds.read(2).unwrap(), Some((2, payload)));
+    }
+
+    #[test]
     fn lazy_iterator_same_raw_segment_skips_access_refresh() {
         let (_store, ds) = open_iter_dataset("raw_iter", 64 * 1024 * 1024, 4 * 1024 * 1024);
         for ts in 1..=3 {
@@ -193,7 +215,7 @@ mod tests {
         ds.set_data_segment_last_access_for_test(same_segment_stale);
         test_hooks::reset_find_or_open_segment_calls();
         assert_eq!(iter.next_entry().unwrap().unwrap(), (2, b"raw".to_vec()));
-        assert_eq!(test_hooks::find_or_open_segment_calls(), 1);
+        assert_eq!(test_hooks::find_or_open_segment_calls(), 0);
         let times = ds.data_segment_access_times_for_test();
         assert_eq!(
             times,
@@ -203,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn lazy_iterator_refreshes_on_segment_switch_and_idle_close_reopen() {
+    fn lazy_iterator_refreshes_on_segment_switch_and_fresh_iterator_reopen() {
         let (_store, ds) = open_iter_dataset("switch_iter", 4096, 4096);
         let payload = vec![0x5Au8; 512];
         let mut boundary = None;
@@ -276,6 +298,11 @@ mod tests {
         let offset = times[1].0;
         ds.idle_close_segments().unwrap();
         assert!(ds.data_segment_access_times_for_test().is_empty());
+        assert!(matches!(
+            iter.next_entry(),
+            Err(crate::TmslError::MmapError(_))
+        ));
+        let mut iter = ds.query_iter(boundary + 2, boundary + 3).unwrap();
         let reopen_stale = Instant::now() - Duration::from_secs(10);
         assert_eq!(iter.next_entry().unwrap().unwrap().0, boundary + 2);
         let times = ds.data_segment_access_times_for_test();
@@ -287,7 +314,7 @@ mod tests {
         ds.set_data_segment_last_access_for_test(reopened_stale);
         test_hooks::reset_find_or_open_segment_calls();
         assert_eq!(iter.next_entry().unwrap().unwrap().0, boundary + 3);
-        assert_eq!(test_hooks::find_or_open_segment_calls(), 1);
+        assert_eq!(test_hooks::find_or_open_segment_calls(), 0);
         let times = ds.data_segment_access_times_for_test();
         assert_eq!(
             times,
@@ -588,5 +615,23 @@ mod tests {
             over_max.iter().map(|(ts, _)| *ts).collect::<Vec<_>>(),
             vec![i64::MAX - 1]
         );
+    }
+
+    #[test]
+    fn iterator_checks_closed_even_when_empty_or_done() {
+        let (_store, ds) = open_iter_dataset("closed_iter", 64 * 1024 * 1024, 4 * 1024 * 1024);
+        ds.write(10, b"a").unwrap();
+
+        let mut done = ds.query_iter(10, 10).unwrap();
+        assert_eq!(done.next_entry().unwrap().unwrap().0, 10);
+        assert!(done.next_entry().unwrap().is_none());
+        let mut empty = ds.query_iter(20, 10).unwrap();
+        assert!(empty.next_entry().unwrap().is_none());
+
+        ds.close().unwrap();
+        let err = done.next_entry().unwrap_err();
+        assert!(err.to_string().contains("is closed"), "err: {err}");
+        let err = empty.next_entry().unwrap_err();
+        assert!(err.to_string().contains("is closed"), "err: {err}");
     }
 }

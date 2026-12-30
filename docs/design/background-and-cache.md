@@ -43,11 +43,11 @@ Read-only Store mode does not create `BackgroundTasks` at all, even when `StoreC
 
 ```
 flush (默认每 15 秒):
-  1. 从 Store 级共享 flush_queue drain 全部 DataSetFlushTarget
+  1. 从 Store 级共享 flush_queue 快照 dataset key，不移除 target
   2. 按 dataset key 去重, 不遍历未出现在队列中的普通 dataset
   3. 对每个出现在队列中的普通 dataset:
      a. 通过 datasets HashMap 精确 get 普通 dataset; journal 不进入该队列
-     b. 仅执行该 dataset 在队列中出现的精确 SegmentFlushTarget
+     b. 取得数据写者锁 → 索引写者锁，取出该 dataset 的精确 target，按 Data → Index → QueueState 同步
         - Data target 同步指定 data segment
         - Index target 同步指定 index segment
         - QueueState target 同步指定 consumer group state file
@@ -84,7 +84,7 @@ enum SegmentFlushTarget {
 - index segment: `start_timestamp`
 - queue state file: `group_name`
 
-后台 `run_flush()` drain 全局队列后按 dataset key 分组, 再逐个执行队列中出现过的精确 target; 不遍历全部 dataset。data/index target 分别同步对应 segment, queue state target 同步对应 consumer group state file。dataset state file 是低频 inspect 缓存, 由写入/删除/retention reclaim 更新后立即同步, 不作为 flush queue target。带 Store 级 `flush_queue` 的 `DataSet::flush()` 只取出并同步当前 dataset 已入队的精确 target, 不额外全量同步所有打开 queue state files; crate-internal 低层 `DataSet::create/open` 如果没有 runtime context, `flush()` 退化为同步所有打开 data/index segment、queue state files 和 dataset state file, 仅供 Store/内部测试路径使用。
+后台 `run_flush()` 只快照全局队列中的 dataset key；各 dataset 在两把写者锁内取出自己的 target，以 data → index → queue state 的顺序同步。尚未注册的 dataset 的 target 不因后台扫描而丢失。显式 `DataSet::flush()` 同步相同的精确 target，以及独立的 dataset state file；不额外扫描所有打开的 queue state files。没有 Store flush queue 时，显式 flush 同步已打开的 dirty data/index 段、queue state files 和 dataset state file。
 
 Journal 不把 segment 写入加入 Store 级 `flush_queue`。Journal 是全局单一 append log, 后台 flush 到期时直接调用 `JournalManager::flush_dirty()`; 该方法内部检查 `is_flushed`, clean segment/state file 直接跳过。这样既避免普通 flush queue 被 journal 高频写入污染, 也避免后台为了 journal 扫描普通 dataset。
 
@@ -97,9 +97,9 @@ Journal 不把 segment 写入加入 Store 级 `flush_queue`。Journal 是全局�
 
 ### 17.2 Idle-Close 行为
 
-后台先快照 Dataset handle，释放 registry 读锁，再逐个取得 Dataset mutex。在同一次持锁期间检查已打开的数据段和索引段各自的内存访问时间，只关闭到期的段。最新写入段同样适用；关闭不 seal、不压缩 pending block。同步成功后释放映射并保留段元数据，后续按需重开；同步失败保留已打开状态供重试。不移除 Dataset handle，也不 flush 整个 Dataset。
+后台先快照 Dataset handle，释放 registry 读锁，再依次取得每个 dataset 的数据和索引写者锁。数据与索引分别检查段活动时间，只关闭到期的映射。最新写入段同样适用；关闭不 seal、不压缩 pending block。同步成功后释放映射并保留段元数据，后续按需重开；同步失败保留已打开状态供重试。不移除 Dataset handle，也不 flush 整个 Dataset。
 
-前台访问过该段的映射才可能记录活动；惰性迭代器在同一已打开的索引段或数据段内继续读取时不续期，超时后可按需重开。批量记录和长度查询同样在实际定位数据段时刷新，同段内不逐条续期。后台 flush、idle check 和 retention 不续期。`DataSet.last_used_at` 只记录 [API 活动](query-iterator.md)，不参与此检查。块缓存的 idle 淘汰独立，Journal 不参与这个逐段检查。
+前台实际选段时才可能记录段活动；惰性和批量迭代器在同一段内继续读取时不续期。超时关闭后，持有旧句柄的查询返回读取错误（即使热块仍命中），新的查找可按需打开新的句柄。后台 flush、idle check 和 retention 不续期。`DataSet.last_used_at` 以原子状态记录 [API 活动](query-iterator.md)，不参与此检查。块缓存的 idle 淘汰独立，Journal 不参与这个逐段检查。
 
 先关闭到期数据段。若数据段同步失败，本轮不关闭该 Dataset 的索引段；若还有热数据段尚未同步，可关闭干净的冷索引段，但推迟关闭脏索引段，避免空闲回收先同步索引引用。
 
@@ -370,7 +370,7 @@ next_background_delay():
 
 **无死锁保证**: `state` 锁不在持有 `datasets` 或 `DataSet` 锁时获取, `datasets.write()` 路径也不调用 tick/next_delay, 因此不存在 `state ↔ datasets` 或 `state ↔ DataSet` 的循环等待。
 
-**前台操作与 idle close 的 race**: 段活动更新、超时判断和解除映射都受同一把 Dataset mutex 保护。registry 锁只用于获取 Dataset handle，不覆盖同步 I/O。
+**前台操作与 idle close 的 race**：活动时间独立记录，超时复核和解除映射持段写锁。后台已持两把 dataset 写者锁，但点读和扫描不需要这些锁。registry 锁只用于获取 Dataset handle，不覆盖同步 I/O。
 
 ## 十八、读缓存池 (BlockCache)
 
@@ -378,7 +378,7 @@ next_background_delay():
 
 ### 18.1 设计目标
 
-批量扫描可在一次 dataset 锁持有期间保存一个未被全局缓存接收的解压块；不会延长全局已缓存条目的生命周期，亦不改变全局预算。lazy iterator 与低层热缓存接口不保留该局部缓冲区。
+批量扫描可在调用期间保存一个未被全局缓存接收的解压块；不会延长全局已缓存条目的生命周期，亦不改变全局预算。lazy iterator 与低层热缓存接口不保留该局部缓冲区。
 
 - 避免重复解压同一个 block
 - 跨查询复用解压数据

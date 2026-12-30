@@ -834,6 +834,55 @@ fn t44_2_poll_callback_runs_for_journal_queue_and_can_be_cleared() {
 }
 
 #[test]
+fn queue_callbacks_do_not_hold_dataset_writer_locks() {
+    let dir = temp_dir("queue_callbacks_outside_writers");
+    let config = test_config();
+    let mut store = Store::open(&dir, config.clone()).unwrap();
+    let dataset = create_journaled_dataset(&mut store, &config, "lock_callback", "data").unwrap();
+    let queue = dataset.open_queue().unwrap();
+    let ordinary = queue.open_consumer("wake").unwrap();
+    let journal = store
+        .open_journal_queue()
+        .unwrap()
+        .open_consumer("wake")
+        .unwrap();
+
+    let (done, results) = std::sync::mpsc::channel();
+    let make_callback = |kind| {
+        let dataset = dataset.clone();
+        let done = done.clone();
+        Arc::new(move || {
+            let (flushed, outcome) = std::sync::mpsc::channel();
+            let dataset = dataset.clone();
+            std::thread::spawn(move || {
+                let _ = flushed.send(dataset.flush());
+            });
+            let _ = done.send((kind, outcome.recv_timeout(Duration::from_secs(2))));
+        }) as Arc<dyn Fn() + Send + Sync>
+    };
+    ordinary
+        .poll_callback(Some(make_callback("ordinary")))
+        .unwrap();
+    journal
+        .poll_callback(Some(make_callback("journal")))
+        .unwrap();
+
+    dataset.write(10, b"forward").unwrap();
+    for _ in 0..2 {
+        let (kind, outcome) = results.recv_timeout(Duration::from_secs(2)).unwrap();
+        outcome
+            .unwrap_or_else(|error| panic!("{kind} callback blocked flush: {error}"))
+            .unwrap();
+    }
+    dataset.append(10, b" tail").unwrap();
+    let (kind, outcome) = results.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(kind, "journal");
+    outcome.unwrap().unwrap();
+    assert!(results.try_recv().is_err());
+    store.close().unwrap();
+}
+
+#[test]
 fn t39_1_dataset_journal_disabled_skips_all_record_kinds() {
     let dir = temp_dir("dataset_journal_disabled");
     let config = test_config();

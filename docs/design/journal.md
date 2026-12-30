@@ -269,7 +269,7 @@ effective_dataset_journal = StoreConfig.enable_journal && DataSetMeta.enable_jou
 
 #### DataSet runtime context
 
-Store 管理的业务 `DataSet` 持有 `DataSetRuntimeContext`。当该 dataset 的有效 journal 开关为 true 时, context 中的 journal hook 指向 `JournalManager`; 否则 journal hook 为 `None`。业务 `DataSet::write/write_now/append/append_now/delete` 在主操作成功后调用 hook; `write_now` / `append_now` 仅在获取 dataset mutex 后补齐当前 Unix 秒级 timestamp, journal 记录类型仍分别为 `0x11` / `0x13`:
+Store 管理的业务 `DataSet` 持有 `DataSetRuntimeContext`。业务 dataset 的 journal 开启时，hook 指向 `JournalManager`；否则为 `None`。业务写入、追加、删除和索引 patch 在主操作成功后按索引写者顺序调用 hook。`write_now` / `append_now` 在数据写者锁内取当前 Unix 秒级 timestamp，记录类型仍分别为 `0x11` / `0x13`：
 
 ```rust
 trait DataSetJournalSink {
@@ -384,7 +384,7 @@ Store datasets registry lock
 
 约束:
 
-- 不允许持有 journal mutex 后再获取普通 dataset mutex。
+- 不允许持有 journal 内部锁再获取普通 dataset 写者锁。Waiter 唤醒与有序发布同步；外部 callback 在释放 journal 内部锁和普通 dataset 写者锁后执行，不保证跨写入的 callback 顺序。
 - journal append 内部不得调用 Store public create/open/drop/write/delete API。
 - 后台任务只能通过 `JournalManager::flush_dirty()` / `close()` 操作 journal。
 - JournalQueue poll 等待时不得持有 JournalLog 或 queue state 锁。

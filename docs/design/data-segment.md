@@ -376,14 +376,14 @@ impl DataSegment {
 
 `DataSegmentSet` 使用单个 `BTreeMap<u64, DataSegmentEntry>` 保存所有数据分段, key 为 `file_offset`:
 
-- `DataSegmentEntry::Open(DataSegment)`: 当前 mmap/open 的分段。
+- `DataSegmentEntry::Open(...)`: 当前已打开的数据段句柄。
 - `DataSegmentEntry::Closed(DataSegmentMeta)`: 已 idle-close 或 load-existing 后尚未打开的分段元数据。
 
 该注册表天然按 `file_offset` 升序维护。任何生命周期迁移都只改变同一 key 下的 entry 状态, 不在 open/closed 两个列表之间搬移:
 
 - load-existing 扫描磁盘后插入 `Closed` entry。
 - lazy-open: 通过 `file_offset` 在 `BTreeMap` 中 O(log n) 命中, 若为 `Closed` 则打开文件并替换为 `Open`。
-- idle-close: 后台按 `Open` 段自己的内存访问时间筛选；同步成功再解除映射并替换为 `Closed`，失败保留原 entry。显式关闭仍可关闭全部段。
+- idle-close: 后台按 `Open` 段自己的内存访问时间筛选；按段写锁 → 目录写锁同步、解除映射并发布 `Closed`，失败保留原 entry。显式关闭仍可关闭全部段。查询已持有的旧句柄不重新映射。
 - 新建 segment: 以新 `file_offset` 插入 `Open` entry。
 
 最高 `file_offset` 的 data segment 是 inspect 统计中的 active tail segment。active tail 的判定只看 `file_offset`，不看 `Open` / `Closed` 生命周期状态；即使它已被 idle-close, 仍然是当前可能继续追加写入的尾段。`DataSegmentSet` 创建下一 data segment 前, 旧 active tail 才通过窄 state sink 进入 dataset state 文件的归档统计。
@@ -396,7 +396,7 @@ impl DataSegment {
 segment_file_offset = (block_offset / data_segment_size) * data_segment_size
 ```
 
-读路径、cache invalidation、`invalid_record_count` 更新、flush target 定位都应使用该精确 key 直接从 `BTreeMap` 定位。不得在大分段数量下线性扫描全部 segment。
+读路径首次访问或换段、cache invalidation、`invalid_record_count` 更新、flush target 定位使用该精确 key，不线性扫描。冷打开在目录写侧发布新的映射句柄。查询同段推进直接使用现有句柄；数据块热缓存命中也不得绕过该句柄的 mmap 有效性检查。
 
 ### 6.6 扩容机制 (详见 [懒分配与扩容](lazy-allocation.md))
 

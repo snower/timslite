@@ -140,6 +140,10 @@ impl JournalQueue {
         let _ = self.notify.notify_data_available();
     }
 
+    pub(crate) fn notifier(&self) -> Arc<QueueNotifier> {
+        Arc::clone(&self.notify)
+    }
+
     fn notify_waiters(&self) {
         let _ = self.notify.notify_waiters();
     }

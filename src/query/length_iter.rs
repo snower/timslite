@@ -1,27 +1,29 @@
 //! QueryLengthIterator: lazy iteration for data lengths with HotBlockCache.
 
-use crate::dataset::DataSetInner;
+use crate::dataset::DataSet;
 use crate::error::Result;
+use crate::segment::OpenDataSegmentReader;
 use crate::CompiledIndexFilter;
-use std::sync::{Arc, Mutex};
 
 use super::hot_block::HotBlockCache;
 use super::index_iter::IndexQueryIterator;
 
 /// Public lazy iterator for data lengths returned by `DataSet::query_length_iter`.
+///
+/// A held segment closed between calls is not reopened by this iterator.
 pub struct QueryLengthIterator {
     index_iter: IndexQueryIterator,
     hot_block: HotBlockCache,
-    last_data_segment_offset: Option<u64>,
+    data_segment: Option<OpenDataSegmentReader>,
 }
 
 impl QueryLengthIterator {
-    pub(crate) fn new(dataset: Arc<Mutex<DataSetInner>>, start_ts: i64, end_ts: i64) -> Self {
+    pub(crate) fn new(dataset: DataSet, start_ts: i64, end_ts: i64) -> Self {
         Self::new_with_index_filter(dataset, start_ts, end_ts, None)
     }
 
     pub(crate) fn new_with_index_filter(
-        dataset: Arc<Mutex<DataSetInner>>,
+        dataset: DataSet,
         start_ts: i64,
         end_ts: i64,
         index_filter: Option<CompiledIndexFilter>,
@@ -34,41 +36,31 @@ impl QueryLengthIterator {
                 index_filter,
             ),
             hot_block: HotBlockCache::new(),
-            last_data_segment_offset: None,
+            data_segment: None,
         }
     }
 
     pub fn reverse(mut self) -> Self {
         self.index_iter = self.index_iter.reverse();
-        self.hot_block = HotBlockCache::new();
-        self.last_data_segment_offset = None;
         self
     }
 
     pub fn skip(mut self, count: usize) -> Self {
         self.index_iter = self.index_iter.skip(count);
-        self.hot_block = HotBlockCache::new();
-        self.last_data_segment_offset = None;
         self
     }
 
     pub fn next_entry(&mut self) -> Result<Option<(i64, u32)>> {
-        // Seek and length read run under the single lock held by `next_with`.
+        // Seek and projection use the dataset iterator entry points.
         let Self {
             index_iter,
             hot_block,
-            last_data_segment_offset,
+            data_segment,
         } = self;
-        index_iter.next_with(|inner, entry| {
+        index_iter.next_with(|dataset, cursor_entry, filter| {
             #[cfg(test)]
             crate::query::test_hooks::record_projection_attempt();
-            Ok(inner
-                .read_entry_data_len_with_hot_cache_lazy(
-                    entry,
-                    hot_block,
-                    last_data_segment_offset,
-                )?
-                .map(|data_len| (entry.timestamp, data_len)))
+            dataset.read_iter_length(cursor_entry, filter, hot_block, data_segment)
         })
     }
 
@@ -195,7 +187,7 @@ mod tests {
         ds.set_data_segment_last_access_for_test(same_segment_stale);
         test_hooks::reset_find_or_open_segment_calls();
         assert_eq!(iter.next_entry().unwrap().unwrap(), (2, 3));
-        assert_eq!(test_hooks::find_or_open_segment_calls(), 1);
+        assert_eq!(test_hooks::find_or_open_segment_calls(), 0);
         let times = ds.data_segment_access_times_for_test();
         assert_eq!(
             times,
@@ -205,7 +197,7 @@ mod tests {
     }
 
     #[test]
-    fn lazy_length_iterator_refreshes_on_segment_switch_and_idle_close_reopen() {
+    fn lazy_length_iterator_refreshes_on_segment_switch_and_fresh_iterator_reopen() {
         let (_store, ds) = open_iter_dataset("switch_length_iter", 4096, 4096);
         let payload = vec![0x5Au8; 512];
         let mut boundary = None;
@@ -278,6 +270,11 @@ mod tests {
         let offset = times[1].0;
         ds.idle_close_segments().unwrap();
         assert!(ds.data_segment_access_times_for_test().is_empty());
+        assert!(matches!(
+            iter.next_entry(),
+            Err(crate::TmslError::MmapError(_))
+        ));
+        let mut iter = ds.query_length_iter(boundary + 2, boundary + 3).unwrap();
         let reopen_stale = Instant::now() - Duration::from_secs(10);
         assert_eq!(iter.next_entry().unwrap().unwrap().0, boundary + 2);
         let times = ds.data_segment_access_times_for_test();
@@ -289,7 +286,7 @@ mod tests {
         ds.set_data_segment_last_access_for_test(reopened_stale);
         test_hooks::reset_find_or_open_segment_calls();
         assert_eq!(iter.next_entry().unwrap().unwrap().0, boundary + 3);
-        assert_eq!(test_hooks::find_or_open_segment_calls(), 1);
+        assert_eq!(test_hooks::find_or_open_segment_calls(), 0);
         let times = ds.data_segment_access_times_for_test();
         assert_eq!(
             times,
@@ -335,5 +332,24 @@ mod tests {
         // The first 13 records share one sealed block; lazy iterators get no
         // lock-scoped scratch, so each next call must decompress again.
         assert_eq!(data_hooks::decompressions(), 13);
+    }
+
+    #[test]
+    fn length_iterator_checks_closed_even_when_empty_or_done() {
+        let (_store, ds) =
+            open_iter_dataset("closed_length_iter", 64 * 1024 * 1024, 4 * 1024 * 1024);
+        ds.write(10, b"a").unwrap();
+
+        let mut done = ds.query_length_iter(10, 10).unwrap();
+        assert_eq!(done.next_entry().unwrap(), Some((10, 1)));
+        assert!(done.next_entry().unwrap().is_none());
+        let mut empty = ds.query_length_iter(20, 10).unwrap();
+        assert!(empty.next_entry().unwrap().is_none());
+
+        ds.close().unwrap();
+        let err = done.next_entry().unwrap_err();
+        assert!(err.to_string().contains("is closed"), "err: {err}");
+        let err = empty.next_entry().unwrap_err();
+        assert!(err.to_string().contains("is closed"), "err: {err}");
     }
 }

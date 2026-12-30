@@ -4,10 +4,13 @@
 
 pub mod data;
 
-use std::collections::{btree_map::Entry, BTreeMap};
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use crate::bg::SegmentDirtySink;
@@ -23,8 +26,31 @@ use crate::cache::{BlockCache, CacheKey, HotBlockCache, ScanBlockCache};
 #[cfg(test)]
 pub(crate) mod test_hooks {
     use std::cell::Cell;
+    use std::sync::{Mutex, OnceLock};
 
     use super::{AtomicUsize, Ordering};
+
+    type ResolveHook = Box<dyn FnOnce() + Send>;
+    static RESOLVE_AFTER_LOOKUP_HOOK: OnceLock<Mutex<Option<ResolveHook>>> = OnceLock::new();
+
+    fn resolve_hook_slot() -> &'static Mutex<Option<ResolveHook>> {
+        RESOLVE_AFTER_LOOKUP_HOOK.get_or_init(|| Mutex::new(None))
+    }
+
+    pub(crate) fn arm_resolve_after_lookup_hook(hook: impl FnOnce() + Send + 'static) {
+        *resolve_hook_slot().lock().unwrap() = Some(Box::new(hook));
+    }
+
+    pub(crate) fn clear_resolve_after_lookup_hook() {
+        *resolve_hook_slot().lock().unwrap() = None;
+    }
+
+    pub(super) fn run_resolve_after_lookup_hook() {
+        let hook = resolve_hook_slot().lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 
     static FIND_OR_OPEN_SEGMENT_CALLS: AtomicUsize = AtomicUsize::new(0);
     static APPEND_SEGMENT_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
@@ -71,8 +97,9 @@ pub(crate) mod test_hooks {
 }
 
 /// Metadata for a closed data segment.
+#[derive(Clone)]
 pub(crate) struct DataSegmentMeta {
-    pub path: std::path::PathBuf,
+    pub path: PathBuf,
     pub file_offset: u64,
     pub file_size: u64,
     pub min_timestamp: i64,
@@ -83,9 +110,229 @@ pub(crate) struct DataSegmentMeta {
     pub invalid_record_count: u64,
 }
 
+struct SegmentAccessClock {
+    current: Instant,
+    mirror_seen: Instant,
+}
+
+/// Open data segment handle: the mmap/state lock plus an independently
+/// synchronized access clock so already-open reads can refresh activity under
+/// a shared segment guard.
+pub(crate) struct OpenDataSegmentState {
+    segment: RwLock<DataSegment>,
+    access: Mutex<SegmentAccessClock>,
+}
+
+pub(crate) struct SegmentReadGuard<'a> {
+    guard: RwLockReadGuard<'a, DataSegment>,
+    pub(crate) last_access_at: Instant,
+}
+
+impl Deref for SegmentReadGuard<'_> {
+    type Target = DataSegment;
+
+    fn deref(&self) -> &DataSegment {
+        &self.guard
+    }
+}
+
+impl OpenDataSegmentState {
+    fn new(segment: DataSegment) -> Self {
+        let last_access_at = segment.last_access_at;
+        Self {
+            segment: RwLock::new(segment),
+            access: Mutex::new(SegmentAccessClock {
+                current: last_access_at,
+                mirror_seen: last_access_at,
+            }),
+        }
+    }
+
+    fn lock_poisoned() -> TmslError {
+        TmslError::InvalidData("data segment lock poisoned".into())
+    }
+
+    fn access_clock(&self) -> std::sync::MutexGuard<'_, SegmentAccessClock> {
+        self.access
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn access_time_for(&self, seg: &DataSegment) -> Instant {
+        let mut state = self.access_clock();
+        if seg.last_access_at != state.mirror_seen {
+            state.current = seg.last_access_at;
+            state.mirror_seen = seg.last_access_at;
+        }
+        state.current
+    }
+
+    fn refresh_access_time(&self, seg: &DataSegment, at: Instant) {
+        let mut state = self.access_clock();
+        state.current = at;
+        state.mirror_seen = seg.last_access_at;
+    }
+
+    pub(crate) fn read(&self) -> Result<SegmentReadGuard<'_>> {
+        let guard = self.segment.read().map_err(|_| Self::lock_poisoned())?;
+        let last_access_at = self.access_time_for(&guard);
+        Ok(SegmentReadGuard {
+            guard,
+            last_access_at,
+        })
+    }
+
+    pub(crate) fn write(&self) -> Result<RwLockWriteGuard<'_, DataSegment>> {
+        self.segment.write().map_err(|_| Self::lock_poisoned())
+    }
+
+    #[cfg(test)]
+    fn segment_mut_for_test(&mut self) -> &mut DataSegment {
+        let current = self
+            .access
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .current;
+        {
+            let seg = self
+                .segment
+                .get_mut()
+                .expect("test mutable segment access requires exclusive segment lock");
+            seg.last_access_at = current;
+        }
+        self.access
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .mirror_seen = current;
+        self.segment
+            .get_mut()
+            .expect("test mutable segment access requires exclusive segment lock")
+    }
+
+    #[cfg(test)]
+    fn force_access_time_for_test(&mut self, at: Instant) {
+        {
+            let seg = self
+                .segment
+                .get_mut()
+                .expect("test mutable segment access requires exclusive segment lock");
+            seg.last_access_at = at;
+        }
+        let clock = self
+            .access
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        clock.current = at;
+        clock.mirror_seen = at;
+    }
+}
+
+pub(crate) type OpenDataSegment = Arc<OpenDataSegmentState>;
+
 pub(crate) enum DataSegmentEntry {
-    Open(DataSegment),
+    Open(OpenDataSegment),
     Closed(DataSegmentMeta),
+}
+
+fn read_open_segment(handle: &OpenDataSegmentState) -> Result<SegmentReadGuard<'_>> {
+    handle.read()
+}
+
+fn write_open_segment(handle: &OpenDataSegmentState) -> Result<RwLockWriteGuard<'_, DataSegment>> {
+    handle.write()
+}
+
+/// An owning reference to a record's data segment. The lookup does not promise
+/// that the segment stays mapped until the caller acquires a read guard.
+pub(crate) struct PinnedPointRead {
+    handle: OpenDataSegment,
+    rel_entry: ReadIndexEntry,
+    cache_scope_id: u64,
+    segment_file_offset: u64,
+    runtime: Arc<SegmentRuntimeShared>,
+}
+
+impl PinnedPointRead {
+    #[cfg(test)]
+    pub(crate) fn lock_segment(&self) -> Result<SegmentReadGuard<'_>> {
+        read_open_segment(&self.handle)
+    }
+
+    /// Lock the pinned segment for an independent read path without touching
+    /// the directory or remapping. Revocation is rechecked under the segment
+    /// guard; a mapping closed after pin returns `None` so callers can release
+    /// the index guard and resolve again.
+    #[cfg(test)]
+    pub(crate) fn try_lock_segment(&self) -> Result<Option<SegmentReadGuard<'_>>> {
+        let guard = read_open_segment(&self.handle)?;
+        if self.runtime.is_revoked() {
+            return Err(DataSegmentReader::revoked_error());
+        }
+        if guard.mmap.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(guard))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn segment_file_offset(&self) -> u64 {
+        self.segment_file_offset
+    }
+
+    pub(crate) fn read(
+        &self,
+        segment: &DataSegment,
+        cache: Option<&BlockCache>,
+    ) -> Result<(i64, Vec<u8>)> {
+        segment.read_at_index(self.cache_scope_id, &self.rel_entry, cache)
+    }
+
+    pub(crate) fn read_length(
+        &self,
+        segment: &DataSegment,
+        cache: Option<&BlockCache>,
+    ) -> Result<u32> {
+        segment.read_record_data_len(self.cache_scope_id, &self.rel_entry, cache)
+    }
+
+    /// Payload projection after the caller has probed the range/target hot
+    /// cache and acquired the pinned data guard. Reuses the shared data-segment
+    /// hot-cache path; `scratch` is the optional batch-scan fallback cache.
+    #[cfg(test)]
+    pub(crate) fn read_with_hot_cache_after_probe(
+        &self,
+        segment: &DataSegment,
+        cache: Option<&BlockCache>,
+        hot_block: &mut HotBlockCache,
+        scratch: Option<&mut ScanBlockCache>,
+    ) -> Result<(i64, Vec<u8>)> {
+        segment.read_at_index_with_hot_cache_after_probe(
+            self.cache_scope_id,
+            &self.rel_entry,
+            cache,
+            hot_block,
+            scratch,
+        )
+    }
+
+    /// Length projection matching `read_with_hot_cache_after_probe` without
+    /// copying the record payload.
+    #[cfg(test)]
+    pub(crate) fn read_length_with_hot_cache_after_probe(
+        &self,
+        segment: &DataSegment,
+        cache: Option<&BlockCache>,
+        hot_block: &mut HotBlockCache,
+        scratch: Option<&mut ScanBlockCache>,
+    ) -> Result<u32> {
+        segment.read_record_data_len_with_hot_cache_after_probe(
+            self.cache_scope_id,
+            &self.rel_entry,
+            cache,
+            hot_block,
+            scratch,
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -109,6 +356,20 @@ pub(crate) trait DataSegmentArchiveSink {
 }
 
 impl DataSegmentMeta {
+    fn from_closed_segment(seg: &DataSegment) -> Self {
+        Self {
+            path: seg.path.clone(),
+            file_offset: seg.file_offset,
+            file_size: seg.file_size,
+            min_timestamp: seg.min_timestamp,
+            max_timestamp: seg.max_timestamp,
+            record_count: seg.record_count,
+            data_size: seg.data_wrote_position,
+            total_uncompressed_size: seg.total_uncompressed_size,
+            invalid_record_count: seg.invalid_record_count,
+        }
+    }
+
     pub(crate) fn stats(&self) -> SegmentStats {
         SegmentStats {
             file_offset: self.file_offset,
@@ -138,16 +399,691 @@ impl DataSegment {
 
 // ─── DataSegmentSet ─────────────────────────────────────────────────────────
 
+/// Runtime state shared by the writer set and all detached read handles.
+/// The segment directory is the single source of metadata; readers only clone
+/// its Arc and never copy the map.
+struct SegmentRuntimeShared {
+    dirty_sink: RwLock<Option<SegmentDirtySink>>,
+    cache_scope_id: AtomicU64,
+    segment_size: u64,
+    readers_revoked: AtomicBool,
+}
+
+impl SegmentRuntimeShared {
+    fn new(segment_size: u64) -> Self {
+        Self {
+            dirty_sink: RwLock::new(None),
+            cache_scope_id: AtomicU64::new(0),
+            segment_size,
+            readers_revoked: AtomicBool::new(false),
+        }
+    }
+
+    fn dirty_sink_snapshot(&self) -> Option<SegmentDirtySink> {
+        self.dirty_sink
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn set_dirty_sink(&self, dirty_sink: Option<SegmentDirtySink>) {
+        *self
+            .dirty_sink
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = dirty_sink;
+    }
+
+    fn cache_scope_id(&self) -> u64 {
+        self.cache_scope_id.load(Ordering::SeqCst)
+    }
+
+    fn is_revoked(&self) -> bool {
+        self.readers_revoked.load(Ordering::SeqCst)
+    }
+}
+
+/// Owning read handle for the shared data segment directory.
+///
+/// It shares the writer's directory, sink, cache scope, and revocation state;
+/// it does not duplicate metadata or hold the writer's exclusive borrow.
+#[derive(Clone)]
+pub(crate) struct DataSegmentReader {
+    segments: Arc<RwLock<BTreeMap<u64, DataSegmentEntry>>>,
+    runtime: Arc<SegmentRuntimeShared>,
+}
+
 pub struct DataSegmentSet {
     pub base_dir: std::path::PathBuf,
     pub segment_size: u64,
     pub initial_segment_size: u64,
     pub compress_level: u8,
     pub compress_type: u8,
-    pub(crate) segments: BTreeMap<u64, DataSegmentEntry>,
+    pub(crate) segments: Arc<RwLock<BTreeMap<u64, DataSegmentEntry>>>,
     pub next_offset: u64,
-    cache_scope_id: u64,
-    dirty_sink: Option<SegmentDirtySink>,
+    runtime: Arc<SegmentRuntimeShared>,
+}
+
+enum SegmentSampled {
+    Open(OpenDataSegment),
+    Closed(SegmentStats),
+}
+
+/// Owning read handle for one opened data segment generation.
+///
+/// The handle keeps the opened generation alive without holding a segment
+/// guard or directory lock. A closed generation stays closed: `lock_read`
+/// reports `MmapError` instead of reopening it.
+#[derive(Clone)]
+pub(crate) struct OpenDataSegmentReader {
+    handle: OpenDataSegment,
+    file_offset: u64,
+    segment_size: u64,
+    runtime: Arc<SegmentRuntimeShared>,
+}
+
+impl OpenDataSegmentReader {
+    /// Whether `absolute_offset` falls inside this fixed logical segment range.
+    /// The range uses the immutable segment size, so it also covers later tail
+    /// growth within the current file.
+    pub(crate) fn contains_offset(&self, absolute_offset: u64) -> bool {
+        match absolute_offset.checked_sub(self.file_offset) {
+            Some(relative) => relative < self.segment_size,
+            None => false,
+        }
+    }
+
+    /// Take a short segment read guard from this already opened generation.
+    pub(crate) fn lock_read(&self) -> Result<RwLockReadGuard<'_, DataSegment>> {
+        let guard = self
+            .handle
+            .segment
+            .read()
+            .map_err(|_| OpenDataSegmentState::lock_poisoned())?;
+        if self.runtime.is_revoked() {
+            return Err(DataSegmentReader::revoked_error());
+        }
+        if guard.mmap.is_none() {
+            return Err(TmslError::MmapError(
+                "data segment mapping is closed".into(),
+            ));
+        }
+        Ok(guard)
+    }
+
+    pub(crate) fn refresh_access(&self, segment: &DataSegment) {
+        DataSegmentSet::touch_segment_access(&self.handle, segment, Instant::now());
+    }
+
+    fn relative_entry(
+        &self,
+        entry: &crate::segment::data::ReadIndexEntry,
+    ) -> Result<crate::segment::data::ReadIndexEntry> {
+        let relative_offset = entry
+            .block_offset
+            .checked_sub(self.file_offset)
+            .filter(|relative| *relative < self.segment_size)
+            .ok_or_else(|| {
+                TmslError::InvalidData(format!(
+                    "block offset {} is outside data segment {} (size {})",
+                    entry.block_offset, self.file_offset, self.segment_size
+                ))
+            })?;
+        Ok(crate::segment::data::ReadIndexEntry {
+            timestamp: entry.timestamp,
+            block_offset: relative_offset,
+            in_block_offset: entry.in_block_offset,
+        })
+    }
+
+    /// Build the legacy pinned projection without touching the directory.
+    #[allow(dead_code)]
+    #[cfg(test)]
+    pub(crate) fn pin_read(
+        &self,
+        entry: &crate::segment::data::ReadIndexEntry,
+    ) -> Result<PinnedPointRead> {
+        let rel_entry = self.relative_entry(entry)?;
+        Ok(PinnedPointRead {
+            handle: Arc::clone(&self.handle),
+            rel_entry,
+            cache_scope_id: self.runtime.cache_scope_id(),
+            segment_file_offset: self.file_offset,
+            runtime: Arc::clone(&self.runtime),
+        })
+    }
+}
+
+/// Distinguishes missing/removed segment entries from permanent reader
+/// revocation and real I/O, lock, or format failures on the shared read path.
+enum SegmentLookupError {
+    /// No directory entry exists for this segment offset (stale or reclaimed).
+    Stale(u64),
+    /// The shared reader has been permanently revoked.
+    Revoked,
+    /// A real failure that must not be hidden behind `NotFound`.
+    Error(TmslError),
+}
+
+impl SegmentLookupError {
+    fn into_tmsl(self) -> TmslError {
+        match self {
+            Self::Stale(segment_file_offset) => {
+                TmslError::NotFound(format!("no segment at offset {}", segment_file_offset))
+            }
+            Self::Revoked => DataSegmentReader::revoked_error(),
+            Self::Error(err) => err,
+        }
+    }
+}
+
+impl DataSegmentReader {
+    fn segment_offset_for(&self, absolute_offset: u64) -> u64 {
+        (absolute_offset / self.runtime.segment_size) * self.runtime.segment_size
+    }
+
+    fn directory_read(&self) -> Result<RwLockReadGuard<'_, BTreeMap<u64, DataSegmentEntry>>> {
+        self.segments
+            .read()
+            .map_err(|_| TmslError::InvalidData("data segment directory lock poisoned".into()))
+    }
+
+    fn ensure_not_revoked(&self) -> Result<()> {
+        if self.runtime.is_revoked() {
+            return Err(TmslError::InvalidData(
+                "data segment reader is revoked".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn revoked_error() -> TmslError {
+        TmslError::InvalidData("data segment reader is revoked".into())
+    }
+
+    /// Resolve an entry for a shared read path.
+    ///
+    /// Already-open entries clone their owning handle under a short directory
+    /// read lock. Closed entries are opened while holding the directory write
+    /// lock, so open/install is serialized with close and reclaim and only one
+    /// mapping can be published for a segment.
+    fn open_or_get_handle_by_offset(&self, segment_file_offset: u64) -> Result<OpenDataSegment> {
+        self.lookup_handle_by_offset(segment_file_offset)
+            .map_err(SegmentLookupError::into_tmsl)
+    }
+
+    fn lookup_handle_by_offset(
+        &self,
+        segment_file_offset: u64,
+    ) -> std::result::Result<OpenDataSegment, SegmentLookupError> {
+        {
+            let segments = self.segments.read().map_err(|_| {
+                SegmentLookupError::Error(TmslError::InvalidData(
+                    "data segment directory lock poisoned".into(),
+                ))
+            })?;
+            if self.runtime.is_revoked() {
+                return Err(SegmentLookupError::Revoked);
+            }
+            match segments.get(&segment_file_offset) {
+                Some(DataSegmentEntry::Open(handle)) => return Ok(Arc::clone(handle)),
+                Some(DataSegmentEntry::Closed(_)) => {}
+                None => return Err(SegmentLookupError::Stale(segment_file_offset)),
+            }
+        }
+
+        let mut segments = self.segments.write().map_err(|_| {
+            SegmentLookupError::Error(TmslError::InvalidData(
+                "data segment directory lock poisoned".into(),
+            ))
+        })?;
+        if self.runtime.is_revoked() {
+            return Err(SegmentLookupError::Revoked);
+        }
+        match segments.get(&segment_file_offset) {
+            Some(DataSegmentEntry::Open(handle)) => Ok(Arc::clone(handle)),
+            Some(DataSegmentEntry::Closed(meta)) => {
+                let path = meta.path.clone();
+                let file_offset = meta.file_offset;
+                let mut seg = DS::open_at(
+                    &path,
+                    file_offset,
+                    self.runtime.segment_size,
+                    Instant::now(),
+                )
+                .map_err(SegmentLookupError::Error)?;
+                if self.runtime.is_revoked() {
+                    return Err(SegmentLookupError::Revoked);
+                }
+                seg.set_dirty_sink(self.runtime.dirty_sink_snapshot());
+                let handle = Arc::new(OpenDataSegmentState::new(seg));
+                segments.insert(
+                    segment_file_offset,
+                    DataSegmentEntry::Open(Arc::clone(&handle)),
+                );
+                Ok(handle)
+            }
+            None => Err(SegmentLookupError::Stale(segment_file_offset)),
+        }
+    }
+
+    /// Open or reuse a data segment generation for the read fast path.
+    ///
+    /// The returned handle owns the opened generation and fixes its logical
+    /// range from immutable segment metadata, covering later tail growth.
+    pub(crate) fn open_read_segment(&self, absolute_offset: u64) -> Result<OpenDataSegmentReader> {
+        #[cfg(test)]
+        self::test_hooks::record_find_or_open_segment();
+        let segment_file_offset = self.segment_offset_for(absolute_offset);
+        let handle = self
+            .lookup_handle_by_offset(segment_file_offset)
+            .map_err(SegmentLookupError::into_tmsl)?;
+        Ok(OpenDataSegmentReader {
+            handle,
+            file_offset: segment_file_offset,
+            segment_size: self.runtime.segment_size,
+            runtime: Arc::clone(&self.runtime),
+        })
+    }
+
+    fn revoke(&self) {
+        let _guard = self
+            .segments
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.runtime.readers_revoked.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn cache_key_for_absolute_offset(&self, absolute_offset: u64) -> CacheKey {
+        let segment_file_offset = self.segment_offset_for(absolute_offset);
+        CacheKey::new(
+            self.runtime.cache_scope_id(),
+            segment_file_offset,
+            absolute_offset - segment_file_offset,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pin_point_read(
+        &self,
+        entry: &crate::segment::data::ReadIndexEntry,
+    ) -> Result<PinnedPointRead> {
+        self.pin_read_handle(entry, None)
+    }
+
+    /// Pin a segment for a lazy range scan.
+    ///
+    /// When `previous_segment_offset` names the same already-open segment,
+    /// activity is not refreshed; crossing to another segment or reopening a
+    /// closed/idle-closed segment refreshes activity. The lookup reuses the
+    /// existing directory resolution path instead of adding locks or a second
+    /// directory pass.
+    #[cfg(test)]
+    pub(crate) fn pin_scan_read(
+        &self,
+        entry: &crate::segment::data::ReadIndexEntry,
+        previous_segment_offset: Option<u64>,
+    ) -> Result<PinnedPointRead> {
+        self.pin_read_handle(entry, previous_segment_offset)
+    }
+
+    #[cfg(test)]
+    fn pin_read_handle(
+        &self,
+        entry: &crate::segment::data::ReadIndexEntry,
+        previous_segment_offset: Option<u64>,
+    ) -> Result<PinnedPointRead> {
+        self.ensure_not_revoked()?;
+        let cache_scope_id = self.runtime.cache_scope_id();
+        let segment_file_offset = self.segment_offset_for(entry.block_offset);
+        let mut last_data_segment_offset = previous_segment_offset;
+        loop {
+            let handle = match self.resolve_read_segment_if_mapped(
+                entry.block_offset,
+                segment_file_offset,
+                &mut last_data_segment_offset,
+            )? {
+                Some(handle) => handle,
+                // The resolved handle lost its mapping to idle-close before we
+                // could acquire a guard. Retry only this case; real lookup,
+                // lock, I/O, and format errors above are returned unchanged.
+                None => continue,
+            };
+            let seg = read_open_segment(&handle)?;
+            if seg.mmap.is_none() {
+                last_data_segment_offset = None;
+                continue;
+            }
+            let seg_file_offset = seg.file_offset;
+            drop(seg);
+            let rel_entry = crate::segment::data::ReadIndexEntry {
+                timestamp: entry.timestamp,
+                block_offset: entry.block_offset - seg_file_offset,
+                in_block_offset: entry.in_block_offset,
+            };
+            return Ok(PinnedPointRead {
+                handle,
+                rel_entry,
+                cache_scope_id,
+                segment_file_offset: seg_file_offset,
+                runtime: Arc::clone(&self.runtime),
+            });
+        }
+    }
+
+    pub(crate) fn read_at_index(
+        &self,
+        entry: &crate::segment::data::ReadIndexEntry,
+        cache: Option<&BlockCache>,
+    ) -> Result<(i64, Vec<u8>)> {
+        let reader = self.open_read_segment(entry.block_offset)?;
+        let rel_entry = reader.relative_entry(entry)?;
+        let seg = reader.lock_read()?;
+        reader.refresh_access(&seg);
+        seg.read_at_index(self.runtime.cache_scope_id(), &rel_entry, cache)
+    }
+
+    pub(crate) fn read_at_index_with_hot_cache_for_lazy_iter(
+        &self,
+        entry: &crate::segment::data::ReadIndexEntry,
+        segment_file_offset: u64,
+        cache: Option<&BlockCache>,
+        hot_block: &mut HotBlockCache,
+        last_data_segment_offset: &mut Option<u64>,
+    ) -> Result<(i64, Vec<u8>)> {
+        self.ensure_not_revoked()?;
+        let cache_scope_id = self.runtime.cache_scope_id();
+        let handle = self.resolve_read_segment(
+            entry.block_offset,
+            segment_file_offset,
+            last_data_segment_offset,
+        )?;
+        let seg = read_open_segment(&handle)?;
+        let rel_entry = crate::segment::data::ReadIndexEntry {
+            timestamp: entry.timestamp,
+            block_offset: entry.block_offset - seg.file_offset,
+            in_block_offset: entry.in_block_offset,
+        };
+        seg.read_at_index_with_hot_cache_after_probe(
+            cache_scope_id,
+            &rel_entry,
+            cache,
+            hot_block,
+            None,
+        )
+    }
+
+    pub(crate) fn read_at_index_with_hot_cache_for_scan(
+        &self,
+        entry: &crate::segment::data::ReadIndexEntry,
+        key: &CacheKey,
+        cache: Option<&BlockCache>,
+        hot_block: &mut HotBlockCache,
+        scratch: Option<&mut ScanBlockCache>,
+        last_data_segment_offset: &mut Option<u64>,
+    ) -> Result<(i64, Vec<u8>)> {
+        self.ensure_not_revoked()?;
+        if let Some(scratch) = scratch.as_deref() {
+            if let Some(block_data) = scratch.hit(key) {
+                let (timestamp, data) = crate::segment::data::record_at(
+                    block_data,
+                    entry.in_block_offset,
+                    entry.timestamp,
+                )?;
+                return Ok((timestamp, data.to_vec()));
+            }
+        }
+        let cache_scope_id = self.runtime.cache_scope_id();
+        let handle = self.resolve_read_segment(
+            entry.block_offset,
+            key.segment_file_offset,
+            last_data_segment_offset,
+        )?;
+        let seg = read_open_segment(&handle)?;
+        let rel_entry = crate::segment::data::ReadIndexEntry {
+            timestamp: entry.timestamp,
+            block_offset: entry.block_offset - seg.file_offset,
+            in_block_offset: entry.in_block_offset,
+        };
+        seg.read_at_index_with_hot_cache_after_probe(
+            cache_scope_id,
+            &rel_entry,
+            cache,
+            hot_block,
+            scratch,
+        )
+    }
+
+    pub(crate) fn read_at_index_with_hot_cache(
+        &self,
+        entry: &crate::segment::data::ReadIndexEntry,
+        cache: Option<&BlockCache>,
+        hot_block: &mut HotBlockCache,
+    ) -> Result<(i64, Vec<u8>)> {
+        let reader = self.open_read_segment(entry.block_offset)?;
+        let rel_entry = reader.relative_entry(entry)?;
+        let seg = reader.lock_read()?;
+        reader.refresh_access(&seg);
+        seg.read_at_index_with_hot_cache(
+            self.runtime.cache_scope_id(),
+            &rel_entry,
+            cache,
+            hot_block,
+        )
+    }
+
+    pub(crate) fn read_at_index_with_hot_cache_after_probe(
+        &self,
+        entry: &crate::segment::data::ReadIndexEntry,
+        cache: Option<&BlockCache>,
+        hot_block: &mut HotBlockCache,
+        scratch: Option<&mut ScanBlockCache>,
+    ) -> Result<(i64, Vec<u8>)> {
+        let key = self.cache_key_for_absolute_offset(entry.block_offset);
+        let mut last_data_segment_offset = None;
+        self.read_at_index_with_hot_cache_for_scan(
+            entry,
+            &key,
+            cache,
+            hot_block,
+            scratch,
+            &mut last_data_segment_offset,
+        )
+    }
+
+    pub(crate) fn read_record_data_len(
+        &self,
+        entry: &crate::segment::data::ReadIndexEntry,
+        cache: Option<&BlockCache>,
+    ) -> Result<u32> {
+        let reader = self.open_read_segment(entry.block_offset)?;
+        let rel_entry = reader.relative_entry(entry)?;
+        let seg = reader.lock_read()?;
+        reader.refresh_access(&seg);
+        seg.read_record_data_len(self.runtime.cache_scope_id(), &rel_entry, cache)
+    }
+
+    pub(crate) fn read_record_data_len_with_hot_cache_for_lazy_iter(
+        &self,
+        entry: &crate::segment::data::ReadIndexEntry,
+        segment_file_offset: u64,
+        cache: Option<&BlockCache>,
+        hot_block: &mut HotBlockCache,
+        last_data_segment_offset: &mut Option<u64>,
+    ) -> Result<u32> {
+        self.ensure_not_revoked()?;
+        let cache_scope_id = self.runtime.cache_scope_id();
+        let handle = self.resolve_read_segment(
+            entry.block_offset,
+            segment_file_offset,
+            last_data_segment_offset,
+        )?;
+        let seg = read_open_segment(&handle)?;
+        let rel_entry = crate::segment::data::ReadIndexEntry {
+            timestamp: entry.timestamp,
+            block_offset: entry.block_offset - seg.file_offset,
+            in_block_offset: entry.in_block_offset,
+        };
+        seg.read_record_data_len_with_hot_cache_after_probe(
+            cache_scope_id,
+            &rel_entry,
+            cache,
+            hot_block,
+            None,
+        )
+    }
+
+    pub(crate) fn read_record_data_len_with_hot_cache_for_scan(
+        &self,
+        entry: &crate::segment::data::ReadIndexEntry,
+        key: &CacheKey,
+        cache: Option<&BlockCache>,
+        hot_block: &mut HotBlockCache,
+        scratch: Option<&mut ScanBlockCache>,
+        last_data_segment_offset: &mut Option<u64>,
+    ) -> Result<u32> {
+        self.ensure_not_revoked()?;
+        if let Some(scratch) = scratch.as_deref() {
+            if let Some(block_data) = scratch.hit(key) {
+                return crate::segment::data::record_data_len_at(
+                    block_data,
+                    entry.in_block_offset,
+                    entry.timestamp,
+                );
+            }
+        }
+        let cache_scope_id = self.runtime.cache_scope_id();
+        let handle = self.resolve_read_segment(
+            entry.block_offset,
+            key.segment_file_offset,
+            last_data_segment_offset,
+        )?;
+        let seg = read_open_segment(&handle)?;
+        let rel_entry = crate::segment::data::ReadIndexEntry {
+            timestamp: entry.timestamp,
+            block_offset: entry.block_offset - seg.file_offset,
+            in_block_offset: entry.in_block_offset,
+        };
+        seg.read_record_data_len_with_hot_cache_after_probe(
+            cache_scope_id,
+            &rel_entry,
+            cache,
+            hot_block,
+            scratch,
+        )
+    }
+
+    pub(crate) fn read_record_data_len_with_hot_cache(
+        &self,
+        entry: &crate::segment::data::ReadIndexEntry,
+        cache: Option<&BlockCache>,
+        hot_block: &mut HotBlockCache,
+    ) -> Result<u32> {
+        let reader = self.open_read_segment(entry.block_offset)?;
+        let rel_entry = reader.relative_entry(entry)?;
+        let seg = reader.lock_read()?;
+        reader.refresh_access(&seg);
+        seg.read_record_data_len_with_hot_cache(
+            self.runtime.cache_scope_id(),
+            &rel_entry,
+            cache,
+            hot_block,
+        )
+    }
+
+    pub(crate) fn read_record_data_len_with_hot_cache_after_probe(
+        &self,
+        entry: &crate::segment::data::ReadIndexEntry,
+        cache: Option<&BlockCache>,
+        hot_block: &mut HotBlockCache,
+        scratch: Option<&mut ScanBlockCache>,
+    ) -> Result<u32> {
+        let key = self.cache_key_for_absolute_offset(entry.block_offset);
+        let mut last_data_segment_offset = None;
+        self.read_record_data_len_with_hot_cache_for_scan(
+            entry,
+            &key,
+            cache,
+            hot_block,
+            scratch,
+            &mut last_data_segment_offset,
+        )
+    }
+
+    fn resolve_read_segment(
+        &self,
+        absolute_offset: u64,
+        segment_file_offset: u64,
+        last_data_segment_offset: &mut Option<u64>,
+    ) -> Result<OpenDataSegment> {
+        match self.resolve_read_segment_if_mapped(
+            absolute_offset,
+            segment_file_offset,
+            last_data_segment_offset,
+        )? {
+            Some(handle) => Ok(handle),
+            None => Err(TmslError::MmapError(
+                "data segment mapping is closed".into(),
+            )),
+        }
+    }
+
+    /// Returns `Ok(None)` only when a resolved open handle lost its mapping
+    /// before the guard check (for example, concurrent idle-close). Real
+    /// lookup, lock, I/O, and format errors remain `Err`.
+    fn resolve_read_segment_if_mapped(
+        &self,
+        absolute_offset: u64,
+        segment_file_offset: u64,
+        last_data_segment_offset: &mut Option<u64>,
+    ) -> Result<Option<OpenDataSegment>> {
+        #[cfg(test)]
+        self::test_hooks::record_find_or_open_segment();
+
+        self.ensure_not_revoked()?;
+
+        if *last_data_segment_offset == Some(segment_file_offset) {
+            let hot_handle = {
+                let segments = self.directory_read()?;
+                match segments.get(&segment_file_offset) {
+                    Some(DataSegmentEntry::Open(handle)) => Some(Arc::clone(handle)),
+                    _ => None,
+                }
+            };
+            if let Some(handle) = hot_handle {
+                let seg = read_open_segment(&handle)?;
+                if seg.mmap.is_some() {
+                    drop(seg);
+                    return Ok(Some(handle));
+                }
+                *last_data_segment_offset = None;
+                return Ok(None);
+            }
+        }
+
+        let access_time = Instant::now();
+        let handle =
+            self.lookup_handle_by_offset(segment_file_offset)
+                .map_err(|err| match err {
+                    SegmentLookupError::Stale(_) => TmslError::NotFound(format!(
+                        "no segment contains offset {}",
+                        absolute_offset
+                    )),
+                    SegmentLookupError::Revoked => DataSegmentReader::revoked_error(),
+                    SegmentLookupError::Error(err) => err,
+                })?;
+        #[cfg(test)]
+        self::test_hooks::run_resolve_after_lookup_hook();
+        {
+            let seg = read_open_segment(&handle)?;
+            if seg.mmap.is_none() {
+                *last_data_segment_offset = None;
+                return Ok(None);
+            }
+            DataSegmentSet::touch_segment_access(&handle, &seg, access_time);
+        }
+        *last_data_segment_offset = Some(segment_file_offset);
+        Ok(Some(handle))
+    }
 }
 
 impl DataSegmentSet {
@@ -155,56 +1091,139 @@ impl DataSegmentSet {
         (absolute_offset / self.segment_size) * self.segment_size
     }
 
-    pub(crate) fn open_segments(&self) -> impl Iterator<Item = &DataSegment> {
-        self.segments.values().filter_map(|entry| match entry {
-            DataSegmentEntry::Open(seg) => Some(seg),
-            DataSegmentEntry::Closed(_) => None,
-        })
+    fn directory_read(&self) -> Result<RwLockReadGuard<'_, BTreeMap<u64, DataSegmentEntry>>> {
+        self.segments
+            .read()
+            .map_err(|_| TmslError::InvalidData("data segment directory lock poisoned".into()))
     }
 
+    pub(crate) fn reader(&self) -> DataSegmentReader {
+        DataSegmentReader {
+            segments: Arc::clone(&self.segments),
+            runtime: Arc::clone(&self.runtime),
+        }
+    }
+
+    /// Permanently revoke all existing and future shared reader handles.
+    /// This is a reserved lifecycle hook; idle-close and retention reclaim do
+    /// not call it.
+    pub(crate) fn revoke_reader(&self) {
+        self.reader().revoke();
+    }
+
+    pub(crate) fn open_segments(&self) -> impl Iterator<Item = OpenDataSegment> + '_ {
+        let handles: Vec<OpenDataSegment> = {
+            let segments = self
+                .segments
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            segments
+                .values()
+                .filter_map(|entry| match entry {
+                    DataSegmentEntry::Open(seg) => Some(Arc::clone(seg)),
+                    DataSegmentEntry::Closed(_) => None,
+                })
+                .collect()
+        };
+        handles.into_iter()
+    }
+
+    #[cfg(test)]
     pub(crate) fn open_segments_mut(&mut self) -> impl Iterator<Item = &mut DataSegment> {
-        self.segments.values_mut().filter_map(|entry| match entry {
-            DataSegmentEntry::Open(seg) => Some(seg),
-            DataSegmentEntry::Closed(_) => None,
-        })
+        Arc::get_mut(&mut self.segments)
+            .expect("test mutable segment access requires no detached reader handles")
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values_mut()
+            .filter_map(|entry| match entry {
+                DataSegmentEntry::Open(handle) => Some(
+                    Arc::get_mut(handle)
+                        .expect("test mutable segment access requires unique segment handle")
+                        .segment_mut_for_test(),
+                ),
+                DataSegmentEntry::Closed(_) => None,
+            })
     }
 
-    pub(crate) fn closed_segments(&self) -> impl Iterator<Item = &DataSegmentMeta> {
-        self.segments.values().filter_map(|entry| match entry {
-            DataSegmentEntry::Open(_) => None,
-            DataSegmentEntry::Closed(meta) => Some(meta),
-        })
+    pub(crate) fn closed_segments(&self) -> impl Iterator<Item = DataSegmentMeta> {
+        let metas: Vec<DataSegmentMeta> = {
+            let segments = self
+                .segments
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            segments
+                .values()
+                .filter_map(|entry| match entry {
+                    DataSegmentEntry::Open(_) => None,
+                    DataSegmentEntry::Closed(meta) => Some(meta.clone()),
+                })
+                .collect()
+        };
+        metas.into_iter()
     }
 
     pub(crate) fn open_len(&self) -> usize {
-        self.open_segments().count()
+        let segments = self
+            .segments
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        segments
+            .values()
+            .filter(|entry| matches!(entry, DataSegmentEntry::Open(_)))
+            .count()
     }
 
     pub(crate) fn closed_len(&self) -> usize {
-        self.closed_segments().count()
+        let segments = self
+            .segments
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        segments
+            .values()
+            .filter(|entry| matches!(entry, DataSegmentEntry::Closed(_)))
+            .count()
     }
 
     pub(crate) fn total_len(&self) -> usize {
-        self.segments.len()
+        self.segments
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
     }
 
     pub(crate) fn set_dirty_sink(&mut self, dirty_sink: Option<SegmentDirtySink>) {
-        self.dirty_sink = dirty_sink;
-        let sink = self.dirty_sink.clone();
-        for seg in self.open_segments_mut() {
-            seg.set_dirty_sink(sink.clone());
+        self.runtime.set_dirty_sink(dirty_sink.clone());
+        for handle in self.open_segments() {
+            handle
+                .write()
+                .expect("data segment lock poisoned while setting dirty sink")
+                .set_dirty_sink(dirty_sink.clone());
         }
     }
 
     pub(crate) fn set_cache_scope_id(&mut self, cache_scope_id: u64) {
-        self.cache_scope_id = cache_scope_id;
+        self.runtime
+            .cache_scope_id
+            .store(cache_scope_id, Ordering::SeqCst);
     }
 
     pub(crate) fn active_tail_stats(&self) -> Option<SegmentStats> {
-        let (_, entry) = self.segments.last_key_value()?;
-        Some(match entry {
-            DataSegmentEntry::Open(seg) => seg.stats_snapshot(),
-            DataSegmentEntry::Closed(meta) => meta.stats(),
+        let sampled = {
+            let segments = self
+                .segments
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            segments.last_key_value().map(|(_, entry)| match entry {
+                DataSegmentEntry::Open(handle) => SegmentSampled::Open(Arc::clone(handle)),
+                DataSegmentEntry::Closed(meta) => SegmentSampled::Closed(meta.stats()),
+            })
+        }?;
+        Some(match sampled {
+            SegmentSampled::Open(handle) => handle
+                .read()
+                .expect("data segment lock poisoned while reading stats")
+                .stats_snapshot(),
+            SegmentSampled::Closed(stats) => stats,
         })
     }
 
@@ -213,11 +1232,27 @@ impl DataSegmentSet {
         archived_until_offset: u64,
         active_tail_offset: u64,
     ) -> Vec<SegmentStats> {
-        self.segments
-            .range(archived_until_offset..active_tail_offset)
-            .map(|(_, entry)| match entry {
-                DataSegmentEntry::Open(seg) => seg.stats_snapshot(),
-                DataSegmentEntry::Closed(meta) => meta.stats(),
+        let sampled: Vec<SegmentSampled> = {
+            let segments = self
+                .segments
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            segments
+                .range(archived_until_offset..active_tail_offset)
+                .map(|(_, entry)| match entry {
+                    DataSegmentEntry::Open(handle) => SegmentSampled::Open(Arc::clone(handle)),
+                    DataSegmentEntry::Closed(meta) => SegmentSampled::Closed(meta.stats()),
+                })
+                .collect()
+        };
+        sampled
+            .into_iter()
+            .map(|entry| match entry {
+                SegmentSampled::Open(handle) => handle
+                    .read()
+                    .expect("data segment lock poisoned while reading stats")
+                    .stats_snapshot(),
+                SegmentSampled::Closed(stats) => stats,
             })
             .collect()
     }
@@ -237,40 +1272,47 @@ impl DataSegmentSet {
             initial_segment_size,
             compress_level,
             compress_type,
-            segments: BTreeMap::new(),
+            segments: Arc::new(RwLock::new(BTreeMap::new())),
             next_offset: 0,
-            cache_scope_id: 0,
-            dirty_sink: None,
+            runtime: Arc::new(SegmentRuntimeShared::new(segment_size)),
         })
     }
 
     /// Sync all open data segments.
     pub fn sync_all(&mut self) -> Result<()> {
-        for seg in self.open_segments_mut() {
+        for handle in self.open_segments() {
+            let mut seg = write_open_segment(&handle)?;
             seg.sync()?;
         }
         Ok(())
     }
 
     pub(crate) fn sync_segment(&mut self, file_offset: u64) -> Result<()> {
-        if let Some(DataSegmentEntry::Open(seg)) = self.segments.get_mut(&file_offset) {
-            if !seg.is_flushed {
-                seg.sync()?;
-            }
+        let handle = match self.directory_read()?.get(&file_offset) {
+            Some(DataSegmentEntry::Open(handle)) => Arc::clone(handle),
+            _ => return Ok(()),
+        };
+        let mut seg = write_open_segment(&handle)?;
+        if !seg.is_flushed {
+            seg.sync()?;
         }
         Ok(())
     }
 
     /// Idle-close all open data segments.
     pub fn idle_close_all(&mut self) -> Result<()> {
-        let keys: Vec<u64> = self
-            .segments
-            .iter()
-            .filter_map(|(key, entry)| match entry {
-                DataSegmentEntry::Open(_) => Some(*key),
-                DataSegmentEntry::Closed(_) => None,
-            })
-            .collect();
+        let keys: Vec<u64> = {
+            let segments = self.segments.read().map_err(|_| {
+                TmslError::InvalidData("data segment directory lock poisoned".into())
+            })?;
+            segments
+                .iter()
+                .filter_map(|(key, entry)| match entry {
+                    DataSegmentEntry::Open(_) => Some(*key),
+                    DataSegmentEntry::Closed(_) => None,
+                })
+                .collect()
+        };
         for key in keys {
             self.close_open_entry_in_place(key)?;
         }
@@ -279,21 +1321,26 @@ impl DataSegmentSet {
 
     /// Idle-close open data segments whose own access clock reached `timeout`.
     pub(crate) fn idle_close_expired(&mut self, now: Instant, timeout: Duration) -> Result<()> {
-        let keys: Vec<u64> = self
-            .segments
-            .iter()
-            .filter_map(|(key, entry)| match entry {
-                DataSegmentEntry::Open(seg)
-                    if now.saturating_duration_since(seg.last_access_at) >= timeout =>
-                {
-                    Some(*key)
-                }
-                _ => None,
-            })
-            .collect();
+        let candidates: Vec<(u64, OpenDataSegment)> = {
+            let segments = self.directory_read()?;
+            segments
+                .iter()
+                .filter_map(|(key, entry)| match entry {
+                    DataSegmentEntry::Open(handle) => Some((*key, Arc::clone(handle))),
+                    DataSegmentEntry::Closed(_) => None,
+                })
+                .collect()
+        };
+        let mut keys: Vec<u64> = Vec::new();
+        for (key, handle) in candidates {
+            let seg = read_open_segment(&handle)?;
+            if now.saturating_duration_since(handle.access_time_for(&seg)) >= timeout {
+                keys.push(key);
+            }
+        }
         let mut first_error = None;
         for key in keys {
-            if let Err(err) = self.close_open_entry_in_place(key) {
+            if let Err(err) = self.close_expired_open_entry_in_place(key, now, timeout) {
                 if first_error.is_none() {
                     first_error = Some(err);
                 }
@@ -305,85 +1352,85 @@ impl DataSegmentSet {
         }
     }
 
-    /// Sync and unmap an open entry without removing it first, so a failed sync
-    /// leaves the same open, dirty entry in the registry for retry.
-    fn close_open_entry_in_place(&mut self, key: u64) -> Result<()> {
-        let Some(entry) = self.segments.get_mut(&key) else {
-            return Ok(());
-        };
-        let DataSegmentEntry::Open(seg) = entry else {
-            return Ok(());
-        };
-        seg.idle_close(6)?;
-        let meta = DataSegmentMeta {
-            path: seg.path.clone(),
-            file_offset: seg.file_offset,
-            file_size: seg.file_size,
-            min_timestamp: seg.min_timestamp,
-            max_timestamp: seg.max_timestamp,
-            record_count: seg.record_count,
-            data_size: seg.data_wrote_position,
-            total_uncompressed_size: seg.total_uncompressed_size,
-            invalid_record_count: seg.invalid_record_count,
-        };
-        *entry = DataSegmentEntry::Closed(meta);
+    fn close_expired_open_entry_in_place(
+        &mut self,
+        key: u64,
+        now: Instant,
+        timeout: Duration,
+    ) -> Result<()> {
+        self.close_entry_if(key, |handle, seg| {
+            now.saturating_duration_since(handle.access_time_for(seg)) >= timeout
+        })?;
         Ok(())
     }
 
-    /// Lazy open a segment by its file_offset.
-    pub fn lazy_open(&mut self, file_offset: u64) -> Result<&mut DS> {
-        let entry = match self.segments.entry(file_offset) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(_) => {
-                return Err(crate::error::TmslError::NotFound(format!(
-                    "no segment at offset {}",
-                    file_offset
-                )));
-            }
-        };
-        let access_time = Instant::now();
-        let seg = Self::open_entry(
-            entry,
-            file_offset,
-            self.segment_size,
-            &self.dirty_sink,
-            access_time,
-        )?;
-        Self::touch_segment_access(seg, access_time);
-        Ok(seg)
+    /// Sync and unmap an open entry without removing it first, so a failed sync
+    /// leaves the same open, dirty entry in the registry for retry.
+    fn close_open_entry_in_place(&mut self, key: u64) -> Result<()> {
+        self.close_entry_if(key, |_, _| true)?;
+        Ok(())
     }
 
-    fn touch_segment_access(seg: &mut DS, access_time: Instant) {
-        seg.last_access_at = access_time;
+    /// Publish a close only if the verified generation is still current.
+    ///
+    /// Lock order is segment write then directory write. The directory lock
+    /// never waits for a published segment lock, and a failed sync keeps both
+    /// the old mapping and the open directory entry.
+    fn close_entry_if(
+        &mut self,
+        key: u64,
+        should_close: impl FnOnce(&OpenDataSegment, &DataSegment) -> bool,
+    ) -> Result<bool> {
+        let handle = match self.directory_read()?.get(&key) {
+            Some(DataSegmentEntry::Open(handle)) => Arc::clone(handle),
+            _ => return Ok(false),
+        };
+        let mut seg = write_open_segment(&handle)?;
+        let mut segments = self
+            .segments
+            .write()
+            .map_err(|_| TmslError::InvalidData("data segment directory lock poisoned".into()))?;
+        let is_current = matches!(
+            segments.get(&key),
+            Some(DataSegmentEntry::Open(current)) if Arc::ptr_eq(current, &handle)
+        );
+        if !is_current || !should_close(&handle, &seg) {
+            return Ok(false);
+        }
+        seg.idle_close(self.compress_level)?;
+        seg.mark_retired();
+        let meta = DataSegmentMeta::from_closed_segment(&seg);
+        segments.insert(key, DataSegmentEntry::Closed(meta));
+        Ok(true)
+    }
+
+    /// Lazy open a segment by its file_offset.
+    pub fn lazy_open(&mut self, file_offset: u64) -> Result<OpenDataSegment> {
+        let access_time = Instant::now();
+        let handle = self
+            .reader()
+            .open_or_get_handle_by_offset(file_offset)
+            .map_err(|err| match err {
+                TmslError::NotFound(_) => {
+                    TmslError::NotFound(format!("no segment at offset {}", file_offset))
+                }
+                other => other,
+            })?;
+        {
+            let seg = read_open_segment(&handle)?;
+            Self::touch_segment_access(&handle, &seg, access_time);
+        }
+        Ok(handle)
+    }
+
+    fn touch_segment_access(
+        handle: &OpenDataSegmentState,
+        seg: &DataSegment,
+        access_time: Instant,
+    ) {
+        handle.refresh_access_time(seg, access_time);
         #[cfg(test)]
         test_hooks::record_access_refresh();
-    }
-
-    /// Open an occupied entry in place, converting `Closed` to `Open` on demand.
-    ///
-    /// The dirty sink is borrowed and only cloned on a real reopen, matching the
-    /// original lazy-open cost (the sink owns a heap-allocated dataset key).
-    fn open_entry<'a>(
-        entry: &'a mut DataSegmentEntry,
-        file_offset: u64,
-        segment_size: u64,
-        dirty_sink: &Option<SegmentDirtySink>,
-        access_time: Instant,
-    ) -> Result<&'a mut DS> {
-        if let DataSegmentEntry::Closed(meta) = entry {
-            let path = meta.path.clone();
-            let meta_offset = meta.file_offset;
-            let mut seg = DS::open_at(&path, meta_offset, segment_size, access_time)?;
-            seg.set_dirty_sink(dirty_sink.clone());
-            *entry = DataSegmentEntry::Open(seg);
-        }
-        match entry {
-            DataSegmentEntry::Open(seg) => Ok(seg),
-            DataSegmentEntry::Closed(_) => Err(crate::error::TmslError::NotFound(format!(
-                "no segment at offset {}",
-                file_offset
-            ))),
-        }
     }
 
     pub fn load_existing_with_compression(
@@ -434,13 +1481,14 @@ impl DataSegmentSet {
             initial_segment_size,
             compress_level,
             compress_type,
-            segments: metas
-                .into_iter()
-                .map(|meta| (meta.file_offset, DataSegmentEntry::Closed(meta)))
-                .collect(),
+            segments: Arc::new(RwLock::new(
+                metas
+                    .into_iter()
+                    .map(|meta| (meta.file_offset, DataSegmentEntry::Closed(meta)))
+                    .collect(),
+            )),
             next_offset,
-            cache_scope_id: 0,
-            dirty_sink: None,
+            runtime: Arc::new(SegmentRuntimeShared::new(segment_size)),
         })
     }
 
@@ -464,14 +1512,17 @@ impl DataSegmentSet {
         // Resolve the write target. The common append reuses the latest
         // occupied segment through a single registry lookup; only a tail that
         // cannot take the write falls through to segment creation.
-        let seg = match self.try_reuse_latest_segment(access_time)? {
+        let seg_handle = match self.try_reuse_latest_segment(access_time)? {
             Some(seg) => seg,
             None => self.create_append_segment(self.next_offset, access_time, &mut archive_sink)?,
         };
-        if seg.lifecycle == SL::Closed {
-            seg.ensure_open_at(compress_level, access_time)?;
+        let mut seg = write_open_segment(&seg_handle)?;
+        if seg.mmap.is_none() {
+            return Err(TmslError::MmapError(
+                "open data segment handle has no mapping".into(),
+            ));
         }
-        Self::touch_segment_access(seg, access_time);
+        Self::touch_segment_access(&seg_handle, &seg, access_time);
 
         // Try append, expanding repeatedly until it fits or max_file_size is hit.
         let mut written_segment_offset = seg.file_offset;
@@ -480,9 +1531,9 @@ impl DataSegmentSet {
                 Ok(result) => result,
                 Err(crate::error::TmslError::SegmentFull) => {
                     // At max_file_size: seal current, create new segment
-                    // Mark this segment as needing seal
                     let seg_offset_to_seal = seg.file_offset;
                     seg.sync()?;
+                    drop(seg);
 
                     let new_offset = self.next_offset;
                     let file_name = format!("{:020}", new_offset);
@@ -497,26 +1548,36 @@ impl DataSegmentSet {
                         self.compress_type,
                         access_time,
                     )?;
-                    new_seg.set_dirty_sink(self.dirty_sink.clone());
-                    self.segments
-                        .insert(new_offset, DataSegmentEntry::Open(new_seg));
+                    new_seg.set_dirty_sink(self.runtime.dirty_sink_snapshot());
+                    let new_handle = Arc::new(OpenDataSegmentState::new(new_seg));
+                    {
+                        let mut segments = self.segments.write().map_err(|_| {
+                            TmslError::InvalidData("data segment directory lock poisoned".into())
+                        })?;
+                        segments
+                            .insert(new_offset, DataSegmentEntry::Open(Arc::clone(&new_handle)));
+                    }
                     self.next_offset = new_offset + self.segment_size;
                     written_segment_offset = new_offset;
 
                     // Seal the old segment (lazy approach: set lifecycle to Closed)
-                    // It will be properly sealed on idle-close
-                    {
-                        if let Some(DataSegmentEntry::Open(seg)) =
-                            self.segments.get_mut(&seg_offset_to_seal)
-                        {
-                            seg.lifecycle = SL::Closed;
+                    // It will be properly sealed on idle-close.
+                    let old_handle = {
+                        let segments = self.segments.read().map_err(|_| {
+                            TmslError::InvalidData("data segment directory lock poisoned".into())
+                        })?;
+                        match segments.get(&seg_offset_to_seal) {
+                            Some(DataSegmentEntry::Open(old_handle)) => {
+                                Some(Arc::clone(old_handle))
+                            }
+                            _ => None,
                         }
+                    };
+                    if let Some(old_handle) = old_handle {
+                        write_open_segment(&old_handle)?.lifecycle = SL::Closed;
                     }
 
-                    let new_seg = match self.segments.get_mut(&new_offset) {
-                        Some(DataSegmentEntry::Open(seg)) => seg,
-                        _ => unreachable!(),
-                    };
+                    let mut new_seg = write_open_segment(&new_handle)?;
                     new_seg.append_record_expanding(timestamp, data, compress_level)?
                 }
                 Err(e) => return Err(e),
@@ -530,26 +1591,33 @@ impl DataSegmentSet {
     /// The common append path acquires the registry entry exactly once and
     /// returns the still-open tail. `None` means the tail cannot take the write
     /// (empty registry, over capacity, or closing) and creation is required.
-    fn try_reuse_latest_segment(&mut self, access_time: Instant) -> Result<Option<&mut DS>> {
+    fn try_reuse_latest_segment(
+        &mut self,
+        _access_time: Instant,
+    ) -> Result<Option<OpenDataSegment>> {
         let segment_size = self.segment_size;
 
         #[cfg(test)]
         test_hooks::record_append_segment_lookup();
 
-        if let Some(entry) = self.segments.last_entry() {
-            let latest_offset = *entry.key();
-            let seg = Self::open_entry(
-                entry.into_mut(),
-                latest_offset,
-                segment_size,
-                &self.dirty_sink,
-                access_time,
-            )?;
-            if seg.lifecycle != SL::Closed
-                && seg.data_wrote_position + crate::block::BLOCK_HEADER_SIZE + data::RECORD_OVERHEAD
-                    <= segment_size
-            {
-                return Ok(Some(seg));
+        let latest_offset = {
+            let segments = self.segments.read().map_err(|_| {
+                TmslError::InvalidData("data segment directory lock poisoned".into())
+            })?;
+            segments.last_key_value().map(|(key, _)| *key)
+        };
+        if let Some(latest_offset) = latest_offset {
+            let handle = self.reader().open_or_get_handle_by_offset(latest_offset)?;
+            let can_reuse = {
+                let seg = read_open_segment(&handle)?;
+                seg.lifecycle != SL::Closed
+                    && seg.data_wrote_position
+                        + crate::block::BLOCK_HEADER_SIZE
+                        + data::RECORD_OVERHEAD
+                        <= segment_size
+            };
+            if can_reuse {
+                return Ok(Some(handle));
             }
         }
         Ok(None)
@@ -562,11 +1630,18 @@ impl DataSegmentSet {
         current_offset: u64,
         access_time: Instant,
         archive_sink: &mut Option<&mut dyn DataSegmentArchiveSink>,
-    ) -> Result<&mut DS> {
-        if let Some(DataSegmentEntry::Open(last)) =
-            self.segments.last_entry().map(|entry| entry.into_mut())
-        {
-            last.sync()?;
+    ) -> Result<OpenDataSegment> {
+        let last = {
+            let segments = self.segments.read().map_err(|_| {
+                TmslError::InvalidData("data segment directory lock poisoned".into())
+            })?;
+            match segments.last_key_value() {
+                Some((_, DataSegmentEntry::Open(last))) => Some(Arc::clone(last)),
+                _ => None,
+            }
+        };
+        if let Some(handle) = last {
+            write_open_segment(&handle)?.sync()?;
         }
         self.archive_before_segment_create(current_offset, archive_sink)?;
 
@@ -581,14 +1656,16 @@ impl DataSegmentSet {
             self.compress_type,
             access_time,
         )?;
-        new_seg.set_dirty_sink(self.dirty_sink.clone());
-        self.segments
-            .insert(current_offset, DataSegmentEntry::Open(new_seg));
-        self.next_offset += self.segment_size;
-        match self.segments.get_mut(&current_offset) {
-            Some(DataSegmentEntry::Open(seg)) => Ok(seg),
-            _ => unreachable!(),
+        new_seg.set_dirty_sink(self.runtime.dirty_sink_snapshot());
+        let handle = Arc::new(OpenDataSegmentState::new(new_seg));
+        {
+            let mut segments = self.segments.write().map_err(|_| {
+                TmslError::InvalidData("data segment directory lock poisoned".into())
+            })?;
+            segments.insert(current_offset, DataSegmentEntry::Open(Arc::clone(&handle)));
         }
+        self.next_offset += self.segment_size;
+        Ok(handle)
     }
 
     fn archive_before_segment_create(
@@ -614,12 +1691,7 @@ impl DataSegmentSet {
 
     /// Build the global cache key for an index entry block offset.
     pub fn cache_key_for_absolute_offset(&self, absolute_offset: u64) -> CacheKey {
-        let segment_file_offset = (absolute_offset / self.segment_size) * self.segment_size;
-        CacheKey::new(
-            self.cache_scope_id,
-            segment_file_offset,
-            absolute_offset - segment_file_offset,
-        )
+        self.reader().cache_key_for_absolute_offset(absolute_offset)
     }
 
     /// Correction write: route to the latest data segment and overwrite the
@@ -650,7 +1722,8 @@ impl DataSegmentSet {
             )));
         }
 
-        let seg = self.lazy_open(target_segment_offset)?;
+        let seg_handle = self.lazy_open(target_segment_offset)?;
+        let mut seg = write_open_segment(&seg_handle)?;
 
         // The block_offset is relative to each segment's data area start.
         // Each segment starts at seg.file_offset in the logical data stream.
@@ -680,15 +1753,15 @@ impl DataSegmentSet {
                 "append: target block is not in the latest segment".into(),
             ));
         }
-        let seg = self.lazy_open(target_segment_offset)?;
-        if block_offset < seg.file_offset
-            || block_offset >= seg.file_offset + seg.data_wrote_position
-        {
+        let seg_handle = self.lazy_open(target_segment_offset)?;
+        let mut seg = write_open_segment(&seg_handle)?;
+        let seg_start = seg.file_offset;
+        if block_offset < seg_start || block_offset >= seg_start + seg.data_wrote_position {
             return Err(TmslError::InvalidData(
                 "append: block_offset is outside latest segment data".into(),
             ));
         }
-        seg.append_to_last_record(block_offset - seg.file_offset, in_block_offset, append_data)
+        seg.append_to_last_record(block_offset - seg_start, in_block_offset, append_data)
     }
 
     /// Increment invalid_record_count on the data segment that contains the given offset.
@@ -698,85 +1771,110 @@ impl DataSegmentSet {
     /// if it is currently closed, then closes it again after the increment.
     pub fn increment_invalid_record_count(&mut self, absolute_offset: u64) -> Result<bool> {
         let seg_start = self.segment_offset_for(absolute_offset);
-        match self.segments.get_mut(&seg_start) {
-            Some(DataSegmentEntry::Open(seg)) => {
-                Self::touch_segment_access(seg, Instant::now());
-                seg.increment_invalid_record_count()?;
-                Ok(false)
+        let open_handle = {
+            let segments = self.segments.read().map_err(|_| {
+                TmslError::InvalidData("data segment directory lock poisoned".into())
+            })?;
+            match segments.get(&seg_start) {
+                Some(DataSegmentEntry::Open(handle)) => Some(Arc::clone(handle)),
+                Some(DataSegmentEntry::Closed(_)) => None,
+                None => {
+                    return Err(TmslError::NotFound(format!(
+                        "no segment contains offset {}",
+                        absolute_offset
+                    )));
+                }
             }
-            Some(DataSegmentEntry::Closed(meta)) => {
-                let mut seg = DS::open(&meta.path, meta.file_offset, self.segment_size)?;
-                seg.increment_invalid_record_count()?;
-                meta.invalid_record_count = seg.invalid_record_count;
-                seg.idle_close(self.compress_level)?;
-                Ok(true)
-            }
-            None => Err(TmslError::NotFound(format!(
-                "no segment contains offset {}",
-                absolute_offset
-            ))),
+        };
+        if let Some(handle) = open_handle {
+            let mut seg = write_open_segment(&handle)?;
+            Self::touch_segment_access(&handle, &seg, Instant::now());
+            seg.increment_invalid_record_count()?;
+            return Ok(false);
         }
+
+        let mut segments = self
+            .segments
+            .write()
+            .map_err(|_| TmslError::InvalidData("data segment directory lock poisoned".into()))?;
+        let (path, file_offset) = match segments.get(&seg_start) {
+            Some(DataSegmentEntry::Open(handle)) => {
+                let handle = Arc::clone(handle);
+                drop(segments);
+                let mut seg = write_open_segment(&handle)?;
+                Self::touch_segment_access(&handle, &seg, Instant::now());
+                seg.increment_invalid_record_count()?;
+                return Ok(false);
+            }
+            Some(DataSegmentEntry::Closed(meta)) => (meta.path.clone(), meta.file_offset),
+            None => {
+                return Err(TmslError::NotFound(format!(
+                    "no segment contains offset {}",
+                    absolute_offset
+                )));
+            }
+        };
+        let mut seg = DS::open_at(&path, file_offset, self.segment_size, Instant::now())?;
+        seg.increment_invalid_record_count()?;
+        let invalid_record_count = seg.invalid_record_count;
+        seg.idle_close(self.compress_level)?;
+        if let Some(DataSegmentEntry::Closed(meta)) = segments.get_mut(&seg_start) {
+            meta.invalid_record_count = invalid_record_count;
+        }
+        Ok(true)
     }
 
     // ─── Read operations ─────────────────────────────────────────────────
 
     /// Find the segment containing the given block_absolute_offset and read the record.
     pub fn read_at_index(
-        &mut self,
+        &self,
         entry: &crate::segment::data::ReadIndexEntry,
         cache: Option<&BlockCache>,
     ) -> Result<(i64, Vec<u8>)> {
-        let cache_scope_id = self.cache_scope_id;
-        let seg_offset = entry.block_offset;
-        let seg = self.find_or_open_segment(seg_offset)?;
-        let seg_file_offset = seg.file_offset;
-        let rel_entry = crate::segment::data::ReadIndexEntry {
-            timestamp: entry.timestamp,
-            block_offset: entry.block_offset - seg_file_offset,
-            in_block_offset: entry.in_block_offset,
-        };
-        seg.read_at_index(cache_scope_id, &rel_entry, cache)
+        self.reader().read_at_index(entry, cache)
     }
 
-    /// Read a record after the caller already probed its hot cache, reusing the
-    /// segment key computed for that probe. A lazy iterator reuses the same open
-    /// mapped segment without clock or access-bookkeeping work; a new, closed, or
-    /// unmapped entry goes through the regular lazy-open refresh and error path.
+    /// Pin the data segment and resolve the segment-relative entry without
+    /// reading the mmap payload. See `DataSegmentReader::pin_point_read`.
+    #[cfg(test)]
+    pub(crate) fn pin_point_read(
+        &self,
+        entry: &crate::segment::data::ReadIndexEntry,
+    ) -> Result<PinnedPointRead> {
+        self.reader().pin_point_read(entry)
+    }
+
+    /// Pin a data segment for a lazy range scan. Same-segment open hits do not
+    /// refresh activity; segment switches and reopen paths do.
+    #[cfg(test)]
+    pub(crate) fn pin_scan_read(
+        &self,
+        entry: &crate::segment::data::ReadIndexEntry,
+        previous_segment_offset: Option<u64>,
+    ) -> Result<PinnedPointRead> {
+        self.reader().pin_scan_read(entry, previous_segment_offset)
+    }
+
     pub(crate) fn read_at_index_with_hot_cache_for_lazy_iter(
-        &mut self,
+        &self,
         entry: &crate::segment::data::ReadIndexEntry,
         segment_file_offset: u64,
         cache: Option<&BlockCache>,
         hot_block: &mut HotBlockCache,
         last_data_segment_offset: &mut Option<u64>,
     ) -> Result<(i64, Vec<u8>)> {
-        let cache_scope_id = self.cache_scope_id;
-        let seg = self.resolve_read_segment(
-            entry.block_offset,
+        self.reader().read_at_index_with_hot_cache_for_lazy_iter(
+            entry,
             segment_file_offset,
-            last_data_segment_offset,
-        )?;
-        let rel_entry = crate::segment::data::ReadIndexEntry {
-            timestamp: entry.timestamp,
-            block_offset: entry.block_offset - seg.file_offset,
-            in_block_offset: entry.in_block_offset,
-        };
-        seg.read_at_index_with_hot_cache_after_probe(
-            cache_scope_id,
-            &rel_entry,
             cache,
             hot_block,
-            None,
+            last_data_segment_offset,
         )
     }
 
-    /// Read a record after the caller already probed its hot cache, reusing the
-    /// segment key computed for that probe. A batch scan reuses the same open
-    /// mapped segment without clock or access-bookkeeping work; a new, closed, or
-    /// unmapped entry goes through the regular lazy-open refresh and error path.
-    /// A batch scratch hit resolves before any segment lookup.
     pub(crate) fn read_at_index_with_hot_cache_for_scan(
-        &mut self,
+        &self,
         entry: &crate::segment::data::ReadIndexEntry,
         key: &CacheKey,
         cache: Option<&BlockCache>,
@@ -784,132 +1882,67 @@ impl DataSegmentSet {
         scratch: Option<&mut ScanBlockCache>,
         last_data_segment_offset: &mut Option<u64>,
     ) -> Result<(i64, Vec<u8>)> {
-        if let Some(scratch) = scratch.as_deref() {
-            if let Some(block_data) = scratch.hit(key) {
-                let (timestamp, data) = crate::segment::data::record_at(
-                    block_data,
-                    entry.in_block_offset,
-                    entry.timestamp,
-                )?;
-                return Ok((timestamp, data.to_vec()));
-            }
-        }
-        let cache_scope_id = self.cache_scope_id;
-        let seg = self.resolve_read_segment(
-            entry.block_offset,
-            key.segment_file_offset,
-            last_data_segment_offset,
-        )?;
-        let rel_entry = crate::segment::data::ReadIndexEntry {
-            timestamp: entry.timestamp,
-            block_offset: entry.block_offset - seg.file_offset,
-            in_block_offset: entry.in_block_offset,
-        };
-        seg.read_at_index_with_hot_cache_after_probe(
-            cache_scope_id,
-            &rel_entry,
+        self.reader().read_at_index_with_hot_cache_for_scan(
+            entry,
+            key,
             cache,
             hot_block,
             scratch,
+            last_data_segment_offset,
         )
     }
 
     /// Find the segment and read the record with HotBlockCache support.
     pub fn read_at_index_with_hot_cache(
-        &mut self,
+        &self,
         entry: &crate::segment::data::ReadIndexEntry,
         cache: Option<&BlockCache>,
         hot_block: &mut HotBlockCache,
     ) -> Result<(i64, Vec<u8>)> {
-        let cache_scope_id = self.cache_scope_id;
-        let seg = self.find_or_open_segment(entry.block_offset)?;
-        let seg_file_offset = seg.file_offset;
-        let rel_entry = crate::segment::data::ReadIndexEntry {
-            timestamp: entry.timestamp,
-            block_offset: entry.block_offset - seg_file_offset,
-            in_block_offset: entry.in_block_offset,
-        };
-        seg.read_at_index_with_hot_cache(cache_scope_id, &rel_entry, cache, hot_block)
+        self.reader()
+            .read_at_index_with_hot_cache(entry, cache, hot_block)
     }
 
-    /// Read a record after the caller already probed this entry's hot cache.
-    /// The global block cache lookup is retained.
-    ///
-    /// A lock-scoped batch scratch hit is resolved before segment lookup and
-    /// block-header parsing. The absolute-offset key is equivalent to the
-    /// per-segment key because both use the same floor-division by segment size.
     pub(crate) fn read_at_index_with_hot_cache_after_probe(
-        &mut self,
+        &self,
         entry: &crate::segment::data::ReadIndexEntry,
         cache: Option<&BlockCache>,
         hot_block: &mut HotBlockCache,
         scratch: Option<&mut ScanBlockCache>,
     ) -> Result<(i64, Vec<u8>)> {
-        let key = self.cache_key_for_absolute_offset(entry.block_offset);
-        let mut last_data_segment_offset = None;
-        self.read_at_index_with_hot_cache_for_scan(
-            entry,
-            &key,
-            cache,
-            hot_block,
-            scratch,
-            &mut last_data_segment_offset,
-        )
+        self.reader()
+            .read_at_index_with_hot_cache_after_probe(entry, cache, hot_block, scratch)
     }
 
     /// Find the segment and read only the record data_len (lightweight).
     pub fn read_record_data_len(
-        &mut self,
+        &self,
         entry: &crate::segment::data::ReadIndexEntry,
         cache: Option<&BlockCache>,
     ) -> Result<u32> {
-        let cache_scope_id = self.cache_scope_id;
-        let seg = self.find_or_open_segment(entry.block_offset)?;
-        let seg_file_offset = seg.file_offset;
-        let rel_entry = crate::segment::data::ReadIndexEntry {
-            timestamp: entry.timestamp,
-            block_offset: entry.block_offset - seg_file_offset,
-            in_block_offset: entry.in_block_offset,
-        };
-        seg.read_record_data_len(cache_scope_id, &rel_entry, cache)
+        self.reader().read_record_data_len(entry, cache)
     }
 
-    /// Read record data_len after the caller already probed its hot cache,
-    /// reusing the segment key computed for that probe and the lazy iterator's
-    /// last resolved data segment offset.
     pub(crate) fn read_record_data_len_with_hot_cache_for_lazy_iter(
-        &mut self,
+        &self,
         entry: &crate::segment::data::ReadIndexEntry,
         segment_file_offset: u64,
         cache: Option<&BlockCache>,
         hot_block: &mut HotBlockCache,
         last_data_segment_offset: &mut Option<u64>,
     ) -> Result<u32> {
-        let cache_scope_id = self.cache_scope_id;
-        let seg = self.resolve_read_segment(
-            entry.block_offset,
-            segment_file_offset,
-            last_data_segment_offset,
-        )?;
-        let rel_entry = crate::segment::data::ReadIndexEntry {
-            timestamp: entry.timestamp,
-            block_offset: entry.block_offset - seg.file_offset,
-            in_block_offset: entry.in_block_offset,
-        };
-        seg.read_record_data_len_with_hot_cache_after_probe(
-            cache_scope_id,
-            &rel_entry,
-            cache,
-            hot_block,
-            None,
-        )
+        self.reader()
+            .read_record_data_len_with_hot_cache_for_lazy_iter(
+                entry,
+                segment_file_offset,
+                cache,
+                hot_block,
+                last_data_segment_offset,
+            )
     }
 
-    /// Read record data_len after the caller already probed its hot cache,
-    /// reusing the segment key computed for that probe. Uses the same batch
-    /// segment resolution and refresh behavior as the record projection.
     pub(crate) fn read_record_data_len_with_hot_cache_for_scan(
-        &mut self,
+        &self,
         entry: &crate::segment::data::ReadIndexEntry,
         key: &CacheKey,
         cache: Option<&BlockCache>,
@@ -917,143 +1950,105 @@ impl DataSegmentSet {
         scratch: Option<&mut ScanBlockCache>,
         last_data_segment_offset: &mut Option<u64>,
     ) -> Result<u32> {
-        if let Some(scratch) = scratch.as_deref() {
-            if let Some(block_data) = scratch.hit(key) {
-                return crate::segment::data::record_data_len_at(
-                    block_data,
-                    entry.in_block_offset,
-                    entry.timestamp,
-                );
-            }
-        }
-        let cache_scope_id = self.cache_scope_id;
-        let seg = self.resolve_read_segment(
-            entry.block_offset,
-            key.segment_file_offset,
-            last_data_segment_offset,
-        )?;
-        let rel_entry = crate::segment::data::ReadIndexEntry {
-            timestamp: entry.timestamp,
-            block_offset: entry.block_offset - seg.file_offset,
-            in_block_offset: entry.in_block_offset,
-        };
-        seg.read_record_data_len_with_hot_cache_after_probe(
-            cache_scope_id,
-            &rel_entry,
+        self.reader().read_record_data_len_with_hot_cache_for_scan(
+            entry,
+            key,
             cache,
             hot_block,
             scratch,
+            last_data_segment_offset,
         )
     }
 
     /// Find the segment and read record data_len with HotBlockCache support.
     pub fn read_record_data_len_with_hot_cache(
-        &mut self,
+        &self,
         entry: &crate::segment::data::ReadIndexEntry,
         cache: Option<&BlockCache>,
         hot_block: &mut HotBlockCache,
     ) -> Result<u32> {
-        let cache_scope_id = self.cache_scope_id;
-        let seg = self.find_or_open_segment(entry.block_offset)?;
-        let seg_file_offset = seg.file_offset;
-        let rel_entry = crate::segment::data::ReadIndexEntry {
-            timestamp: entry.timestamp,
-            block_offset: entry.block_offset - seg_file_offset,
-            in_block_offset: entry.in_block_offset,
-        };
-        seg.read_record_data_len_with_hot_cache(cache_scope_id, &rel_entry, cache, hot_block)
+        self.reader()
+            .read_record_data_len_with_hot_cache(entry, cache, hot_block)
     }
 
-    /// Read record data_len after the caller already probed this entry's hot
-    /// cache. The global block cache lookup is retained.
     pub(crate) fn read_record_data_len_with_hot_cache_after_probe(
-        &mut self,
+        &self,
         entry: &crate::segment::data::ReadIndexEntry,
         cache: Option<&BlockCache>,
         hot_block: &mut HotBlockCache,
         scratch: Option<&mut ScanBlockCache>,
     ) -> Result<u32> {
-        let key = self.cache_key_for_absolute_offset(entry.block_offset);
-        let mut last_data_segment_offset = None;
-        self.read_record_data_len_with_hot_cache_for_scan(
-            entry,
-            &key,
-            cache,
-            hot_block,
-            scratch,
-            &mut last_data_segment_offset,
-        )
-    }
-
-    fn find_or_open_segment(&mut self, absolute_offset: u64) -> Result<&mut DS> {
-        let seg_start = self.segment_offset_for(absolute_offset);
-        let mut last_data_segment_offset = None;
-        self.resolve_read_segment(absolute_offset, seg_start, &mut last_data_segment_offset)
-    }
-
-    fn resolve_read_segment(
-        &mut self,
-        absolute_offset: u64,
-        segment_file_offset: u64,
-        last_data_segment_offset: &mut Option<u64>,
-    ) -> Result<&mut DS> {
-        #[cfg(test)]
-        test_hooks::record_find_or_open_segment();
-
-        let entry = match self.segments.entry(segment_file_offset) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(_) => {
-                return Err(crate::error::TmslError::NotFound(format!(
-                    "no segment contains offset {}",
-                    absolute_offset
-                )));
-            }
-        };
-        let reusable = *last_data_segment_offset == Some(segment_file_offset)
-            && matches!(&*entry, DataSegmentEntry::Open(seg) if seg.mmap.is_some());
-        if reusable {
-            return match entry {
-                DataSegmentEntry::Open(seg) => Ok(seg),
-                _ => unreachable!(),
-            };
-        }
-        let access_time = Instant::now();
-        let seg = Self::open_entry(
-            entry,
-            segment_file_offset,
-            self.segment_size,
-            &self.dirty_sink,
-            access_time,
-        )
-        .map_err(|_| {
-            crate::error::TmslError::NotFound(format!(
-                "no segment contains offset {}",
-                absolute_offset
-            ))
-        })?;
-        Self::touch_segment_access(seg, access_time);
-        if seg.mmap.is_some() {
-            *last_data_segment_offset = Some(segment_file_offset);
-        }
-        Ok(seg)
+        self.reader()
+            .read_record_data_len_with_hot_cache_after_probe(entry, cache, hot_block, scratch)
     }
 
     /// Delete data segments whose `max_timestamp` is strictly less than `threshold`.
     /// Must be called only when all data segments are closed (via idle_close_all).
     /// Returns stats for files removed.
     pub(crate) fn reclaim_expired_segments(&mut self, threshold: i64) -> Result<Vec<SegmentStats>> {
+        let candidates: Vec<(u64, DataSegmentMeta)> = {
+            let segments = self.segments.read().map_err(|_| {
+                TmslError::InvalidData("data segment directory lock poisoned".into())
+            })?;
+            segments
+                .iter()
+                .filter_map(|(key, entry)| match entry {
+                    DataSegmentEntry::Closed(meta)
+                        if meta.max_timestamp < threshold
+                            && meta.max_timestamp != TIMESTAMP_MAX_SENTINEL =>
+                    {
+                        Some((*key, meta.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
         let mut removed = Vec::new();
-        self.segments.retain(|_, entry| {
-            if let DataSegmentEntry::Closed(meta) = entry {
-                if meta.max_timestamp < threshold && meta.max_timestamp != TIMESTAMP_MAX_SENTINEL {
-                    removed.push(meta.stats());
-                    let _ = std::fs::remove_file(&meta.path);
-                    log::info!("[retention] deleted data segment: {:?}", meta.path);
-                    return false;
+        for (key, expected) in candidates {
+            // Detach the closed entry under the directory write lock before file
+            // I/O. Cold open also takes the write lock, so it either installs an
+            // open generation first (skipping reclaim) or sees the removed entry.
+            let removed_meta = {
+                let mut segments = self.segments.write().map_err(|_| {
+                    TmslError::InvalidData("data segment directory lock poisoned".into())
+                })?;
+                let still_same_closed = matches!(
+                    segments.get(&key),
+                    Some(DataSegmentEntry::Closed(meta))
+                        if meta.file_offset == expected.file_offset
+                            && meta.path == expected.path
+                );
+                if !still_same_closed {
+                    continue;
+                }
+                match segments.remove(&key) {
+                    Some(DataSegmentEntry::Closed(meta)) => meta,
+                    _ => continue,
+                }
+            };
+            match std::fs::remove_file(&removed_meta.path) {
+                Ok(()) => {
+                    removed.push(removed_meta.stats());
+                    log::info!("[retention] deleted data segment: {:?}", removed_meta.path);
+                }
+                Err(err) => {
+                    // A failed unlink must not deduct stats or lose the
+                    // directory entry.
+                    let restored_path = removed_meta.path.clone();
+                    let mut segments = self.segments.write().map_err(|_| {
+                        TmslError::InvalidData("data segment directory lock poisoned".into())
+                    })?;
+                    segments
+                        .entry(key)
+                        .or_insert(DataSegmentEntry::Closed(removed_meta));
+                    log::warn!(
+                        "[retention] failed to delete data segment {:?}: {} (kept directory entry)",
+                        restored_path,
+                        err
+                    );
                 }
             }
-            true
-        });
+        }
         Ok(removed)
     }
 }
@@ -1139,11 +2134,44 @@ mod tests {
         }
     }
 
+    struct ReleaseOnDrop(Option<std::sync::mpsc::Sender<()>>);
+
+    impl ReleaseOnDrop {
+        fn new(tx: std::sync::mpsc::Sender<()>) -> Self {
+            Self(Some(tx))
+        }
+
+        fn release(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("timslite_segment_set_{}", name));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn directory(set: &DataSegmentSet) -> RwLockReadGuard<'_, BTreeMap<u64, DataSegmentEntry>> {
+        set.segments
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn directory_mut(set: &mut DataSegmentSet) -> &mut BTreeMap<u64, DataSegmentEntry> {
+        Arc::get_mut(&mut set.segments)
+            .expect("test mutable directory access requires no detached reader handles")
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn create_closed_segment(set: &mut DataSegmentSet, file_offset: u64) -> std::path::PathBuf {
@@ -1158,12 +2186,13 @@ mod tests {
         )
         .unwrap();
         seg.idle_close(set.compress_level).unwrap();
-        set.segments.insert(
+        let file_size = set.initial_segment_size;
+        directory_mut(set).insert(
             file_offset,
             DataSegmentEntry::Closed(DataSegmentMeta {
                 path: path.clone(),
                 file_offset,
-                file_size: set.initial_segment_size,
+                file_size,
                 min_timestamp: TIMESTAMP_MIN_SENTINEL,
                 max_timestamp: TIMESTAMP_MAX_SENTINEL,
                 record_count: 0,
@@ -1272,7 +2301,7 @@ mod tests {
         assert_eq!(stats.len(), 1);
         assert_eq!(stats[0].file_offset, 0);
         assert!(stats[0].record_count > 0);
-        assert!(set.segments.contains_key(&256));
+        assert!(directory(&set).contains_key(&256));
     }
 
     #[test]
@@ -1301,10 +2330,10 @@ mod tests {
         set.lazy_open(0).unwrap();
 
         assert_eq!(
-            set.segments
+            directory(&set)
                 .values()
                 .filter_map(|entry| match entry {
-                    DataSegmentEntry::Open(seg) => Some(seg.file_offset),
+                    DataSegmentEntry::Open(seg) => Some(seg.read().unwrap().file_offset),
                     DataSegmentEntry::Closed(_) => None,
                 })
                 .collect::<Vec<_>>(),
@@ -1453,8 +2482,8 @@ mod tests {
         let r_new = set.append(500, &data2);
         if r_new.is_ok() {
             assert!(set.total_len() >= 1);
-            let last = set.segments.last_key_value().unwrap().0;
-            assert!(*last >= last_seg);
+            let last = *directory(&set).last_key_value().unwrap().0;
+            assert!(last >= last_seg);
         }
     }
 
@@ -1584,7 +2613,7 @@ mod tests {
         set.overwrite_in_last_block(0, 0, 100, b"modified").unwrap();
 
         let seg = set.lazy_open(0).unwrap();
-        assert!(seg.pending_block_offset.is_some());
+        assert!(seg.read().unwrap().pending_block_offset.is_some());
     }
 
     #[test]
@@ -1607,7 +2636,7 @@ mod tests {
         assert_eq!(old_data_len, 5);
 
         let seg = set.lazy_open(0).unwrap();
-        assert!(seg.pending_block_offset.is_some());
+        assert!(seg.read().unwrap().pending_block_offset.is_some());
     }
 
     fn incompressible_bytes(len: usize) -> Vec<u8> {
@@ -1736,30 +2765,35 @@ mod tests {
     }
 
     fn is_open(set: &DataSegmentSet, offset: u64) -> bool {
-        matches!(set.segments.get(&offset), Some(DataSegmentEntry::Open(_)))
+        matches!(directory(set).get(&offset), Some(DataSegmentEntry::Open(_)))
     }
 
     fn is_open_dirty(set: &DataSegmentSet, offset: u64) -> bool {
         matches!(
-            set.segments.get(&offset),
-            Some(DataSegmentEntry::Open(seg)) if !seg.is_flushed
+            directory(set).get(&offset),
+            Some(DataSegmentEntry::Open(seg)) if !seg.read().unwrap().is_flushed
         )
     }
 
     fn is_closed(set: &DataSegmentSet, offset: u64) -> bool {
-        matches!(set.segments.get(&offset), Some(DataSegmentEntry::Closed(_)))
+        matches!(
+            directory(set).get(&offset),
+            Some(DataSegmentEntry::Closed(_))
+        )
     }
 
     fn open_segment_access_time(set: &DataSegmentSet, offset: u64) -> Option<Instant> {
-        match set.segments.get(&offset) {
-            Some(DataSegmentEntry::Open(seg)) => Some(seg.last_access_at),
+        match directory(set).get(&offset) {
+            Some(DataSegmentEntry::Open(seg)) => Some(seg.read().unwrap().last_access_at),
             _ => None,
         }
     }
 
     fn set_open_segment_access_time(set: &mut DataSegmentSet, offset: u64, at: Instant) {
-        match set.segments.get_mut(&offset) {
-            Some(DataSegmentEntry::Open(seg)) => seg.last_access_at = at,
+        match directory_mut(set).get_mut(&offset) {
+            Some(DataSegmentEntry::Open(seg)) => {
+                Arc::get_mut(seg).unwrap().force_access_time_for_test(at);
+            }
             _ => panic!("segment at offset {offset} is not open"),
         }
     }
@@ -1886,8 +2920,9 @@ mod tests {
                     SegmentFlushTarget::Data { file_offset } if file_offset == seg_offset
                 )));
         }
-        match set.segments.get(&seg_offset) {
+        match directory(&set).get(&seg_offset) {
             Some(DataSegmentEntry::Open(seg)) => {
+                let seg = seg.read().unwrap();
                 assert_eq!(seg.pending_block_offset, Some(block_rel));
                 assert_eq!(seg.pending_record_count, 1);
             }
@@ -2058,8 +3093,8 @@ mod tests {
 
         assert!(is_open_dirty(&set, seg1));
         assert!(matches!(
-            set.segments.get(&seg1),
-            Some(DataSegmentEntry::Open(seg)) if seg.mmap.is_some()
+            directory(&set).get(&seg1),
+            Some(DataSegmentEntry::Open(seg)) if seg.read().unwrap().mmap.is_some()
         ));
         assert!(is_closed(&set, seg2));
 
@@ -2080,10 +3115,774 @@ mod tests {
         );
         assert!(is_open_dirty(&set, seg_offset));
         assert!(matches!(
-            set.segments.get(&seg_offset),
-            Some(DataSegmentEntry::Open(seg)) if seg.mmap.is_some()
+            directory(&set).get(&seg_offset),
+            Some(DataSegmentEntry::Open(seg)) if seg.read().unwrap().mmap.is_some()
         ));
         set.idle_close_all().unwrap();
         assert!(is_closed(&set, seg_offset));
+    }
+
+    #[test]
+    fn test_open_segment_access_refresh_does_not_need_write_guard() {
+        let mut set = new_test_set("open_access_refresh_shared_guard", 4096, 4096);
+        let (seg_offset, block_rel, in_block) = set.append(100, b"record").unwrap();
+        let idx = idx_for(seg_offset, block_rel, in_block);
+        let handle = match directory(&set).get(&seg_offset) {
+            Some(DataSegmentEntry::Open(handle)) => Arc::clone(handle),
+            _ => panic!("appended segment must be open"),
+        };
+        let held_guard = read_open_segment(&handle).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = set.read_at_index(&idx, None);
+            tx.send(result).expect("send resolve result");
+        });
+
+        // The refresh path for an already-open mapping must complete while the
+        // first reader still owns its shared guard.
+        let received = rx.recv_timeout(Duration::from_secs(5));
+        drop(held_guard);
+        worker.join().expect("resolve worker must not panic");
+        let result = received.expect(
+            "locating an already-open segment must complete before the earlier read guard is released",
+        );
+        assert_eq!(result.unwrap(), (100, b"record".to_vec()));
+    }
+
+    #[test]
+    fn test_pin_point_read_of_open_historical_segment_does_not_need_exclusive_directory() {
+        let (set, _seg1, _seg2, idx1, _idx2, first, _second) =
+            create_rollover_set("pin_open_history_shared_directory");
+        let set_ref = &set;
+        let idx_ref = &idx1;
+        let received = std::thread::scope(|scope| {
+            let directory_guard = directory(&set);
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let result = set_ref.pin_point_read(idx_ref).and_then(|pin| {
+                    let guard = pin.lock_segment()?;
+                    pin.read(&guard, None)
+                });
+                let _ = tx.send(result);
+            });
+            let received = rx.recv_timeout(Duration::from_secs(2));
+            drop(directory_guard);
+            received
+        });
+        let result = received.expect(
+            "pin_point_read of an already-open historical segment must not require an exclusive directory guard",
+        );
+        assert_eq!(result.unwrap(), (100, first));
+    }
+
+    #[test]
+    fn test_concurrent_cold_open_maps_segment_once() {
+        let mut set = new_test_set("cold_open_unique_mapping", 4096, 4096);
+        let (seg_offset, block_rel, in_block) = set.append(100, b"cold").unwrap();
+        let idx = idx_for(seg_offset, block_rel, in_block);
+        set.idle_close_all().unwrap();
+        assert!(is_closed(&set, seg_offset));
+
+        let (open_started_tx, open_started_rx) = std::sync::mpsc::channel();
+        let (release_open_tx, release_open_rx) = std::sync::mpsc::channel();
+        crate::segment::data::test_hooks::arm_open_at_hook(move || {
+            let _ = open_started_tx.send(());
+            let _ = release_open_rx.recv();
+        });
+
+        let set_ref = &set;
+        let idx_ref1 = &idx;
+        let idx_ref2 = &idx;
+        let (first, second, second_waited) = std::thread::scope(|scope| {
+            let mut release = ReleaseOnDrop::new(release_open_tx);
+            let (h1_tx, h1_rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let result = set_ref
+                    .pin_point_read(idx_ref1)
+                    .map(|pin| Arc::clone(&pin.handle));
+                let _ = h1_tx.send(result);
+            });
+            let started = open_started_rx.recv_timeout(Duration::from_secs(2));
+            assert!(started.is_ok(), "first cold open must enter file I/O");
+
+            let (h2_tx, h2_rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let result = set_ref
+                    .pin_point_read(idx_ref2)
+                    .map(|pin| Arc::clone(&pin.handle));
+                let _ = h2_tx.send(result);
+            });
+            let second_waited = matches!(
+                h2_rx.recv_timeout(Duration::from_millis(150)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
+            release.release();
+
+            let first = h1_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("first cold-open lookup must finish after release");
+            let second = h2_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("second cold-open lookup must finish after release");
+            (first, second, second_waited)
+        });
+        crate::segment::data::test_hooks::clear_open_at_hook();
+
+        let first = first.expect("first cold open");
+        let second = second.expect("second cold open");
+        assert!(
+            second_waited,
+            "second lookup must wait for the in-flight open instead of mapping twice"
+        );
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "both lookups must share one open segment handle"
+        );
+        assert!(matches!(
+            directory(&set).get(&seg_offset),
+            Some(DataSegmentEntry::Open(handle)) if Arc::ptr_eq(handle, &first)
+        ));
+        assert_eq!(set.open_len(), 1);
+    }
+
+    #[test]
+    fn test_open_read_segment_keeps_closed_generation_closed_and_sync_failure_preserves_mapping() {
+        let mut set = new_test_set("open_read_segment_generation", 4096, 4096);
+        let (seg_offset, block_rel, in_block) = set.append(100, b"generation").unwrap();
+        let idx = idx_for(seg_offset, block_rel, in_block);
+        let reader = set.reader();
+        let opened = reader.open_read_segment(idx.block_offset).unwrap();
+        assert!(opened.contains_offset(seg_offset));
+        assert!(opened.contains_offset(seg_offset + set.segment_size - 1));
+        assert!(!opened.contains_offset(seg_offset + set.segment_size));
+        if seg_offset > 0 {
+            assert!(!opened.contains_offset(seg_offset - 1));
+        } else {
+            assert!(!opened.contains_offset(u64::MAX));
+        }
+
+        // Open handles cover tail growth in the same immutable range.
+        let (tail_seg, block_rel, in_block) = set.append(200, b"tail-growth").unwrap();
+        assert_eq!(tail_seg, seg_offset);
+        let tail_entry = ReadIndexEntry {
+            timestamp: 200,
+            block_offset: seg_offset + block_rel,
+            in_block_offset: in_block,
+        };
+        assert!(opened.contains_offset(tail_entry.block_offset));
+        let tail_pin = opened.pin_read(&tail_entry).unwrap();
+        let guard = opened.lock_read().unwrap();
+        assert_eq!(
+            tail_pin.read(&guard, None).unwrap(),
+            (200, b"tail-growth".to_vec())
+        );
+        drop(guard);
+        let pin = opened.pin_read(&idx).unwrap();
+        let guard = opened.lock_read().unwrap();
+        assert_eq!(
+            pin.read(&guard, None).unwrap(),
+            (100, b"generation".to_vec())
+        );
+        drop(guard);
+
+        // A failed close sync keeps the published mapping and handle readable.
+        crate::segment::data::test_hooks::arm_idle_close_failure();
+        let err = set.idle_close_all().unwrap_err();
+        assert!(
+            matches!(err, TmslError::Io(_)),
+            "expected injected sync failure, got {err:?}"
+        );
+        assert!(is_open(&set, seg_offset));
+        let pin = opened.pin_read(&idx).unwrap();
+        let guard = opened.lock_read().unwrap();
+        assert_eq!(
+            pin.read(&guard, None).unwrap(),
+            (100, b"generation".to_vec())
+        );
+        drop(guard);
+
+        // Retrying close succeeds. The old handle never revives, while a fresh
+        // directory open produces a readable new generation.
+        set.idle_close_all().unwrap();
+        assert!(is_closed(&set, seg_offset));
+        let err = match opened.lock_read() {
+            Ok(_) => panic!("closed generation must reject reads"),
+            Err(err) => err,
+        };
+        assert!(matches!(err, TmslError::MmapError(_)), "got {err:?}");
+
+        let reopened = reader.open_read_segment(idx.block_offset).unwrap();
+        assert!(reopened.contains_offset(tail_entry.block_offset));
+        let tail_pin = reopened.pin_read(&tail_entry).unwrap();
+        let guard = reopened.lock_read().unwrap();
+        assert_eq!(
+            tail_pin.read(&guard, None).unwrap(),
+            (200, b"tail-growth".to_vec())
+        );
+        drop(guard);
+
+        let stale_err = match opened.lock_read() {
+            Ok(_) => panic!("old handle must stay closed after reopen"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(stale_err, TmslError::MmapError(_)),
+            "old handle must stay closed after reopen: {stale_err:?}"
+        );
+    }
+
+    #[test]
+    fn test_idle_closed_pinned_handle_does_not_remap_or_recreate_reclaimed_segment() {
+        let mut set = new_test_set("retired_pin_no_remap", 4096, 4096);
+        let (seg_offset, block_rel, in_block) = set.append(100, b"retired").unwrap();
+        let idx = idx_for(seg_offset, block_rel, in_block);
+        let pin = set.pin_point_read(&idx).unwrap();
+        let old_handle = Arc::clone(&pin.handle);
+        assert!(old_handle.read().unwrap().mmap.is_some());
+
+        set.idle_close_all().unwrap();
+        let path = set.base_dir.join(format!("{:020}", seg_offset));
+        let removed = set.reclaim_expired_segments(i64::MAX).unwrap();
+        assert_eq!(removed.len(), 1);
+        assert!(!path.exists());
+
+        let err = pin
+            .lock_segment()
+            .and_then(|seg| pin.read(&seg, None))
+            .unwrap_err();
+        assert!(matches!(err, TmslError::MmapError(_)), "got {err:?}");
+        assert!(old_handle.read().unwrap().mmap.is_none());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn test_try_lock_segment_returns_none_after_idle_close_unmaps_pin() {
+        let mut set = new_test_set("try_lock_segment_idle_closed", 4096, 4096);
+        let (seg_offset, block_rel, in_block) = set.append(100, b"pinned").unwrap();
+        let idx = idx_for(seg_offset, block_rel, in_block);
+        let pin = set.pin_point_read(&idx).unwrap();
+        assert!(pin.try_lock_segment().unwrap().is_some());
+
+        set.idle_close_all().unwrap();
+        assert!(pin.try_lock_segment().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_try_lock_segment_rejects_revoked_reader_even_while_open() {
+        let mut set = new_test_set("try_lock_segment_revoked", 4096, 4096);
+        let (seg_offset, block_rel, in_block) = set.append(100, b"revoked").unwrap();
+        let idx = idx_for(seg_offset, block_rel, in_block);
+        let pin = set.pin_point_read(&idx).unwrap();
+        assert!(is_open(&set, seg_offset));
+
+        set.revoke_reader();
+        let err = pin
+            .try_lock_segment()
+            .err()
+            .expect("revoked reader must reject pinned segment lock");
+        let reader_err = set
+            .reader()
+            .pin_point_read(&idx)
+            .err()
+            .expect("revoked reader pin must fail");
+        match (&err, &reader_err) {
+            (TmslError::InvalidData(err_msg), TmslError::InvalidData(reader_msg)) => {
+                assert_eq!(err_msg, reader_msg);
+            }
+            other => panic!("expected matching revoked reader errors: {other:?}"),
+        }
+        assert!(is_open(&set, seg_offset));
+    }
+
+    #[test]
+    fn test_idle_closed_retained_handle_cannot_remap() {
+        let mut set = new_test_set("retired_handle_no_remap", 4096, 4096);
+        let (seg_offset, block_rel, in_block) = set.append(100, b"retained").unwrap();
+        let idx = idx_for(seg_offset, block_rel, in_block);
+        let pin = set.pin_point_read(&idx).unwrap();
+        let old_handle = Arc::clone(&pin.handle);
+
+        set.idle_close_all().unwrap();
+        let mut old_seg = old_handle.write().unwrap();
+        assert!(old_seg.mmap.is_none());
+        let err = old_seg.ensure_open(6).unwrap_err();
+        assert!(matches!(err, TmslError::MmapError(_)), "got {err:?}");
+        assert!(old_seg.mmap.is_none());
+    }
+
+    #[test]
+    fn test_detached_reader_reads_closed_history_while_writer_advances_tail() {
+        let (mut set, seg1, seg2, idx1, _idx2, first, _second) =
+            create_rollover_set("detached_reader_history_writer_tail");
+        let stale = Instant::now() - Duration::from_secs(200);
+        set_open_segment_access_time(&mut set, seg1, stale);
+        set.idle_close_expired(Instant::now(), Duration::from_secs(120))
+            .unwrap();
+        assert!(is_closed(&set, seg1));
+        assert!(is_open(&set, seg2));
+
+        let reader = set.reader();
+        let (open_started_tx, open_started_rx) = std::sync::mpsc::channel();
+        let (release_open_tx, release_open_rx) = std::sync::mpsc::channel();
+        crate::segment::data::test_hooks::arm_open_at_hook(move || {
+            let _ = open_started_tx.send(());
+            let _ = release_open_rx.recv();
+        });
+
+        let reader_idx = idx1;
+        let (reader_tx, reader_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let mut release = ReleaseOnDrop::new(release_open_tx);
+            scope.spawn(move || {
+                let result = reader.pin_point_read(&reader_idx).and_then(|pin| {
+                    let guard = pin.lock_segment()?;
+                    pin.read(&guard, None)
+                });
+                let _ = reader_tx.send(result);
+            });
+
+            open_started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("reader cold open must enter file I/O");
+
+            let set_ref = &mut set;
+            let (writer_tx, writer_rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let result = set_ref.append(300, b"tail-while-reader-history");
+                let _ = writer_tx.send(result);
+            });
+            let writer_waited = matches!(
+                writer_rx.recv_timeout(Duration::from_millis(150)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
+            release.release();
+            assert!(
+                writer_waited,
+                "cold open must serialize same-directory tail lookup"
+            );
+
+            let reader_result = reader_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("reader must finish after releasing open hook");
+            let writer_result = writer_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("writer must finish after cold open releases directory");
+            match &writer_result {
+                Ok((seg, _, _)) if *seg >= seg2 => {}
+                other => panic!("tail writer must finish after cold open publishes: {other:?}"),
+            }
+            let (timestamp, data) = reader_result.expect("reader cold open result");
+            assert_eq!(timestamp, 100);
+            assert_eq!(data, first);
+        });
+        crate::segment::data::test_hooks::clear_open_at_hook();
+        assert!(is_open(&set, seg1));
+        assert!(is_open(&set, seg2));
+
+        // Holding a historical segment guard from a detached reader must not
+        // block writer progress on a different tail segment.
+        let held_pin = reader_for(&set).pin_point_read(&idx1).unwrap();
+        let held_guard = held_pin.lock_segment().unwrap();
+        let (tail_seg, _, _) = set.append(400, b"tail-while-history-guard").unwrap();
+        assert!(tail_seg >= seg2);
+        let (timestamp, data) = held_pin.read(&held_guard, None).unwrap();
+        assert_eq!(timestamp, 100);
+        assert_eq!(data, first);
+    }
+
+    fn reader_for(set: &DataSegmentSet) -> DataSegmentReader {
+        set.reader()
+    }
+
+    #[test]
+    fn test_revoked_reader_blocks_inflight_and_future_cold_open() {
+        let mut set = new_test_set("reader_revoke_blocks_cold_open", 4096, 4096);
+        let (seg_offset, block_rel, in_block) = set.append(100, b"revoked").unwrap();
+        let idx = idx_for(seg_offset, block_rel, in_block);
+        set.idle_close_all().unwrap();
+        assert!(is_closed(&set, seg_offset));
+
+        let reader = set.reader();
+        let reader_for_open = reader.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        crate::segment::data::test_hooks::arm_open_at_hook(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let retained = std::thread::scope(|scope| {
+            let mut release = ReleaseOnDrop::new(release_tx);
+            scope.spawn(move || {
+                let result = reader_for_open.open_read_segment(idx.block_offset);
+                let _ = result_tx.send(result);
+            });
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("cold open must enter file I/O");
+
+            let (revoked_tx, revoked_rx) = std::sync::mpsc::channel();
+            let set_ref = &set;
+            scope.spawn(move || {
+                set_ref.revoke_reader();
+                let _ = revoked_tx.send(());
+            });
+            let revoke_waited = matches!(
+                revoked_rx.recv_timeout(Duration::from_millis(150)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
+            release.release();
+
+            let opened = result_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("cold-open worker must finish after release")
+                .expect("in-flight cold open may install before revoke completes");
+            revoked_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("revoke contender must finish after cold open releases directory");
+            assert!(
+                revoke_waited,
+                "revoke must wait for the in-flight cold-open directory write"
+            );
+            opened
+        });
+        crate::segment::data::test_hooks::clear_open_at_hook();
+
+        let retained_err = match retained.lock_read() {
+            Ok(_) => panic!("retained handle must not read after completed revoke"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(retained_err, TmslError::InvalidData(ref message) if message.contains("revoked")),
+            "got {retained_err:?}"
+        );
+        let rejected = reader
+            .open_read_segment(idx.block_offset)
+            .err()
+            .expect("future cold open must fail after reader revoke");
+        assert!(
+            matches!(rejected, TmslError::InvalidData(ref message) if message.contains("revoked")),
+            "got {rejected:?}"
+        );
+        let path = set.base_dir.join(format!("{:020}", seg_offset));
+        assert!(
+            path.exists(),
+            "permanent reader revoke must not delete segment files"
+        );
+    }
+
+    #[test]
+    fn test_pinned_point_read_read_length_matches_record() {
+        let mut set = new_test_set("pinned_read_length", 4096, 4096);
+        let payload = b"length-payload";
+        let (seg_offset, block_rel, in_block) = set.append(100, payload).unwrap();
+        let idx = idx_for(seg_offset, block_rel, in_block);
+        let pin = set.pin_point_read(&idx).unwrap();
+        let guard = pin
+            .try_lock_segment()
+            .unwrap()
+            .expect("pinned segment must stay mapped");
+        assert_eq!(pin.read_length(&guard, None).unwrap(), payload.len() as u32);
+    }
+
+    #[test]
+    fn test_resolve_read_segment_distinguishes_stale_format_and_revoked_errors() {
+        let mut set = new_test_set("resolve_error_classification", 4096, 4096);
+        let (seg_offset, block_rel, in_block) = set.append(100, b"corrupt-me").unwrap();
+        let idx = idx_for(seg_offset, block_rel, in_block);
+        set.idle_close_all().unwrap();
+        let path = set.base_dir.join(format!("{:020}", seg_offset));
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.seek(SeekFrom::Start(0)).unwrap();
+            file.write_all(&[0, 0, 0, 0]).unwrap();
+        }
+
+        let format_err = set
+            .reader()
+            .pin_point_read(&idx)
+            .err()
+            .expect("corrupt segment magic must fail");
+        assert!(
+            matches!(format_err, TmslError::InvalidMagic),
+            "format error must not collapse to NotFound: {format_err:?}"
+        );
+
+        let missing_idx = ReadIndexEntry {
+            timestamp: 100,
+            block_offset: 4096,
+            in_block_offset: 0,
+        };
+        let stale_err = set
+            .reader()
+            .read_at_index(&missing_idx, None)
+            .expect_err("missing generation must fail");
+        assert!(
+            matches!(&stale_err, TmslError::NotFound(message) if message.contains("no segment at offset 4096")),
+            "stale lookup: {stale_err:?}"
+        );
+
+        set.revoke_reader();
+        let revoked_err = set
+            .reader()
+            .pin_point_read(&idx)
+            .err()
+            .expect("revoked reader must fail");
+        assert!(
+            matches!(&revoked_err, TmslError::InvalidData(message) if message.contains("revoked")),
+            "revoked lookup: {revoked_err:?}"
+        );
+    }
+
+    #[test]
+    fn test_reclaim_unlink_failure_keeps_closed_entry_and_stats() {
+        let mut set = new_test_set("reclaim_unlink_failure_keeps_entry", 4096, 4096);
+        let (seg_offset, _, _) = set.append(100, b"expired").unwrap();
+        set.idle_close_all().unwrap();
+        assert!(is_closed(&set, seg_offset));
+        let path = set.base_dir.join(format!("{:020}", seg_offset));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        let removed = set.reclaim_expired_segments(i64::MAX).unwrap();
+        assert!(
+            removed.is_empty(),
+            "failed unlink must not report reclaimed stats"
+        );
+        assert!(
+            is_closed(&set, seg_offset),
+            "failed unlink must keep the directory entry"
+        );
+        assert_eq!(set.closed_len(), 1);
+        match directory(&set).get(&seg_offset) {
+            Some(DataSegmentEntry::Closed(meta)) => {
+                assert_eq!(meta.file_offset, seg_offset);
+                assert_eq!(meta.max_timestamp, 100);
+                assert!(meta.record_count > 0);
+            }
+            _ => panic!("closed entry must remain"),
+        }
+        std::fs::remove_dir(&path).unwrap();
+    }
+
+    #[test]
+    fn test_reclaim_waits_for_inflight_cold_open_generation() {
+        let mut set = new_test_set("reclaim_waits_cold_open", 4096, 4096);
+        let (seg_offset, block_rel, in_block) = set.append(100, b"cold-open").unwrap();
+        let idx = idx_for(seg_offset, block_rel, in_block);
+        set.idle_close_all().unwrap();
+        let path = set.base_dir.join(format!("{:020}", seg_offset));
+        let reader = set.reader();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        crate::segment::data::test_hooks::arm_open_at_hook(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+
+        let (open_tx, open_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let mut release = ReleaseOnDrop::new(release_tx);
+            scope.spawn(move || {
+                let result = reader.open_read_segment(idx.block_offset);
+                let _ = open_tx.send(result);
+            });
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("cold open must enter file I/O");
+
+            let set_ref = &mut set;
+            let (reclaim_tx, reclaim_rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let result = set_ref.reclaim_expired_segments(i64::MAX);
+                let _ = reclaim_tx.send(result);
+            });
+            let waited = matches!(
+                reclaim_rx.recv_timeout(Duration::from_millis(150)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
+            release.release();
+            assert!(
+                waited,
+                "reclaim must wait for the serialized cold open to publish"
+            );
+
+            let opened = open_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("cold-open worker must finish after release")
+                .expect("cold open must install its generation");
+            let removed = reclaim_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("reclaim must finish after cold open publishes")
+                .expect("reclaim");
+            assert!(
+                removed.is_empty(),
+                "installed open generation must not be reclaimed"
+            );
+            assert!(path.exists());
+            let guard = opened.lock_read().unwrap();
+            let pin = opened.pin_read(&idx).unwrap();
+            assert_eq!(
+                pin.read(&guard, None).unwrap(),
+                (100, b"cold-open".to_vec())
+            );
+        });
+        crate::segment::data::test_hooks::clear_open_at_hook();
+        assert_eq!(set.total_len(), 1);
+    }
+
+    #[test]
+    fn test_pinned_hot_cache_projections_match_payload_and_length() {
+        use crate::segment::data::test_hooks as data_hooks;
+
+        let mut set = new_test_set("pinned_hot_projection", 4096, 4096);
+        let (seg_offset, idx) = append_sealed_block(&mut set);
+        let pin = set.pin_scan_read(&idx, Some(seg_offset)).unwrap();
+        let guard = pin
+            .try_lock_segment()
+            .unwrap()
+            .expect("pinned sealed segment must stay mapped");
+        let mut hot = HotBlockCache::new();
+        let mut scratch = ScanBlockCache::new();
+
+        data_hooks::reset_decompressions();
+        let (ts, data) = pin
+            .read_with_hot_cache_after_probe(&guard, None, &mut hot, Some(&mut scratch))
+            .unwrap();
+        assert_eq!(ts, 100);
+        assert_eq!(data, b"cached-record".to_vec());
+        assert_eq!(
+            data_hooks::decompressions(),
+            1,
+            "first projection decodes the compressed block into scan scratch"
+        );
+
+        let len = pin
+            .read_length_with_hot_cache_after_probe(&guard, None, &mut hot, Some(&mut scratch))
+            .unwrap();
+        assert_eq!(len, b"cached-record".len() as u32);
+        assert_eq!(
+            data_hooks::decompressions(),
+            1,
+            "length projection must reuse the eager scan scratch cache"
+        );
+    }
+
+    #[test]
+    fn test_pin_point_read_retries_when_resolved_handle_is_idle_closed() {
+        let mut set = new_test_set("pin_retry_idle_close", 4096, 4096);
+        let payload = b"retry-after-idle-close";
+        let (seg_offset, block_rel, in_block) = set.append(100, payload).unwrap();
+        let idx = idx_for(seg_offset, block_rel, in_block);
+        let reader = set.reader();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        crate::segment::test_hooks::arm_resolve_after_lookup_hook(move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        });
+
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let mut release = ReleaseOnDrop::new(release_tx);
+            scope.spawn(move || {
+                let result = reader.pin_point_read(&idx).and_then(|pin| {
+                    let guard = pin.lock_segment()?;
+                    pin.read(&guard, None)
+                });
+                let _ = result_tx.send(result);
+            });
+            started_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("segment resolve must reach the lookup pause");
+            set.idle_close_all().unwrap();
+            release.release();
+
+            let result = result_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("pin worker must finish after idle-close")
+                .expect("pin must retry a resolved handle that lost its mapping");
+            assert_eq!(result, (100, payload.to_vec()));
+        });
+        crate::segment::test_hooks::clear_resolve_after_lookup_hook();
+    }
+
+    #[test]
+    fn test_pin_scan_read_activity_policy_same_switch_reopen() {
+        let (mut set, seg1, seg2, idx1, idx2, first, second) =
+            create_rollover_set("pin_scan_activity_policy");
+
+        let stale = Instant::now() - Duration::from_secs(200);
+        set_open_segment_access_time(&mut set, seg1, stale);
+        let reader = set.reader();
+        let pin = reader.pin_scan_read(&idx1, Some(seg1)).unwrap();
+        assert_eq!(pin.segment_file_offset(), seg1);
+        let guard = pin.lock_segment().unwrap();
+        assert_eq!(pin.read(&guard, None).unwrap(), (100, first.clone()));
+        drop(guard);
+        assert_eq!(
+            open_segment_access_time(&set, seg1),
+            Some(stale),
+            "same already-open data segment must not refresh activity"
+        );
+        drop(pin);
+        drop(reader);
+
+        let stale2 = Instant::now() - Duration::from_secs(150);
+        set_open_segment_access_time(&mut set, seg2, stale2);
+        let before_switch = Instant::now();
+        let reader = set.reader();
+        let pin = reader.pin_scan_read(&idx2, Some(seg1)).unwrap();
+        assert_eq!(pin.segment_file_offset(), seg2);
+        let switched = open_segment_access_time(&set, seg2).unwrap();
+        assert!(
+            switched >= before_switch && switched > stale2,
+            "crossing to another segment must refresh its activity"
+        );
+        assert_eq!(
+            open_segment_access_time(&set, seg1),
+            Some(stale),
+            "crossing must not refresh the previous segment"
+        );
+        let guard = pin.try_lock_segment().unwrap().unwrap();
+        assert_eq!(pin.read(&guard, None).unwrap(), (200, second.clone()));
+        drop(guard);
+        drop(pin);
+        drop(reader);
+
+        set.idle_close_all().unwrap();
+        let before_reopen = Instant::now();
+        let reader = set.reader();
+        let pin = reader.pin_scan_read(&idx2, Some(seg2)).unwrap();
+        assert_eq!(pin.segment_file_offset(), seg2);
+        assert!(
+            open_segment_access_time(&set, seg2).unwrap() >= before_reopen,
+            "reopening an idle-closed segment must refresh activity"
+        );
+        drop(pin);
+        drop(reader);
+    }
+
+    #[test]
+    fn test_pin_point_read_preserves_missing_file_io_error() {
+        let mut set = new_test_set("pin_missing_file_io", 4096, 4096);
+        let (seg_offset, block_rel, in_block) = set.append(100, b"io-error").unwrap();
+        let idx = idx_for(seg_offset, block_rel, in_block);
+        set.idle_close_all().unwrap();
+        let path = set.base_dir.join(format!("{:020}", seg_offset));
+        std::fs::remove_file(&path).unwrap();
+
+        let err = set
+            .reader()
+            .pin_point_read(&idx)
+            .err()
+            .expect("missing segment file must fail");
+        assert!(
+            matches!(err, TmslError::Io(_)),
+            "real I/O error must propagate instead of retrying or becoming NotFound: {err:?}"
+        );
     }
 }
