@@ -52,3 +52,8 @@
 
 - [x] Inspect the settled diff and confirm docs match behavior. `cargo fmt -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked -- --test-threads=1`, and `git diff --check` all passed; 1,295 passed, 0 failed, 2 ignored.
 - [x] Review the settled pass for persistence, lock ordering, hot reads, and any uncovered foreground bypass. The final gate found no blocker.
+
+### Follow-up: single atomic access clock per segment
+
+- [x] Use the dataset's shared lazy monotonic baseline for data and index access clocks. Remove the data-segment mirror and the index-segment clock mutex; use relaxed stores without monotonic enforcement.
+- [x] Verify foreground acquisition, same-segment reuse, pure cache hits, and maintenance behavior. Idle-close still rechecks under the segment write lock. Formatting, Clippy and diff checks passed; serial Rust suite: 1,438 passed, 0 failed, 2 ignored.

@@ -5,12 +5,11 @@
 pub mod data;
 
 use std::collections::BTreeMap;
-use std::ops::Deref;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use crate::bg::SegmentDirtySink;
@@ -110,41 +109,17 @@ pub(crate) struct DataSegmentMeta {
     pub invalid_record_count: u64,
 }
 
-struct SegmentAccessClock {
-    current: Instant,
-    mirror_seen: Instant,
-}
-
-/// Open data segment handle: the mmap/state lock plus an independently
-/// synchronized access clock so already-open reads can refresh activity under
-/// a shared segment guard.
+/// Open data segment handle: the mmap/state lock. The access clock lives in
+/// `DataSegment` so shared eager reads observe and refresh it without a
+/// separate mutex.
 pub(crate) struct OpenDataSegmentState {
     segment: RwLock<DataSegment>,
-    access: Mutex<SegmentAccessClock>,
-}
-
-pub(crate) struct SegmentReadGuard<'a> {
-    guard: RwLockReadGuard<'a, DataSegment>,
-    pub(crate) last_access_at: Instant,
-}
-
-impl Deref for SegmentReadGuard<'_> {
-    type Target = DataSegment;
-
-    fn deref(&self) -> &DataSegment {
-        &self.guard
-    }
 }
 
 impl OpenDataSegmentState {
     fn new(segment: DataSegment) -> Self {
-        let last_access_at = segment.last_access_at;
         Self {
             segment: RwLock::new(segment),
-            access: Mutex::new(SegmentAccessClock {
-                current: last_access_at,
-                mirror_seen: last_access_at,
-            }),
         }
     }
 
@@ -152,34 +127,8 @@ impl OpenDataSegmentState {
         TmslError::InvalidData("data segment lock poisoned".into())
     }
 
-    fn access_clock(&self) -> std::sync::MutexGuard<'_, SegmentAccessClock> {
-        self.access
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn access_time_for(&self, seg: &DataSegment) -> Instant {
-        let mut state = self.access_clock();
-        if seg.last_access_at != state.mirror_seen {
-            state.current = seg.last_access_at;
-            state.mirror_seen = seg.last_access_at;
-        }
-        state.current
-    }
-
-    fn refresh_access_time(&self, seg: &DataSegment, at: Instant) {
-        let mut state = self.access_clock();
-        state.current = at;
-        state.mirror_seen = seg.last_access_at;
-    }
-
-    pub(crate) fn read(&self) -> Result<SegmentReadGuard<'_>> {
-        let guard = self.segment.read().map_err(|_| Self::lock_poisoned())?;
-        let last_access_at = self.access_time_for(&guard);
-        Ok(SegmentReadGuard {
-            guard,
-            last_access_at,
-        })
+    pub(crate) fn read(&self) -> Result<RwLockReadGuard<'_, DataSegment>> {
+        self.segment.read().map_err(|_| Self::lock_poisoned())
     }
 
     pub(crate) fn write(&self) -> Result<RwLockWriteGuard<'_, DataSegment>> {
@@ -188,42 +137,9 @@ impl OpenDataSegmentState {
 
     #[cfg(test)]
     fn segment_mut_for_test(&mut self) -> &mut DataSegment {
-        let current = self
-            .access
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .current;
-        {
-            let seg = self
-                .segment
-                .get_mut()
-                .expect("test mutable segment access requires exclusive segment lock");
-            seg.last_access_at = current;
-        }
-        self.access
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .mirror_seen = current;
         self.segment
             .get_mut()
             .expect("test mutable segment access requires exclusive segment lock")
-    }
-
-    #[cfg(test)]
-    fn force_access_time_for_test(&mut self, at: Instant) {
-        {
-            let seg = self
-                .segment
-                .get_mut()
-                .expect("test mutable segment access requires exclusive segment lock");
-            seg.last_access_at = at;
-        }
-        let clock = self
-            .access
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        clock.current = at;
-        clock.mirror_seen = at;
     }
 }
 
@@ -234,7 +150,7 @@ pub(crate) enum DataSegmentEntry {
     Closed(DataSegmentMeta),
 }
 
-fn read_open_segment(handle: &OpenDataSegmentState) -> Result<SegmentReadGuard<'_>> {
+fn read_open_segment(handle: &OpenDataSegmentState) -> Result<RwLockReadGuard<'_, DataSegment>> {
     handle.read()
 }
 
@@ -254,7 +170,7 @@ pub(crate) struct PinnedPointRead {
 
 impl PinnedPointRead {
     #[cfg(test)]
-    pub(crate) fn lock_segment(&self) -> Result<SegmentReadGuard<'_>> {
+    pub(crate) fn lock_segment(&self) -> Result<RwLockReadGuard<'_, DataSegment>> {
         read_open_segment(&self.handle)
     }
 
@@ -263,7 +179,7 @@ impl PinnedPointRead {
     /// guard; a mapping closed after pin returns `None` so callers can release
     /// the index guard and resolve again.
     #[cfg(test)]
-    pub(crate) fn try_lock_segment(&self) -> Result<Option<SegmentReadGuard<'_>>> {
+    pub(crate) fn try_lock_segment(&self) -> Result<Option<RwLockReadGuard<'_, DataSegment>>> {
         let guard = read_open_segment(&self.handle)?;
         if self.runtime.is_revoked() {
             return Err(DataSegmentReader::revoked_error());
@@ -511,7 +427,7 @@ impl OpenDataSegmentReader {
     }
 
     pub(crate) fn refresh_access(&self, segment: &DataSegment) {
-        DataSegmentSet::touch_segment_access(&self.handle, segment, Instant::now());
+        DataSegmentSet::touch_segment_access(segment);
     }
 
     fn relative_entry(
@@ -1060,7 +976,6 @@ impl DataSegmentReader {
             }
         }
 
-        let access_time = Instant::now();
         let handle =
             self.lookup_handle_by_offset(segment_file_offset)
                 .map_err(|err| match err {
@@ -1079,7 +994,7 @@ impl DataSegmentReader {
                 *last_data_segment_offset = None;
                 return Ok(None);
             }
-            DataSegmentSet::touch_segment_access(&handle, &seg, access_time);
+            DataSegmentSet::touch_segment_access(&seg);
         }
         *last_data_segment_offset = Some(segment_file_offset);
         Ok(Some(handle))
@@ -1334,7 +1249,7 @@ impl DataSegmentSet {
         let mut keys: Vec<u64> = Vec::new();
         for (key, handle) in candidates {
             let seg = read_open_segment(&handle)?;
-            if now.saturating_duration_since(handle.access_time_for(&seg)) >= timeout {
+            if now.saturating_duration_since(seg.last_access_at()) >= timeout {
                 keys.push(key);
             }
         }
@@ -1358,8 +1273,8 @@ impl DataSegmentSet {
         now: Instant,
         timeout: Duration,
     ) -> Result<()> {
-        self.close_entry_if(key, |handle, seg| {
-            now.saturating_duration_since(handle.access_time_for(seg)) >= timeout
+        self.close_entry_if(key, |_handle, seg| {
+            now.saturating_duration_since(seg.last_access_at()) >= timeout
         })?;
         Ok(())
     }
@@ -1406,7 +1321,6 @@ impl DataSegmentSet {
 
     /// Lazy open a segment by its file_offset.
     pub fn lazy_open(&mut self, file_offset: u64) -> Result<OpenDataSegment> {
-        let access_time = Instant::now();
         let handle = self
             .reader()
             .open_or_get_handle_by_offset(file_offset)
@@ -1418,17 +1332,15 @@ impl DataSegmentSet {
             })?;
         {
             let seg = read_open_segment(&handle)?;
-            Self::touch_segment_access(&handle, &seg, access_time);
+            if seg.mmap.is_some() {
+                Self::touch_segment_access(&seg);
+            }
         }
         Ok(handle)
     }
 
-    fn touch_segment_access(
-        handle: &OpenDataSegmentState,
-        seg: &DataSegment,
-        access_time: Instant,
-    ) {
-        handle.refresh_access_time(seg, access_time);
+    fn touch_segment_access(seg: &DataSegment) {
+        seg.touch_access();
         #[cfg(test)]
         test_hooks::record_access_refresh();
     }
@@ -1507,14 +1419,15 @@ impl DataSegmentSet {
     ) -> Result<(u64, u64, u16)> {
         // Extract config values
         let compress_level = self.compress_level;
-        let access_time = Instant::now();
-
         // Resolve the write target. The common append reuses the latest
         // occupied segment through a single registry lookup; only a tail that
         // cannot take the write falls through to segment creation.
-        let seg_handle = match self.try_reuse_latest_segment(access_time)? {
-            Some(seg) => seg,
-            None => self.create_append_segment(self.next_offset, access_time, &mut archive_sink)?,
+        let (seg_handle, reused) = match self.try_reuse_latest_segment()? {
+            Some(seg) => (seg, true),
+            None => (
+                self.create_append_segment(self.next_offset, &mut archive_sink)?,
+                false,
+            ),
         };
         let mut seg = write_open_segment(&seg_handle)?;
         if seg.mmap.is_none() {
@@ -1522,7 +1435,9 @@ impl DataSegmentSet {
                 "open data segment handle has no mapping".into(),
             ));
         }
-        Self::touch_segment_access(&seg_handle, &seg, access_time);
+        if reused {
+            Self::touch_segment_access(&seg);
+        }
 
         // Try append, expanding repeatedly until it fits or max_file_size is hit.
         let mut written_segment_offset = seg.file_offset;
@@ -1546,7 +1461,7 @@ impl DataSegmentSet {
                         self.segment_size,
                         compress_level,
                         self.compress_type,
-                        access_time,
+                        Instant::now(),
                     )?;
                     new_seg.set_dirty_sink(self.runtime.dirty_sink_snapshot());
                     let new_handle = Arc::new(OpenDataSegmentState::new(new_seg));
@@ -1591,10 +1506,7 @@ impl DataSegmentSet {
     /// The common append path acquires the registry entry exactly once and
     /// returns the still-open tail. `None` means the tail cannot take the write
     /// (empty registry, over capacity, or closing) and creation is required.
-    fn try_reuse_latest_segment(
-        &mut self,
-        _access_time: Instant,
-    ) -> Result<Option<OpenDataSegment>> {
+    fn try_reuse_latest_segment(&mut self) -> Result<Option<OpenDataSegment>> {
         let segment_size = self.segment_size;
 
         #[cfg(test)]
@@ -1628,7 +1540,6 @@ impl DataSegmentSet {
     fn create_append_segment(
         &mut self,
         current_offset: u64,
-        access_time: Instant,
         archive_sink: &mut Option<&mut dyn DataSegmentArchiveSink>,
     ) -> Result<OpenDataSegment> {
         let last = {
@@ -1654,7 +1565,7 @@ impl DataSegmentSet {
             self.segment_size,
             self.compress_level,
             self.compress_type,
-            access_time,
+            Instant::now(),
         )?;
         new_seg.set_dirty_sink(self.runtime.dirty_sink_snapshot());
         let handle = Arc::new(OpenDataSegmentState::new(new_seg));
@@ -1788,7 +1699,9 @@ impl DataSegmentSet {
         };
         if let Some(handle) = open_handle {
             let mut seg = write_open_segment(&handle)?;
-            Self::touch_segment_access(&handle, &seg, Instant::now());
+            if seg.mmap.is_some() {
+                Self::touch_segment_access(&seg);
+            }
             seg.increment_invalid_record_count()?;
             return Ok(false);
         }
@@ -1802,7 +1715,9 @@ impl DataSegmentSet {
                 let handle = Arc::clone(handle);
                 drop(segments);
                 let mut seg = write_open_segment(&handle)?;
-                Self::touch_segment_access(&handle, &seg, Instant::now());
+                if seg.mmap.is_some() {
+                    Self::touch_segment_access(&seg);
+                }
                 seg.increment_invalid_record_count()?;
                 return Ok(false);
             }
@@ -2784,18 +2699,34 @@ mod tests {
 
     fn open_segment_access_time(set: &DataSegmentSet, offset: u64) -> Option<Instant> {
         match directory(set).get(&offset) {
-            Some(DataSegmentEntry::Open(seg)) => Some(seg.read().unwrap().last_access_at),
+            Some(DataSegmentEntry::Open(seg)) => Some(seg.read().unwrap().last_access_at()),
             _ => None,
         }
     }
 
-    fn set_open_segment_access_time(set: &mut DataSegmentSet, offset: u64, at: Instant) {
-        match directory_mut(set).get_mut(&offset) {
+    fn set_open_segment_access_time(set: &DataSegmentSet, offset: u64, at: Instant) {
+        match directory(set).get(&offset) {
             Some(DataSegmentEntry::Open(seg)) => {
-                Arc::get_mut(seg).unwrap().force_access_time_for_test(at);
+                seg.read().unwrap().set_last_access_at_for_test(at);
             }
             _ => panic!("segment at offset {offset} is not open"),
         }
+    }
+
+    #[test]
+    fn test_append_initializes_new_segment_and_refreshes_warm_segment_once() {
+        let mut set = new_test_set("append_access_clock", 4096, 4096);
+        let start = Instant::now();
+        test_hooks::reset_access_refreshes();
+        let (offset, _, _) = set.append(100, b"new").unwrap();
+        assert!(open_segment_access_time(&set, offset).unwrap() >= start);
+        assert_eq!(test_hooks::access_refreshes(), 0);
+
+        set_open_segment_access_time(&set, offset, start - Duration::from_secs(1));
+        let (reused, _, _) = set.append(101, b"warm").unwrap();
+        assert_eq!(reused, offset);
+        assert!(open_segment_access_time(&set, offset).unwrap() >= start);
+        assert_eq!(test_hooks::access_refreshes(), 1);
     }
 
     fn create_rollover_set(
@@ -2849,7 +2780,7 @@ mod tests {
         assert_eq!(set.open_len(), 2);
 
         let stale = Instant::now() - Duration::from_secs(200);
-        set_open_segment_access_time(&mut set, seg1, stale);
+        set_open_segment_access_time(&set, seg1, stale);
         set.idle_close_expired(Instant::now(), timeout).unwrap();
 
         assert!(is_closed(&set, seg1));
@@ -2860,7 +2791,7 @@ mod tests {
         // Historical read reopens the cold segment; reading the already-open
         // hot segment refreshes its own access clock.
         let stale = Instant::now() - Duration::from_secs(200);
-        set_open_segment_access_time(&mut set, seg2, stale);
+        set_open_segment_access_time(&set, seg2, stale);
         let before_reads = Instant::now();
         assert_eq!(set.read_at_index(&idx1, None).unwrap().1, first);
         assert_eq!(set.read_at_index(&idx2, None).unwrap().1, second);
@@ -2930,7 +2861,7 @@ mod tests {
         }
 
         let stale = Instant::now() - Duration::from_secs(200);
-        set_open_segment_access_time(&mut set, seg_offset, stale);
+        set_open_segment_access_time(&set, seg_offset, stale);
         let old_len = set
             .append_to_last_record(seg_offset + block_rel, in_block, b"!")
             .unwrap();
@@ -2988,12 +2919,18 @@ mod tests {
         assert_eq!(data, b"cached-record".to_vec());
 
         let old_access = Instant::now() - Duration::from_secs(200);
-        set_open_segment_access_time(&mut set, seg_offset, old_access);
+        set_open_segment_access_time(&set, seg_offset, old_access);
+        test_hooks::reset_access_refreshes();
         let (ts, data) = set
             .read_at_index_with_hot_cache_after_probe(&idx, None, &mut hot, Some(&mut scratch))
             .unwrap();
         assert_eq!(ts, 100);
         assert_eq!(data, b"cached-record".to_vec());
+        assert_eq!(
+            test_hooks::access_refreshes(),
+            0,
+            "local scan cache hit must not refresh segment access"
+        );
         assert_eq!(
             open_segment_access_time(&set, seg_offset),
             Some(old_access),
@@ -3017,11 +2954,17 @@ mod tests {
         assert_eq!(cache.stats().entry_count, 1);
 
         let old_access = Instant::now() - Duration::from_secs(200);
-        set_open_segment_access_time(&mut set, seg_offset, old_access);
+        set_open_segment_access_time(&set, seg_offset, old_access);
+        test_hooks::reset_access_refreshes();
         let before_second = Instant::now();
         let (ts, data) = set.read_at_index(&idx, Some(&cache)).unwrap();
         assert_eq!(ts, 100);
         assert_eq!(data, b"cached-record".to_vec());
+        assert_eq!(
+            test_hooks::access_refreshes(),
+            1,
+            "global cache hit refreshes once for the usable segment read"
+        );
         let refreshed = open_segment_access_time(&set, seg_offset).unwrap();
         assert!(
             refreshed >= before_second && refreshed > old_access,
@@ -3050,13 +2993,19 @@ mod tests {
         set.idle_close_all().unwrap();
         set.read_at_index(&idx, None).unwrap();
         let tracked_access = Instant::now() - Duration::from_secs(100);
-        set_open_segment_access_time(&mut set, seg_offset, tracked_access);
+        set_open_segment_access_time(&set, seg_offset, tracked_access);
+        test_hooks::reset_access_refreshes();
 
         set.sync_all().unwrap();
         let _ = set.active_tail_stats();
         let _ = set.open_len();
         let _ = set.closed_len();
         let _ = set.archivable_stats(0, u64::MAX);
+        assert_eq!(
+            test_hooks::access_refreshes(),
+            0,
+            "maintenance must not refresh segment access"
+        );
         assert_eq!(
             open_segment_access_time(&set, seg_offset),
             Some(tracked_access),
@@ -3076,7 +3025,7 @@ mod tests {
             create_rollover_set("idle_close_sync_failure");
         let timeout = Duration::from_secs(120);
         let stale = Instant::now() - Duration::from_secs(200);
-        set_open_segment_access_time(&mut set, seg1, stale);
+        set_open_segment_access_time(&set, seg1, stale);
         set.increment_invalid_record_count(idx1.block_offset)
             .unwrap();
         assert!(open_segment_access_time(&set, seg1).unwrap() > stale);
@@ -3416,7 +3365,7 @@ mod tests {
         let (mut set, seg1, seg2, idx1, _idx2, first, _second) =
             create_rollover_set("detached_reader_history_writer_tail");
         let stale = Instant::now() - Duration::from_secs(200);
-        set_open_segment_access_time(&mut set, seg1, stale);
+        set_open_segment_access_time(&set, seg1, stale);
         set.idle_close_expired(Instant::now(), Duration::from_secs(120))
             .unwrap();
         assert!(is_closed(&set, seg1));
@@ -3816,13 +3765,19 @@ mod tests {
             create_rollover_set("pin_scan_activity_policy");
 
         let stale = Instant::now() - Duration::from_secs(200);
-        set_open_segment_access_time(&mut set, seg1, stale);
+        set_open_segment_access_time(&set, seg1, stale);
+        test_hooks::reset_access_refreshes();
         let reader = set.reader();
         let pin = reader.pin_scan_read(&idx1, Some(seg1)).unwrap();
         assert_eq!(pin.segment_file_offset(), seg1);
         let guard = pin.lock_segment().unwrap();
         assert_eq!(pin.read(&guard, None).unwrap(), (100, first.clone()));
         drop(guard);
+        assert_eq!(
+            test_hooks::access_refreshes(),
+            0,
+            "same already-open data segment must not touch access"
+        );
         assert_eq!(
             open_segment_access_time(&set, seg1),
             Some(stale),
@@ -3832,11 +3787,17 @@ mod tests {
         drop(reader);
 
         let stale2 = Instant::now() - Duration::from_secs(150);
-        set_open_segment_access_time(&mut set, seg2, stale2);
+        set_open_segment_access_time(&set, seg2, stale2);
+        test_hooks::reset_access_refreshes();
         let before_switch = Instant::now();
         let reader = set.reader();
         let pin = reader.pin_scan_read(&idx2, Some(seg1)).unwrap();
         assert_eq!(pin.segment_file_offset(), seg2);
+        assert_eq!(
+            test_hooks::access_refreshes(),
+            1,
+            "switching segment refreshes exactly once"
+        );
         let switched = open_segment_access_time(&set, seg2).unwrap();
         assert!(
             switched >= before_switch && switched > stale2,
@@ -3854,10 +3815,16 @@ mod tests {
         drop(reader);
 
         set.idle_close_all().unwrap();
+        test_hooks::reset_access_refreshes();
         let before_reopen = Instant::now();
         let reader = set.reader();
         let pin = reader.pin_scan_read(&idx2, Some(seg2)).unwrap();
         assert_eq!(pin.segment_file_offset(), seg2);
+        assert_eq!(
+            test_hooks::access_refreshes(),
+            1,
+            "reopening an idle-closed segment refreshes exactly once"
+        );
         assert!(
             open_segment_access_time(&set, seg2).unwrap() >= before_reopen,
             "reopening an idle-closed segment must refresh activity"

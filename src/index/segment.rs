@@ -17,6 +17,7 @@ use crate::header::{
     index_wrote_position_offset, write_index_wrote_position_at, write_index_wrote_position_to_mmap,
     IndexFileMetadata, FIXED_PREFIX_SIZE,
 };
+use crate::util::ActivityClock;
 use crate::CompiledIndexFilter;
 
 /// Deterministic decode instrumentation used by sparse-overwrite tests.
@@ -360,7 +361,7 @@ pub struct IndexSegment {
     pub header_size: u64,
     dirty_sink: Option<SegmentDirtySink>,
     /// Foreground mapping access time while this segment is open.
-    last_accessed_at: std::sync::Mutex<Instant>,
+    last_accessed_at: ActivityClock,
     /// Test hook to simulate a mapping failure after `set_len` succeeds.
     #[cfg(test)]
     fail_next_resize_remap: bool,
@@ -743,7 +744,7 @@ impl IndexSegment {
             max_file_size,
             header_size,
             dirty_sink: None,
-            last_accessed_at: std::sync::Mutex::new(Instant::now()),
+            last_accessed_at: ActivityClock::now(),
             #[cfg(test)]
             fail_next_resize_remap: false,
             #[cfg(test)]
@@ -802,7 +803,7 @@ impl IndexSegment {
             max_file_size,
             header_size,
             dirty_sink: None,
-            last_accessed_at: std::sync::Mutex::new(Instant::now()),
+            last_accessed_at: ActivityClock::now(),
             #[cfg(test)]
             fail_next_resize_remap: false,
             #[cfg(test)]
@@ -2266,22 +2267,16 @@ impl IndexSegment {
     // ─── Lifecycle ───────────────────────────────────────────────────────
 
     pub(crate) fn last_accessed_at(&self) -> Instant {
-        *self.access_clock()
-    }
-
-    fn access_clock(&self) -> std::sync::MutexGuard<'_, Instant> {
-        self.last_accessed_at
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.last_accessed_at.get()
     }
 
     pub(crate) fn touch(&self) {
-        *self.access_clock() = Instant::now();
+        self.last_accessed_at.touch();
     }
 
     #[cfg(test)]
     pub(crate) fn set_last_accessed_at(&mut self, accessed_at: Instant) {
-        *self.access_clock() = accessed_at;
+        self.last_accessed_at.set(accessed_at);
     }
 
     #[cfg(test)]

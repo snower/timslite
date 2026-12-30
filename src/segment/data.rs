@@ -27,7 +27,7 @@ use crate::header::{
     write_data_invalid_record_count_to_mmap, write_data_pending_and_core_state_to_mmap,
     DataFileMetadata, PENDING_NONE, TIMESTAMP_MAX_SENTINEL, TIMESTAMP_MIN_SENTINEL,
 };
-use crate::util::{read_i64_le, read_u32_le};
+use crate::util::{read_i64_le, read_u32_le, ActivityClock};
 
 #[cfg(test)]
 pub(crate) mod test_hooks {
@@ -150,10 +150,9 @@ pub struct DataSegment {
     pub max_timestamp: i64,
     pub created_at: i64,
     pub compress_type: u8,
-    /// Runtime access clock; only present while this segment is registered open.
-    /// The owning open-segment handle keeps the live clock; this field mirrors it
-    /// for existing accessors and is adopted on the next clock observation.
-    pub(crate) last_access_at: Instant,
+    /// Runtime access clock, owned by the segment so readers and idle-close
+    /// observe one relaxed atomic timestamp.
+    pub(crate) access_clock: ActivityClock,
     pub mmap: Option<MmapMut>,
     pub lifecycle: SegmentLifecycle,
     pub is_flushed: bool,
@@ -192,6 +191,19 @@ struct PreparedSingleRecord {
 // ─── Construction ────────────────────────────────────────────────────────────
 
 impl DataSegment {
+    pub(crate) fn last_access_at(&self) -> Instant {
+        self.access_clock.get()
+    }
+
+    pub(crate) fn touch_access(&self) {
+        self.access_clock.touch();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_access_at_for_test(&self, at: Instant) {
+        self.access_clock.set(at);
+    }
+
     /// Create a new segment file at `path`, memory-mapped and ready for writing.
     ///
     /// The actual file on disk is truncated to `initial_size` to save disk space.
@@ -280,7 +292,7 @@ impl DataSegment {
             max_timestamp: TIMESTAMP_MAX_SENTINEL,
             created_at: metadata.created_at,
             compress_type,
-            last_access_at,
+            access_clock: ActivityClock::new(last_access_at),
             mmap: Some(mmap),
             lifecycle: SegmentLifecycle::OpenReady,
             is_flushed: true,
@@ -345,7 +357,7 @@ impl DataSegment {
             max_timestamp: metadata.max_timestamp,
             created_at: metadata.created_at,
             compress_type: metadata.compress_type,
-            last_access_at,
+            access_clock: ActivityClock::new(last_access_at),
             mmap: Some(mmap),
             lifecycle: SegmentLifecycle::OpenReady,
             is_flushed: true,
@@ -465,9 +477,9 @@ impl DataSegment {
         self.lifecycle = SegmentLifecycle::OpenReady;
         self.is_flushed = true;
         self.queued_for_flush = false;
-        self.last_access_at = last_access_at;
 
         self.restore_pending_from_metadata(&metadata)?;
+        self.access_clock.set(last_access_at);
 
         Ok(())
     }

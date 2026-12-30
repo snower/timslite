@@ -6,8 +6,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bg::{DataSetFlushTarget, SegmentDirtySink, SegmentFlushQueue, SegmentFlushTarget};
@@ -37,6 +37,9 @@ use crate::queue::{
 use crate::segment::data::MAX_RECORD_DATA_SIZE;
 use crate::segment::ReadIndexEntry;
 use crate::segment::{DataSegmentArchiveSink, DataSegmentSet, OpenDataSegmentReader, SegmentStats};
+use crate::util::ActivityClock;
+#[cfg(test)]
+use crate::util::ACTIVITY_START;
 use crate::{CompiledIndexFilter, CompiledIndexStruct, IndexFilter};
 
 type QueueCondvarPair = Arc<QueueNotifier>;
@@ -424,16 +427,10 @@ struct DatasetSharedState {
     inner: Arc<DatasetSharedStateInner>,
 }
 
-static ACTIVITY_START: LazyLock<Instant> = LazyLock::new(Instant::now);
-
-fn activity_elapsed_nanos() -> u64 {
-    u64::try_from(ACTIVITY_START.elapsed().as_nanos()).unwrap_or(u64::MAX)
-}
-
 struct DatasetSharedStateInner {
     id: DataSetKey,
     closed: AtomicBool,
-    activity_offset_nanos: AtomicU64,
+    activity_clock: ActivityClock,
     retention_window: u64,
     timestamp_units_per_seconds: u64,
     committed_timestamp: CommittedTimestamp,
@@ -455,7 +452,7 @@ impl DatasetSharedState {
             inner: Arc::new(DatasetSharedStateInner {
                 id,
                 closed: AtomicBool::new(false),
-                activity_offset_nanos: AtomicU64::new(activity_elapsed_nanos()),
+                activity_clock: ActivityClock::now(),
                 retention_window,
                 timestamp_units_per_seconds,
                 committed_timestamp,
@@ -486,14 +483,11 @@ impl DatasetSharedState {
     }
 
     fn touch(&self) {
-        self.inner
-            .activity_offset_nanos
-            .store(activity_elapsed_nanos(), Ordering::Relaxed);
+        self.inner.activity_clock.touch();
     }
 
     fn last_used_at(&self) -> Instant {
-        let offset = self.inner.activity_offset_nanos.load(Ordering::Relaxed);
-        *ACTIVITY_START + Duration::from_nanos(offset)
+        self.inner.activity_clock.get()
     }
 
     fn retention_window(&self) -> u64 {
@@ -576,10 +570,7 @@ impl DatasetSharedState {
 
     #[cfg(test)]
     fn set_last_used_at_for_test(&self, at: Instant) {
-        let offset = at.checked_duration_since(*ACTIVITY_START).unwrap();
-        self.inner
-            .activity_offset_nanos
-            .store(u64::try_from(offset.as_nanos()).unwrap(), Ordering::Relaxed);
+        self.inner.activity_clock.set(at);
     }
 
     #[cfg(test)]
@@ -1888,7 +1879,7 @@ impl DataSet {
     pub(crate) fn set_data_segment_last_access_for_test(&self, at: Instant) {
         let inner = self.inner.lock().unwrap();
         for seg in inner.segments.open_segments() {
-            seg.write().unwrap().last_access_at = at;
+            seg.read().unwrap().set_last_access_at_for_test(at);
         }
     }
 
@@ -1899,7 +1890,7 @@ impl DataSet {
             .open_segments()
             .map(|seg| {
                 let seg = seg.read().unwrap();
-                (seg.file_offset, seg.last_access_at)
+                (seg.file_offset, seg.last_access_at())
             })
             .collect()
     }
@@ -5387,14 +5378,7 @@ mod tests {
         let before = Instant::now();
         let dataset = make_cache_dataset("activity_second_dataset");
         assert!((before..=Instant::now()).contains(&dataset.last_used_at()));
-        assert!(
-            dataset
-                .shared_state
-                .inner
-                .activity_offset_nanos
-                .load(Ordering::Relaxed)
-                > 0
-        );
+        assert!(dataset.shared_state.inner.activity_clock.get() > *ACTIVITY_START);
     }
 
     #[test]
@@ -10091,7 +10075,9 @@ mod tests {
         {
             let inner = ds.inner.lock().unwrap();
             for (data_seen, seg) in inner.segments.open_segments().enumerate() {
-                seg.write().unwrap().last_access_at = if data_seen == 0 { stale } else { fresh };
+                seg.read()
+                    .unwrap()
+                    .set_last_access_at_for_test(if data_seen == 0 { stale } else { fresh });
             }
             for (index_seen, seg) in inner.time_index.open_index_segments().enumerate() {
                 seg.write()
@@ -10146,7 +10132,7 @@ mod tests {
         {
             let inner = ds.inner.lock().unwrap();
             for seg in inner.segments.open_segments() {
-                seg.write().unwrap().last_access_at = stale;
+                seg.read().unwrap().set_last_access_at_for_test(stale);
             }
             for seg in inner.time_index.open_index_segments() {
                 seg.write().unwrap().set_last_accessed_at(stale);
@@ -10223,7 +10209,7 @@ mod tests {
             {
                 let inner = ds.inner.lock().unwrap();
                 for seg in inner.segments.open_segments() {
-                    seg.write().unwrap().last_access_at = stale;
+                    seg.read().unwrap().set_last_access_at_for_test(stale);
                 }
                 for seg in inner.time_index.open_index_segments() {
                     seg.write().unwrap().set_last_accessed_at(stale);
@@ -10300,7 +10286,7 @@ mod tests {
         {
             let inner = ds.inner.lock().unwrap();
             for seg in inner.segments.open_segments() {
-                seg.write().unwrap().last_access_at = stale;
+                seg.read().unwrap().set_last_access_at_for_test(stale);
             }
             for seg in inner.time_index.open_index_segments() {
                 seg.write().unwrap().set_last_accessed_at(stale);
