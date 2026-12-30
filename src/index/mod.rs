@@ -503,47 +503,6 @@ impl IndexSegmentReader {
         }))
     }
 
-    /// Re-read the expected entry while holding the segment read lock, using
-    /// the incoming cursor position as an O(1) slot hint.
-    ///
-    /// If the hinted segment and slot still hold `timestamp`, the slot is read
-    /// directly. A stale hint (wrong segment, out-of-range index, or a moved
-    /// timestamp) falls back to exact lookup without surfacing an error or
-    /// indexing out of bounds. The returned guard keeps the segment read lock
-    /// alive and reuses the resolved slot index for custom-region reads.
-    pub(crate) fn lock_checked_position(
-        &self,
-        position: &IndexEntryPosition,
-        timestamp: i64,
-    ) -> Result<Option<IndexEntryReadGuard<'_>>> {
-        let seg = self.read_mapped()?;
-        if position.segment_start_timestamp == seg.start_timestamp
-            && position.entry_index < seg.wrote_count
-            && seg.read_timestamp_at_index(position.entry_index) == Some(timestamp)
-        {
-            let entry = seg.read_entry_at_index(position.entry_index)?;
-            if entry.timestamp == timestamp {
-                return Ok(Some(IndexEntryReadGuard {
-                    segment: seg,
-                    entry,
-                    index_continuous: self.index_continuous,
-                    slot_index: Some(position.entry_index),
-                }));
-            }
-        }
-        let Some((entry_index, entry)) =
-            seg.find_entry_index_and_entry_cs(timestamp, self.index_continuous, None)
-        else {
-            return Ok(None);
-        };
-        Ok(Some(IndexEntryReadGuard {
-            segment: seg,
-            entry,
-            index_continuous: self.index_continuous,
-            slot_index: Some(entry_index),
-        }))
-    }
-
     /// Run `f` inside the checked entry guard. The index segment read lock is
     /// held for the callback scope; the callback may acquire a data segment
     /// read lock (index -> data) and must not re-enter the index directory.
@@ -1190,23 +1149,10 @@ impl<'a> IndexCursorSpec<'a> {
     }
 }
 
-/// One owned cursor result. The segment reader can be passed to the caller's
-/// data pin/revalidate path without holding any lock between steps.
+/// Selected index entry and position for advancing the cursor. No lock is held.
 pub(crate) struct IndexCursorEntry {
     pub(crate) position: IndexEntryPosition,
     pub(crate) entry: IndexEntry,
-}
-
-impl IndexCursorEntry {
-    /// Revalidate this cursor entry under the segment read lock.
-    ///
-    /// The cursor position is used as an O(1) slot hint; if the slot moved or
-    /// the position is stale, exact lookup resolves the expected timestamp.
-    pub(crate) fn lock_checked(&self) -> Result<Option<IndexEntryReadGuard<'_>>> {
-        self.position
-            .segment
-            .lock_checked_position(&self.position, self.entry.timestamp)
-    }
 }
 
 struct IndexCursorMatch {
@@ -11164,8 +11110,8 @@ mod tests {
     }
 
     #[test]
-    fn cursor_entry_lock_checked_uses_slot_hint_and_handles_stale_positions() {
-        let sub = fresh_subdir("cursor_entry_lock_checked_position");
+    fn checked_point_entry_reads_custom_data_and_matches_filter() {
+        let sub = fresh_subdir("checked_point_entry_custom_data");
         let size = index_data_segment_capacity_size(8, 1);
         let mut idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
         for (timestamp, value) in [(100, 7u8), (101, 9), (102, 7)] {
@@ -11173,19 +11119,8 @@ mod tests {
         }
         let reader = idx.reader();
         let filter = compiled_u8_eq(7);
-        let batch = reader
-            .next_entry_batch_at_or_after(100, 102, None, IndexCursorSpec::filtered(&filter), 10)
-            .unwrap();
-        assert_eq!(
-            batch
-                .iter()
-                .map(|entry| entry.entry.timestamp)
-                .collect::<Vec<_>>(),
-            vec![100, 102]
-        );
-
-        let second = &batch[1];
-        let guard = second.lock_checked().unwrap().unwrap();
+        let segment = reader.point_segment(102).unwrap().unwrap();
+        let guard = segment.lock_checked_entry(102).unwrap().unwrap();
         assert_eq!(guard.entry().timestamp, 102);
         assert_eq!(guard.index_data().unwrap(), vec![7u8]);
         assert!(guard.matches_filter(&filter).unwrap());
@@ -11199,74 +11134,13 @@ mod tests {
         assert!(format!("{err}").contains("width"), "err: {err}");
         drop(guard);
 
-        // Out-of-range position hint must fall back to exact lookup safely.
-        let stale_oob = IndexEntryPosition {
-            segment_start_timestamp: 100,
-            entry_index: usize::MAX,
-            timestamp: 102,
-            segment: second.position.segment.clone(),
-            held_only: false,
-        };
-        let guard = second
-            .position
-            .segment
-            .lock_checked_position(&stale_oob, 102)
-            .unwrap()
-            .unwrap();
-        assert_eq!(guard.entry().timestamp, 102);
-        assert_eq!(guard.index_data().unwrap(), vec![7u8]);
-        assert!(guard.matches_filter(&filter).unwrap());
-        drop(guard);
-
-        // Hint pointing at another slot timestamp must fall back to exact
-        // lookup and return the moved entry.
-        let moved = IndexEntryPosition {
-            segment_start_timestamp: 100,
-            entry_index: 0,
-            timestamp: 101,
-            segment: second.position.segment.clone(),
-            held_only: false,
-        };
-        let guard = second
-            .position
-            .segment
-            .lock_checked_position(&moved, 102)
-            .unwrap()
-            .unwrap();
-        assert_eq!(guard.entry().timestamp, 102);
-        assert_eq!(guard.index_data().unwrap(), vec![7u8]);
-        drop(guard);
-
-        // Wrong segment hint also falls back to exact lookup.
-        let wrong_segment = IndexEntryPosition {
-            segment_start_timestamp: 999,
-            entry_index: 2,
-            timestamp: 102,
-            segment: second.position.segment.clone(),
-            held_only: false,
-        };
-        let guard = second
-            .position
-            .segment
-            .lock_checked_position(&wrong_segment, 102)
-            .unwrap()
-            .unwrap();
-        assert_eq!(guard.entry().timestamp, 102);
-        drop(guard);
-
-        // A stale hint for a missing timestamp is a clean miss.
-        assert!(second
-            .position
-            .segment
-            .lock_checked_position(&stale_oob, 999)
-            .unwrap()
-            .is_none());
+        assert!(segment.lock_checked_entry(999).unwrap().is_none());
 
         // After idle close the owned reader reports the closed mapping.
         idx.idle_close_all().unwrap();
-        let err = match second.lock_checked() {
+        let err = match segment.lock_checked_entry(102) {
             Err(err) => err,
-            Ok(_) => panic!("closed mapping must fail lock_checked"),
+            Ok(_) => panic!("closed mapping must fail point lookup"),
         };
         assert!(matches!(err, TmslError::MmapError(ref msg) if msg == "index segment closed"));
     }

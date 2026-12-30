@@ -158,7 +158,7 @@ impl DataSet {
 append record 必须遵守“payload → block header/state → index”的发布顺序。原因是查询只能从 `TimeIndex` 获得 `(block_offset, in_block_offset)` 后才会访问 data segment:
 
 1. 若 payload 或 block header/state 写入失败, 不写 index, 该 record 对查询不可见。
-2. 若 index 已写入, 正常运行期间同一 `DataSet` 的 mutex 保证查询只能在 append 完成后看到该 entry。
+2. 若 index 已写入, 正常运行期间写入侧按 payload/header → index 的发布顺序与段锁保证查询不会读到尚未初始化的 offset；读路径选定索引条目后不再做第二次引用/过滤复核，并发替换、删除或过滤变化不触发读取冲突或重试，可能返回旧引用或选条时捕获的元数据与较新的完整原地 payload。
 3. crash/reopen 后不保证 data/index mmap 文件的落盘顺序; 因此通过 index 读取时必须校验 block 边界和 record 内嵌 timestamp, 校验失败时按缺失/损坏处理, 不能返回旧数据或错误数据。
 
 读取校验使用 checked offset/length 运算，并在切片前验证完整 block header、payload 和 record 范围；损坏数据返回可控错误，不能依赖越界 panic。raw payload 可在 dataset/segment 的受保护生命周期内直接解析，仅复制最终返回的 record，借用不得跨越 remap、close 或公开 API。损坏读取不触发自动尾部截断。
@@ -600,6 +600,8 @@ read(timestamp) → Option<(i64, Vec<u8>)>
            → 定位数据段, 读 Block + 解压 (如需), 定位 record, 返回 (ts, data)
 ```
 
+> **并发读取边界**: 点读在第一次索引段读锁内捕获索引引用、过滤结果和自定义索引数据后释放该锁，之后不再做第二次引用或过滤复核。并发替换、删除或过滤变化不触发读取冲突或重试；可能返回旧引用或选条时捕获的元数据与较新的完整原地 payload。旧数据映射不可用返回实际错误，已判定过期或已知 retention 回收仍按未命中处理。范围查询与 iterator 的对应规则见[细粒度锁设计](dataset-fine-grained-locking.md#5-读查询与跨段一致性)和[查询迭代器](query-iterator.md)。
+>
 > **与 `query` 的区别**:
 > - `read` 查找单个时间戳, 不构建迭代器, 开销更小
 > - `read` 返回 `Option`, 未找到时不报错 (区别于 `delete` 的 `NotFound` 错误)

@@ -15,7 +15,7 @@
 
 ## 二、当前流程
 
-Vec 查询和惰性迭代都不持有 dataset 写者锁，不提供整个范围的快照。游标保留当前索引段句柄和槽位提示，不保存 mmap 借用或跨调用的读锁。选条与投影不在同一个读锁作用域内；即使复用数据段，投影也要在索引段读锁下复核一次条目和过滤条件，再取得数据段读锁。已经选中的索引引用若被替换、删除或不再匹配，不透明重试。查询遵循有效 retention 边界。`query_length` 返回每条可见 record 的长度，不等同于索引条数统计。
+Vec 查询和惰性迭代都不持有 dataset 写者锁，不提供整个范围的快照。游标保留当前索引段句柄和槽位提示，不保存 mmap 借用或跨调用的读锁。选条与投影不在同一个读锁作用域内；过滤在选条时评估一次，之后的数据/长度投影直接使用已选条目，不再复核游标、索引条目或过滤条件。已选条目随后被替换、删除或过滤变化不会触发读取冲突或重试；可能返回旧引用或选条时捕获的索引元数据，与较新的完整原地 payload 配对；旧数据映射不可用返回实际错误，已知 retention 过期仍按未命中处理。查询遵循有效 retention 边界。`query_length` 返回每条可见 record 的长度，不等同于索引条数统计。
 
 前台查询 API（包括创建惰性迭代器）在确认 handle 可用后刷新一次 `DataSet.last_used_at`；空结果、未命中和执行中报错也计入。查询执行过程及迭代器推进不刷新 Dataset 计时。实际访问的索引段和数据段独立计时；命中解压热块且未访问数据映射时不刷新数据段。
 
@@ -27,7 +27,7 @@ Vec 查询和惰性迭代都不持有 dataset 写者锁，不提供整个范围�
 
 批量记录和长度查询可复用一个全局缓存未接收的已解压压缩块；局部缓冲区在查询返回前释放。lazy iterator 跨 `next()` 仍只保留对全局缓存块的弱引用。局部热缓存未命中后仍查全局缓存，但不重复做同一次弱引用探测。可变的 raw/pending 块不参与缓存。
 
-批量查询在复核索引引用并确认数据段映射可用后探测局部解压缓冲。命中时不再解析 mmap 块头，仍检查记录边界、长度和时间戳；首次填充缓冲前仍校验块头。
+批量查询在取得数据段读锁并确认映射可用后探测局部解压缓冲。命中时不再解析 mmap 块头，仍检查记录边界、长度和时间戳；首次填充缓冲前仍校验块头。
 
 ```text
 DataSet::query_iter(start_ts, end_ts)
@@ -37,8 +37,8 @@ DataSet::query_iter(start_ts, end_ts)
 QueryIterator::next_entry()
     -> check dataset open
     -> advance using the open index handle (look up directory on first access or segment change)
-    -> skip filler/expired entries; reuse or locate the data handle
-    -> validate index reference and lock the data segment, then project from cache or mmap
+    -> skip filler/expired entries; evaluate filter once at selection; reuse or locate the data handle
+    -> use selected entry, lock its data segment and verify mapping, then project from cache or mmap
     -> return (timestamp, Vec<u8>)
 ```
 
@@ -74,7 +74,7 @@ dataset.query_iter(start_ts, end_ts)?
 
 - Rust public iterator 生命周期受 dataset 管理; dataset 关闭后 iterator 继续读取会返回 dataset closed 类错误。
 - iterator 持有当前索引段和数据段的打开句柄，但不跨调用持锁或借用 mmap。正在使用的旧映射失效时，返回读取错误而非换代重试。
-- 后续 delete/out-of-order/correction 可能影响 iterator 之后的读取结果; iterator 不提供创建时 index snapshot 语义。
+- 后续 delete/out-of-order/correction 或索引数据/过滤变化可能影响 iterator 之后的读取结果; 已选条目不会二次复核，可能返回旧引用或选条时捕获的索引元数据与较新的完整原地 payload; iterator 不提供创建时 index snapshot 语义。
 - FFI iterator 仍以 wrapper 侧 public API 结果为边界, 不暴露 `IndexEntry`、`QueryIterator` 或 `HotBlockCache` 内部类型。
 
 ## 六、内存与性能口径
@@ -98,7 +98,7 @@ dataset.query_iter(start_ts, end_ts)?
 
 正常同段推进不访问段注册表；旧槽位校验与后续读取复用该段。扫完当前段才查相邻段。游标不保存结构版本。
 
-同段稀疏游标仍有效且相邻槽位的时间戳足以证明范围边界时，正向跳过下界二分搜索，反向跳过上界二分搜索。反向保留下界截止，避免解码范围外槽位。过滤扫描从同一个已校验槽位读取 entry 并借用扩展区，先排除 filler、匹配过滤条件，再访问数据段。
+同段稀疏游标仍有效且相邻槽位的时间戳足以证明范围边界时，正向跳过下界二分搜索，反向跳过上界二分搜索。反向保留下界截止，避免解码范围外槽位。过滤扫描从同一个已校验槽位读取 entry 并借用扩展区，先排除 filler、匹配过滤条件并选定条目，再访问数据段；选定后的投影不再复核过滤条件。
 
 稀疏补点可能在原段内移动当前槽位；扩容本身不变更段键。`IndexEntryPosition` 保存索引段句柄、槽位和时间戳。正反向推进都在段读锁内校验：原段槽位仍有效且时间戳相符时沿用原位置；否则在同一段按当前 `[start_ts, end_ts]` 重新定位，不要求原条目仍存在。
 

@@ -7,7 +7,7 @@
 - 同 dataset 的点读、查询和惰性迭代不再取得 dataset 的写者锁。读冷历史段不阻塞 tail 写入，访问同一 mmap 的读写仍由该段的读写锁协调。
 - 普通递增写入仍然先写 data、后发布 index。用两个 dataset 写者锁交接，让前一笔发布 index 时后一笔可以写 data；不要求同一 tail 内多个写者并发改 mmap。
 - dataset 的永久关闭不引入 `Closing` 状态，不等所有前台 API 或 iterator 退出。资源关闭仍须与正在使用该资源的临界区互斥。
-- 不引入 WAL、回滚或跨段事务；不承诺并发下整个范围查询是一个快照。本期不实现孤立 payload 的自动索引修复。
+- 不引入 WAL、回滚或跨段事务；不承诺并发下整个范围查询是一个快照。点读与扫描在选定索引条目后不再做第二次引用/过滤复核；并发替换、删除或过滤变化不触发读取冲突或重试，可返回旧引用或选条时捕获的元数据与较新的完整原地 payload；旧映射失效仍返回实际错误。本期不实现孤立 payload 的自动索引修复。
 - 本文描述 Rust 存储引擎的锁，不改变 FFI 或语言 wrapper 的 handle 生命周期和入口锁；wrapper 的端到端并发收益需独立测量。
 
 ## 2. 状态归属与锁
@@ -68,11 +68,11 @@
 
 点读、空查询、索引未命中、缓存命中和 iterator 推进都要在各自入口检查 dataset 是否永久关闭。`latest_written_timestamp()` 原子读取提交水位；`read_latest()` 读取一次该水位，再按该 timestamp 点读，不加 dataset 锁，也不因删除或过期回退到更旧记录。
 
-普通点读先复制索引引用，释放索引段读锁解析数据段句柄，再取得索引段读锁复核一次引用，并按 **index 段 → data 段** 取得有效的数据段读锁。引用被替换或失效返回读取冲突（`Io(WouldBlock)`），旧映射关闭返回 `MmapError`，不换句柄重试。初始缺失或已判定过期仍返回未命中。索引和 payload 的原地复合更新使用同一套段锁顺序，避免读到不匹配的索引数据和 payload；真正的格式和 I/O 错误仍返回错误。
+普通点读在第一次索引段读锁内捕获索引引用、过滤结果和所需的自定义索引数据，随后释放该锁；解析数据段句柄并取得数据段读锁时不再复核索引引用或过滤条件。引用随后被替换、删除或过滤条件变化不会返回读取冲突或触发重试；可能返回旧引用或选条时捕获的元数据，与较新的完整原地 payload 配对。旧数据映射关闭返回 `MmapError` 等实际错误；初始缺失或已判定过期仍返回未命中，已知 retention 回收按过期未命中处理。写者原地复合更新仍按既定 **index 段 → data 段** 锁序完成完整写入，不放宽索引解码检查和 mmap 检查；真正的格式和 I/O 错误仍返回错误。
 
-批量查询和惰性 iterator 持有当前索引段及数据段句柄；同段推进不查目录或续期，两次调用间不保留 mmap 借用或锁。槽位移动时按 timestamp 边界在原段内定位，不透明重开已关闭的映射。保留范围、方向、filler、过滤和 retention 语义，但不提供全程快照。索引存在性查询不为了确认 payload 而打开 data 段。
+批量查询和惰性 iterator 持有当前索引段及数据段句柄；同段推进不查目录或续期，两次调用间不保留 mmap 借用或锁。过滤在选条时评估一次；数据/长度投影直接消费已选条目，不再复核游标、索引条目或过滤条件。槽位移动时按 timestamp 边界在原段内定位，游标推进仍需有效索引映射，不透明重开已关闭的映射。后续替换、删除或过滤变化不触发读取冲突或重试；可能返回旧引用或选条时捕获的元数据与较新的完整原地 payload，旧数据映射不可用则返回实际错误或按已知 retention 过期未命中处理。保留范围、方向、filler、过滤和 retention 语义，但不提供全程快照。索引存在性查询不为了确认 payload 而打开 data 段。
 
-缓存仅存 immutable compressed block。缓存命中不重新解析 mmap 块头，但仍须确认索引引用和当前数据段映射可用。Correction、delete、retention 继续按现有规则失效相关缓存。
+缓存仅存 immutable compressed block。缓存命中不重新解析 mmap 块头，但仍须取得当前数据段读锁并确认映射可用，不能绕过 idle-close 或退休；不再复核已选索引引用。Correction、delete、retention 继续按现有规则失效相关缓存。
 
 ## 6. Close、idle-close 和回收
 
@@ -91,7 +91,7 @@
 
 1. 先迁移目录与段的状态归属、稳定句柄、生命周期以及读路径；同 dataset 写入暂时串行。点读、查询和 iterator 不再依赖旧的 dataset 独占锁。
 2. 再引入两个写者锁、水位与正常 forward 流水线，保留非快路径和后台变更的串行协调；不同时引入无锁目录、事务或修复工具。
-3. 用可控的同步点验证：历史扫描与 tail 写入并行；A 写 index 时 B 写 data 但不能先发布；点读领先 latest 的窗口；未发布索引的失败不冒充已提交；两种索引模式下的空洞；tail 换段唯一；close 分别在取句柄、实际 mmap 访问和索引发布两侧交错；idle-close、retention、cache 命中和 correction 交错；以及 flush 不先持久化仍依赖脏 data 的 index。覆盖空 dataset、`i64::MIN`、`-1`、删除 latest 和关闭后的空查询。
+3. 用可控的同步点验证：历史扫描与 tail 写入并行；A 写 index 时 B 写 data 但不能先发布；点读领先 latest 的窗口；未发布索引的失败不冒充已提交；两种索引模式下的空洞；tail 换段唯一；close 分别在取句柄、实际 mmap 访问和索引发布两侧交错；idle-close、retention、cache 命中和 correction 交错；以及 flush 不先持久化仍依赖脏 data 的 index；并验证选条后并发替换、删除或过滤变化不触发读取冲突或重试，旧映射失效仍报错。覆盖空 dataset、`i64::MIN`、`-1`、删除 latest 和关闭后的空查询。
 4. 对比基线：同 dataset 并行点读、历史范围扫描 + tail 写入、同 tail 多写者，记录读取吞吐和写入 P99；同时测单线程开销，确认多层短锁没有抵消收益。
 
 相关现状：[内存与并发](memory-and-concurrency.md) · [Dataset 操作](dataset-operations.md) · [TimeIndex](time-index.md) · [查询迭代](query-iterator.md) · [后台与缓存](background-and-cache.md) · [Journal](journal.md)

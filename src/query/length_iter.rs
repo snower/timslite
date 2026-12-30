@@ -57,10 +57,10 @@ impl QueryLengthIterator {
             hot_block,
             data_segment,
         } = self;
-        index_iter.next_with(|dataset, cursor_entry, filter| {
+        index_iter.next_with(|dataset, entry| {
             #[cfg(test)]
             crate::query::test_hooks::record_projection_attempt();
-            dataset.read_iter_length(cursor_entry, filter, hot_block, data_segment)
+            dataset.read_iter_length(entry, hot_block, data_segment)
         })
     }
 

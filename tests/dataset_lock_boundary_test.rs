@@ -55,7 +55,7 @@ fn store_dataset_handle_keeps_latest_record_consistent_during_writes() {
 }
 
 #[test]
-fn point_reads_return_whole_records_or_conflict_during_correction_and_delete() {
+fn point_reads_return_whole_records_or_miss_during_correction_and_delete() {
     let dir = temp_dir();
     let mut store = Store::open(&dir, StoreConfig::default()).unwrap();
     store
@@ -87,8 +87,6 @@ fn point_reads_return_whole_records_or_conflict_during_correction_and_delete() {
                     assert!(data == *before || data == *after);
                 }
                 Ok(None) => {}
-                Err(timslite::TmslError::Io(error))
-                    if error.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(error) => panic!("unexpected point read error: {error}"),
             }
         }

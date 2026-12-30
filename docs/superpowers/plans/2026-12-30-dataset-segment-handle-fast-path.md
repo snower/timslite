@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 同段查询直接复用现有段句柄；遇关闭或引用冲突即报错，不自动重开或重复定位。
+**Goal:** 同段查询直接复用现有段句柄；关闭映射直接报错，不自动重开或重复定位；点读与扫描投影不做第二次索引引用或过滤复核。
 
-**Architecture:** 目录 `RwLock` 统管段的打开、关闭和换代；读取使用拥有型段句柄及短持有的段读锁。读取入口只查一次 dataset 状态，必须跨段打开时才做一次引用复核；与写者无关的独立状态优先用原子。
+**Architecture:** 目录 `RwLock` 统管段的打开、关闭和换代；读取使用拥有型段句柄及短持有的段读锁。读取入口只查一次 dataset 状态，点读在第一次索引段读锁内捕获引用、过滤结果和自定义索引数据，扫描投影直接消费已选条目；与写者无关的独立状态优先用原子。
 
 **Tech Stack:** Rust 2021、`Arc`、`RwLock`、原子状态、现有 mmap 和可控交错测试。
 
@@ -15,7 +15,7 @@
 - 当前分支直接修改，不创建 worktree；没有审核确认前不提交。
 - 不改公开 API 签名、磁盘格式、forward 写者交接或回调顺序；不添加依赖。
 - 不在持目录锁时等待已公开段的锁；复合读锁按索引段 → 数据段。游标不持跨调用 guard 或 mmap 借用。
-- 不作全程快照，不透明重试已关闭映射。真实 I/O/格式错误原样暴露。
+- 不作全程快照，不透明重试已关闭映射；并发替换、删除或过滤变化不做第二次校验、不触发读取冲突或重试。真实 I/O/格式错误原样暴露，已知 retention 过期仍按未命中处理。
 
 ## Files and Review Focus
 
@@ -44,14 +44,14 @@
 - [x] `IndexQueryIterator::next_with` 和 eager 批次共用持句柄的推进路径；从当前段直接 seek，只有读完该段或首次定位才进入目录。用 timestamp 范围约束槽号提示；同方向 `skip` 复用句柄，反方向从另一端剪裁范围并保留普通推进位置。
 - [x] `cargo test --lib query:: -- --test-threads=1`（25 通过）、`cargo test --lib index:: -- --test-threads=1`（229 通过），0 失败。
 
-### Task 3: 数据投影与点读只做有意义的复核
+### Task 3: 数据投影与点读只做一次索引选择
 
 **Interfaces:** 消费任务 1 的 `OpenDataSegmentReader`；查询上下文与 `HotBlockCache` 一起保存 `Option<OpenDataSegmentReader>`，取代旧的 `Option<u64>` 最后数据段偏移。缓存结构仍只保存不可变热块，不让全局缓存拥有 mmap 句柄。
 
-- [x] 验证同段及热块命中不再次查数据目录，跨段才定位，纯索引查询不取数据段。热块命中但数据映射已关闭返回 `MmapError`，并发改写引用返回冲突而非混合结果。
+- [x] 验证同段及热块命中不再次查数据目录，跨段才定位，纯索引查询不取数据段。热块命中但数据映射已关闭返回 `MmapError`；随后并发改写引用不触发冲突，投影消费已选条目，可能返回旧引用或选条时捕获的元数据与较新的完整原地 payload。
 - [x] 跑上述定向测试，记录旧路径的目录查找、重开或返回新记录的差异。
-- [x] 同段从缓存句柄取得段读锁，不再逐条 pin；仅在首次访问或换段时解析数据目录。删除循环重开和重复 dataset 开启检查。选条释放索引锁后仍需一次锁下引用及过滤复核；稳定不存在或过期继续返回未命中，真实文件错误不吞成冲突。
-- [x] `cargo test --lib dataset::tests -- --test-threads=1`（183 通过）、`cargo test --test read_operations -- --test-threads=1`（38 通过）、`cargo test --test dataset_lock_boundary_test -- --test-threads=1`（4 通过），0 失败。
+- [x] 同段从缓存句柄取得段读锁，不再逐条 pin；仅在首次访问或换段时解析数据目录。删除循环重开和重复 dataset 开启检查。点读在第一次索引段读锁内捕获引用、过滤结果和自定义索引数据后释放该锁；扫描数据/长度投影直接消费已选条目，不再复核游标、索引条目或过滤条件。稳定不存在或过期继续返回未命中，旧数据映射不可用返回实际错误，不吞成冲突。
+- [x] 变更前实现测试：`cargo test --lib dataset::tests -- --test-threads=1`（183 通过）、`cargo test --test read_operations -- --test-threads=1`（38 通过）、`cargo test --test dataset_lock_boundary_test -- --test-threads=1`（4 通过），0 失败。
 
 ### Task 4: 原子活动时间、文档与整体验证
 
@@ -59,10 +59,12 @@
 
 - [x] 验证新 Dataset 从共享基准记录创建时间，且 `touch()` 以当前时间覆盖较新的值；保留 `latest_timestamp_does_not_wait_for_dataset_inner`、idle-close 计时和 retention 交错回归。
 - [x] 以 `DatasetSharedState` 表达共享所有权，原子记录 API 活动时间，缓存句柄使用 `RwLock`。同步设计文档和本计划。
-- [x] `cargo fmt -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test -- --test-threads=1`、`git diff --check` 均退出 0；全套 1,424 通过、0 失败、2 忽略。
+- [x] 变更前实现验证：`cargo fmt -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test -- --test-threads=1`、`git diff --check` 均退出 0；全套 1,424 通过、0 失败、2 忽略。
 - [x] 使用两套 `CARGO_TARGET_DIR` 与同一 `bench_dataset_locking`，最终版本与本轮修改前的工作树快照按均衡顺序跑 12 对，24 次均退出 0。
 
-## 第二轮基准结果
+## 第二轮基准结果（变更前）
+
+> **历史数据说明**：Task 4 的全套测试计数与本节第二轮基准均在移除第二次引用/过滤复核之前采集；下面的数字仅保留为变更前历史对照，不代表当前实现。
 
 Apple M4，Rust 1.96.0，release，默认 `scale=1`。基线是已完成第一轮细粒度锁改动的工作树快照，不是 Git HEAD。表中是各自 12 次独立运行的中位数：先跑基线与先跑当前各 6 对。P99 是单次运行 P99 的中位数；四线程点读和历史扫描不采集 P99。
 
@@ -76,4 +78,4 @@ Apple M4，Rust 1.96.0，release，默认 `scale=1`。基线是已完成第一�
 | 单生产者 queue push | 719 k/s | 878 k/s | +22.1% | 1.00 → 0.40 µs |
 | 四生产者 queue push | 442 k/s | 397 k/s | −10.3% | 55.60 → 57.00 µs |
 
-两种运行顺序下，四线程点读均提升（+26.6% / +15.8%），尾写 P99 均降低（24.60 → 5.95 µs 为合并中位数），历史扫描吞吐基本持平。尾写吞吐、单线程写入和队列吞吐随运行顺序反转；例如四生产者 queue push 为 +9.2% / −16.8%，因此不把合并中位数解释为稳定回退。同样也不把单生产者的合并中位数解释为稳定加速。保留选条到投影之间唯一一次锁下复核以捕获并发改写（包括原地 custom index patch）；本次未合并两个锁作用域。
+两种运行顺序下，四线程点读均提升（+26.6% / +15.8%），尾写 P99 均降低（24.60 → 5.95 µs 为合并中位数），历史扫描吞吐基本持平。尾写吞吐、单线程写入和队列吞吐随运行顺序反转；例如四生产者 queue push 为 +9.2% / −16.8%，因此不把合并中位数解释为稳定回退。同样也不把单生产者的合并中位数解释为稳定加速。上述结果对应仍保留选条到投影之间唯一一次锁下复核的变更前实现（用于捕获并发改写，包括原地 custom index patch）；后续已移除该复核，改为选条后直接消费已选引用与已捕获元数据，不再因替换、删除或过滤变化返回读取冲突或重试。

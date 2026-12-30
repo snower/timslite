@@ -381,14 +381,6 @@ fn run_journal_callbacks(notify: Option<Arc<QueueNotifier>>) {
     }
 }
 
-fn read_reference_changed() -> TmslError {
-    std::io::Error::new(
-        std::io::ErrorKind::WouldBlock,
-        "index reference changed during record read",
-    )
-    .into()
-}
-
 /// Atomically published committed timestamp shared by `DataSet` and the
 /// locked `DataSetInner` state.
 #[derive(Clone)]
@@ -893,8 +885,7 @@ impl DataSet {
 
     fn read_iter_entry<T>(
         &self,
-        cursor: &IndexCursorEntry,
-        filter: Option<&CompiledIndexFilter>,
+        entry: &IndexEntry,
         state: ScanProjection<'_>,
         decode: impl FnOnce(&IndexEntry, &[u8]) -> Result<T>,
         read: impl FnOnce(
@@ -911,7 +902,6 @@ impl DataSet {
             hot,
             mut scratch,
         } = state;
-        let entry = &cursor.entry;
         if entry.is_filler() || self.shared_state.is_expired(entry.timestamp)? {
             return Ok(None);
         }
@@ -924,29 +914,19 @@ impl DataSet {
             None
         } else {
             match self.data_reader.open_read_segment(entry.block_offset) {
-                Ok(segment) => Some(Ok(segment)),
-                Err(error @ TmslError::NotFound(_)) => {
-                    if self.shared_state.is_expired(entry.timestamp)? {
-                        return Ok(None);
-                    }
-                    Some(Err(error))
+                Ok(segment) => Some(segment),
+                Err(TmslError::NotFound(_)) if self.shared_state.is_expired(entry.timestamp)? => {
+                    return Ok(None);
                 }
                 Err(error) => return Err(error),
             }
         };
-        let guard = cursor.lock_checked()?.ok_or_else(read_reference_changed)?;
-        if guard.entry() != entry
-            || !filter.map_or(Ok(true), |filter| guard.matches_filter(filter))?
-        {
-            return Err(read_reference_changed());
-        }
         let switched = replacement.is_some();
         let segment = match replacement {
-            Some(opened) => last.insert(opened?),
+            Some(opened) => last.insert(opened),
             None => last.as_ref().expect("current scan data segment"),
         };
         let data = segment.lock_read()?;
-        drop(guard);
         if switched {
             segment.refresh_access(&data);
         }
@@ -983,14 +963,12 @@ impl DataSet {
 
     pub(crate) fn read_iter_record(
         &self,
-        entry: &IndexCursorEntry,
-        filter: Option<&CompiledIndexFilter>,
+        entry: &IndexEntry,
         hot: &mut HotBlockCache,
         last: &mut Option<OpenDataSegmentReader>,
     ) -> Result<Option<(i64, Vec<u8>)>> {
         self.read_iter_entry(
             entry,
-            filter,
             ScanProjection {
                 last,
                 hot,
@@ -1017,14 +995,12 @@ impl DataSet {
 
     pub(crate) fn read_iter_length(
         &self,
-        entry: &IndexCursorEntry,
-        filter: Option<&CompiledIndexFilter>,
+        entry: &IndexEntry,
         hot: &mut HotBlockCache,
         last: &mut Option<OpenDataSegmentReader>,
     ) -> Result<Option<(i64, u32)>> {
         self.read_iter_entry(
             entry,
-            filter,
             ScanProjection {
                 last,
                 hot,
@@ -1280,8 +1256,8 @@ impl DataSet {
         Ok(())
     }
 
-    /// Read an exact timestamp. A concurrent replacement can return an I/O
-    /// error of kind `WouldBlock` instead of retrying against the new record.
+    /// Read an exact timestamp using the initially selected index entry.
+    /// Concurrent changes are not rechecked before reading the payload.
     pub fn read(&self, timestamp: i64) -> Result<Option<(i64, Vec<u8>)>> {
         self.begin_read()?;
         self.read_point(timestamp)
@@ -1319,12 +1295,13 @@ impl DataSet {
         let Some(guard) = index.lock_checked_entry(timestamp)? else {
             return Ok(None);
         };
-        let expected = *guard.entry();
-        if expected.is_filler()
+        let selected = *guard.entry();
+        if selected.is_filler()
             || !filter.map_or(Ok(true), |filter| guard.matches_filter(filter))?
         {
             return Ok(None);
         }
+        let metadata = capture(&guard)?;
         drop(guard);
         #[cfg(test)]
         if let Some(hook) = AFTER_POINT_INDEX_LOOKUP.with(|hook| hook.borrow_mut().take()) {
@@ -1332,36 +1309,22 @@ impl DataSet {
         }
 
         // Do not hold an index guard while resolving the data directory.
-        let opened = match self.data_reader.open_read_segment(expected.block_offset) {
-            Ok(segment) => Ok(segment),
-            Err(error @ TmslError::NotFound(_)) => {
-                if self.shared_state.is_expired(timestamp)? {
-                    return Ok(None);
-                }
-                Err(error)
+        let segment = match self.data_reader.open_read_segment(selected.block_offset) {
+            Ok(segment) => segment,
+            Err(TmslError::NotFound(_)) if self.shared_state.is_expired(timestamp)? => {
+                return Ok(None);
             }
             Err(error) => return Err(error),
         };
-        let guard = index
-            .lock_checked_entry(timestamp)?
-            .ok_or_else(read_reference_changed)?;
-        if guard.entry() != &expected
-            || !filter.map_or(Ok(true), |filter| guard.matches_filter(filter))?
-        {
-            return Err(read_reference_changed());
-        }
-        let segment = opened?;
         let data = segment.lock_read()?;
         let key = self
             .data_reader
-            .cache_key_for_absolute_offset(expected.block_offset);
+            .cache_key_for_absolute_offset(selected.block_offset);
         let relative = ReadIndexEntry {
             timestamp,
             block_offset: key.block_offset,
-            in_block_offset: expected.in_block_offset,
+            in_block_offset: selected.in_block_offset,
         };
-        let metadata = capture(&guard)?;
-        drop(guard);
         segment.refresh_access(&data);
         read(&data, key.cache_scope_id, &relative, metadata).map(Some)
     }
@@ -1588,10 +1551,9 @@ impl DataSet {
         end: i64,
         filter: Option<&CompiledIndexFilter>,
     ) -> Result<Vec<(i64, Vec<u8>)>> {
-        self.collect_scan(start, end, filter, |cursor, state| {
+        self.collect_scan(start, end, filter, |entry, state| {
             self.read_iter_entry(
-                cursor,
-                filter,
+                entry,
                 state,
                 Self::decode_cached_record,
                 |data, scope, entry, cache, hot, scratch| {
@@ -1671,10 +1633,9 @@ impl DataSet {
         end: i64,
         filter: Option<&CompiledIndexFilter>,
     ) -> Result<Vec<(i64, u32)>> {
-        self.collect_scan(start, end, filter, |cursor, state| {
+        self.collect_scan(start, end, filter, |entry, state| {
             self.read_iter_entry(
-                cursor,
-                filter,
+                entry,
                 state,
                 Self::decode_cached_length,
                 |data, scope, entry, cache, hot, scratch| {
@@ -1694,7 +1655,7 @@ impl DataSet {
         start: i64,
         end: i64,
         filter: Option<&CompiledIndexFilter>,
-        mut project: impl FnMut(&IndexCursorEntry, ScanProjection<'_>) -> Result<Option<T>>,
+        mut project: impl FnMut(&IndexEntry, ScanProjection<'_>) -> Result<Option<T>>,
     ) -> Result<Vec<T>> {
         self.begin_read()?;
         if let Some(filter) = filter {
@@ -1707,7 +1668,7 @@ impl DataSet {
         let mut scratch = ScanBlockCache::new();
         self.walk_index_range(start, end, spec, |entry| {
             if let Some(row) = project(
-                &entry,
+                &entry.entry,
                 ScanProjection {
                     last: &mut last,
                     hot: &mut hot,
@@ -4835,7 +4796,7 @@ mod tests {
     }
 
     #[test]
-    fn point_read_reports_conflict_on_replaced_or_deleted_entry() {
+    fn point_read_uses_selected_entry_after_replacement_or_delete() {
         let dataset = DataSet::new(make_cache_dataset("point_read_relocates"));
         dataset.write(42, b"before").unwrap();
         dataset.write(43, b"tail").unwrap();
@@ -4844,21 +4805,45 @@ mod tests {
         AFTER_POINT_INDEX_LOOKUP.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || writer.write(42, b"after").unwrap()));
         });
-        assert!(matches!(
-            dataset.read(42),
-            Err(TmslError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock
-        ));
+        assert_eq!(dataset.read(42).unwrap(), Some((42, b"before".to_vec())));
         assert_eq!(dataset.read(42).unwrap(), Some((42, b"after".to_vec())));
 
         let writer = dataset.clone();
         AFTER_POINT_INDEX_LOOKUP.with(|hook| {
             *hook.borrow_mut() = Some(Box::new(move || writer.delete(42).unwrap()));
         });
-        assert!(matches!(
-            dataset.read(42),
-            Err(TmslError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock
-        ));
+        assert_eq!(dataset.read(42).unwrap(), Some((42, b"after".to_vec())));
         assert_eq!(dataset.read(42).unwrap(), None);
+    }
+
+    #[test]
+    fn point_read_captures_index_data_and_filter_before_in_place_update() {
+        let (dataset, filter) = make_index_data_dataset("point_read_selected_metadata");
+        let old = 10u32.to_le_bytes();
+        let new = 20u32.to_le_bytes();
+        let writer = dataset.clone();
+        AFTER_POINT_INDEX_LOOKUP.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                writer.write_with_index_data(103, b"new!", &new).unwrap();
+            }));
+        });
+        assert_eq!(
+            dataset.read_with_index_data(103).unwrap(),
+            Some((103, b"new!".to_vec(), old.to_vec()))
+        );
+
+        let (dataset, _) = make_index_data_dataset("point_read_selected_filter");
+        let writer = dataset.clone();
+        AFTER_POINT_INDEX_LOOKUP.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                writer.write_with_index_data(103, b"next", &new).unwrap();
+            }));
+        });
+        assert_eq!(
+            dataset.read_with_index_filter(103, &filter).unwrap(),
+            Some((103, b"next".to_vec()))
+        );
+        assert_eq!(dataset.read_with_index_filter(103, &filter).unwrap(), None);
     }
 
     #[test]
@@ -5082,7 +5067,7 @@ mod tests {
     }
 
     #[test]
-    fn range_projection_keeps_timestamp_when_slot_moves_and_reports_conflicts() {
+    fn range_projection_uses_selected_entry_after_slot_moves_or_is_replaced() {
         let dataset = DataSet::new(make_cache_dataset("range_projection_stale_slots"));
         dataset.write(10, b"first").unwrap();
         dataset.write(30, b"old").unwrap();
@@ -5098,20 +5083,55 @@ mod tests {
         let mut last = None;
         assert_eq!(
             dataset
-                .read_iter_record(&batch[1], None, &mut hot, &mut last)
+                .read_iter_record(&batch[1].entry, &mut hot, &mut last)
                 .unwrap(),
             Some((30, b"old".to_vec()))
         );
         dataset.write(30, b"replacement").unwrap();
-        assert!(matches!(
-            dataset.read_iter_record(&batch[1], None, &mut hot, &mut last),
-            Err(TmslError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock
-        ));
+        assert_eq!(
+            dataset
+                .read_iter_record(&batch[1].entry, &mut hot, &mut last)
+                .unwrap(),
+            Some((30, b"old".to_vec()))
+        );
         dataset.idle_close_segments().unwrap();
         assert!(matches!(
-            dataset.read_iter_record(&batch[0], None, &mut hot, &mut last),
+            dataset.read_iter_record(&batch[0].entry, &mut hot, &mut last),
             Err(TmslError::MmapError(_))
         ));
+    }
+
+    #[test]
+    fn filtered_range_projection_does_not_reopen_index_after_selection() {
+        let (dataset, filter) = make_index_data_dataset("range_projection_selected_filter");
+        let batch = dataset
+            .index_reader
+            .next_entry_batch_at_or_after(103, 103, None, IndexCursorSpec::filtered(&filter), 1)
+            .unwrap();
+        dataset
+            .write_with_index_data(103, b"updated!", &20u32.to_le_bytes())
+            .unwrap();
+        let mut hot = HotBlockCache::new();
+        let mut last = None;
+        assert_eq!(
+            dataset
+                .read_iter_record(&batch[0].entry, &mut hot, &mut last)
+                .unwrap(),
+            Some((103, b"updated!".to_vec()))
+        );
+        dataset
+            .lock_inner()
+            .unwrap()
+            .time_index
+            .idle_close_all()
+            .unwrap();
+        assert_eq!(
+            dataset
+                .read_iter_length(&batch[0].entry, &mut hot, &mut last)
+                .unwrap(),
+            Some((103, 8))
+        );
+        assert_eq!(dataset.lock_inner().unwrap().time_index.open_len(), 0);
     }
 
     #[test]

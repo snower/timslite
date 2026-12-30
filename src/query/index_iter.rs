@@ -1,7 +1,7 @@
 use crate::dataset::DataSet;
 use crate::error::Result;
 use crate::index::segment::IndexEntry;
-use crate::index::{IndexCursorEntry, IndexEntryPosition};
+use crate::index::IndexEntryPosition;
 use crate::CompiledIndexFilter;
 
 pub(crate) struct IndexQueryIterator {
@@ -71,21 +71,16 @@ impl IndexQueryIterator {
     }
 
     pub(crate) fn next_entry(&mut self) -> Result<Option<IndexEntry>> {
-        self.next_with(|_dataset, cursor_entry, _filter| Ok(Some(cursor_entry.entry)))
+        self.next_with(|_dataset, entry| Ok(Some(*entry)))
     }
 
     /// Advance the scan and project one result through the dataset facade.
     ///
-    /// Filler entries are skipped inside the loop; the dataset methods own
-    /// their synchronization and revalidate the current index entry before
-    /// reading data.
+    /// Selection evaluates the filter. Projection uses the selected entry
+    /// without consulting the index again.
     pub(crate) fn next_with<T>(
         &mut self,
-        mut read: impl FnMut(
-            &DataSet,
-            &IndexCursorEntry,
-            Option<&CompiledIndexFilter>,
-        ) -> Result<Option<T>>,
+        mut read: impl FnMut(&DataSet, &IndexEntry) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
         self.dataset.check_iter_open()?;
         if self.pending_skip_low > 0 || self.pending_skip_high > 0 {
@@ -130,7 +125,7 @@ impl IndexQueryIterator {
                 }
             }
 
-            if let Some(value) = read(&self.dataset, &cursor_entry, self.index_filter.as_ref())? {
+            if let Some(value) = read(&self.dataset, &cursor_entry.entry)? {
                 return Ok(Some(value));
             }
         }
