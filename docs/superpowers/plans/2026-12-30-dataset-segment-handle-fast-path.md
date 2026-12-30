@@ -10,6 +10,11 @@
 
 **Spec:** [Dataset 段句柄快路径](../specs/2026-12-30-dataset-segment-handle-fast-path-design.md)。
 
+**Follow-up — 索引退休：**
+
+- [x] 删除纯选段、空范围和包装层的退休检查；在读映射、冷开、发布和实际变更状态时保留检查。公开 Dataset 关闭行为不变。
+- [x] 验证退休后空路径正常返回，但旧映射不得读取、冷开不得安装；串行 Rust 测试 1,441 通过、0 失败、2 忽略，格式和 Clippy 检查通过。
+
 ## Global Constraints
 
 - 当前分支直接修改，不创建 worktree；没有审核确认前不提交。

@@ -42,7 +42,7 @@
 
 ## 快速导航
 
-- **Dataset 并发**：[细粒度锁与写入流水线](docs/design/dataset-fine-grained-locking.md)、[段句柄快路径](docs/superpowers/specs/2026-12-30-dataset-segment-handle-fast-path-design.md)，以及[内存与并发](docs/design/memory-and-concurrency.md)中的 mmap 生命周期和锁约束。读路径在首次索引选择后不再做第二次引用或过滤复核，不承诺并发快照。写入准入仅为数据写者锁下的 `begin_read`，`close()` 等待数据/索引写者锁后解除映射，已准入写入可在关闭标记后完成；索引发布失败不设置实例级 fence，连续补填按触达边界分段实际已发布 `wrote_count` 续填，提交水位仅作业务水位与有序发布。
+- **Dataset 并发**：[细粒度锁与写入流水线](docs/design/dataset-fine-grained-locking.md)、[段句柄快路径](docs/superpowers/specs/2026-12-30-dataset-segment-handle-fast-path-design.md)，以及[内存与并发](docs/design/memory-and-concurrency.md)中的 mmap 生命周期和锁约束。读路径在首次索引选择后不再做第二次引用或过滤复核，不承诺并发快照。索引退休检查只在映射访问和状态变更的边界执行，不拦截纯选段或空结果。写入准入仅为数据写者锁下的 `begin_read`，`close()` 等待数据/索引写者锁后解除映射，已准入写入可在关闭标记后完成；索引发布失败不设置实例级 fence，连续补填按触达边界分段实际已发布 `wrote_count` 续填，提交水位仅作业务水位与有序发布。
 
 **存储加固与性能调整**: 当前实施边界与验证要求见 [storage-hardening-performance.md](docs/plan/storage-hardening-performance.md)。保持公开 API 和磁盘格式兼容；不自动截断不一致的 pending tail。
 

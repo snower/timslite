@@ -439,15 +439,7 @@ impl IndexSegmentReader {
         }
     }
 
-    fn ensure_not_retired(&self) -> Result<()> {
-        if self.retired.load(Ordering::SeqCst) {
-            return Err(index_reader_retired_error());
-        }
-        Ok(())
-    }
-
     fn read_mapped(&self) -> Result<RwLockReadGuard<'_, IndexSegment>> {
-        self.ensure_not_retired()?;
         let seg = read_index_segment(&self.handle)?;
         if self.retired.load(Ordering::SeqCst) {
             return Err(index_reader_retired_error());
@@ -459,7 +451,6 @@ impl IndexSegmentReader {
     }
 
     pub(crate) fn start_timestamp(&self) -> Result<i64> {
-        self.ensure_not_retired()?;
         let seg = self.read_mapped()?;
         Ok(seg.start_timestamp)
     }
@@ -625,7 +616,7 @@ impl IndexDirectory {
         Ok(())
     }
 
-    /// Permanently revoke this directory. New lookups and installs are refused.
+    /// Retire this directory: refuse mapped access and installs, not metadata lookups.
     /// The retired flag is published before waiting for the directory write
     /// lock so an in-flight cold open observes retirement and aborts install.
     pub(crate) fn retire(&self) -> Result<()> {
@@ -904,6 +895,9 @@ impl IndexDirectory {
         refresh: bool,
     ) -> Result<IndexSegmentHandle> {
         let seg = read_index_segment(handle)?;
+        if self.is_retired() {
+            return Err(index_reader_retired_error());
+        }
         if seg.mmap.is_none() {
             return Err(TmslError::MmapError("index segment closed".into()));
         }
@@ -932,10 +926,8 @@ impl IndexDirectory {
         index_continuous: bool,
         refresh: bool,
     ) -> Result<Option<IndexSegmentHandle>> {
-        self.ensure_not_retired()?;
         let existing = {
             let directory = self.read()?;
-            self.ensure_not_retired()?;
             match directory.segments.get(&start_timestamp) {
                 Some(IndexSegmentEntryState::Open(handle)) => Some(Arc::clone(handle)),
                 Some(IndexSegmentEntryState::Closed(_)) => None,
@@ -947,7 +939,6 @@ impl IndexDirectory {
         }
 
         let mut directory = self.write()?;
-        self.ensure_not_retired()?;
         let meta = match directory.segments.get(&start_timestamp) {
             Some(IndexSegmentEntryState::Open(handle)) => {
                 let handle = Arc::clone(handle);
@@ -1795,6 +1786,7 @@ where
             TmslError::NotFound(format!("no index segment at {}", segment_start_timestamp))
         })?;
         let seg = read_index_segment(&handle)?;
+        directory.ensure_not_retired()?;
         let start_index = TimeIndex::lower_bound_cs_probed(&seg, scan_start, ic);
 
         for entry_index in start_index..seg.wrote_count {
@@ -1876,6 +1868,7 @@ where
             TmslError::NotFound(format!("no index segment at {}", segment_start_timestamp))
         })?;
         let seg = read_index_segment(&handle)?;
+        directory.ensure_not_retired()?;
         let lower_bound = TimeIndex::lower_bound_cs_probed(&seg, start_ts, ic);
         let upper_bound = TimeIndex::upper_bound_cs_probed(&seg, scan_end, ic);
 
@@ -1970,16 +1963,11 @@ impl IndexReader {
         }
     }
 
-    fn ensure_not_retired(&self) -> Result<()> {
-        self.directory.ensure_not_retired()
-    }
-
     pub(crate) fn base_timestamp(&self) -> Result<Option<i64>> {
         self.directory.base_timestamp()
     }
 
-    /// Permanently retire this shared directory. New lookups and installs are
-    /// refused and in-flight cold opens are cancelled.
+    /// Refuse mapped access and installs, and cancel in-flight cold opens.
     pub(crate) fn retire(&self) -> Result<()> {
         self.directory.retire()
     }
@@ -1989,7 +1977,6 @@ impl IndexReader {
     }
 
     fn segment_start_for(&self, timestamp: i64) -> Result<i64> {
-        self.ensure_not_retired()?;
         let base = self
             .directory
             .base_timestamp()?
@@ -1998,7 +1985,6 @@ impl IndexReader {
     }
 
     fn point_lookup_segment_start(&self, timestamp: i64) -> Result<Option<i64>> {
-        self.ensure_not_retired()?;
         if self.index_continuous {
             match self.segment_start_for(timestamp) {
                 Ok(start) => Ok(Some(start)),
@@ -2007,7 +1993,6 @@ impl IndexReader {
             }
         } else {
             let directory = self.directory.read()?;
-            self.ensure_not_retired()?;
             Ok(directory
                 .segments
                 .range(..=timestamp)
@@ -2061,7 +2046,6 @@ impl IndexReader {
     /// A mapping idle-closed before the exact read returns `MmapError` instead
     /// of retrying through the directory.
     pub(crate) fn pin_entry(&self, timestamp: i64) -> Result<Option<PinnedIndexEntry>> {
-        self.ensure_not_retired()?;
         let Some(segment_start) = self.point_lookup_segment_start(timestamp)? else {
             return Ok(None);
         };
@@ -2079,7 +2063,6 @@ impl IndexReader {
     /// Locate or cold-open the index segment covering `timestamp` without
     /// reading an entry or holding a segment guard.
     pub(crate) fn point_segment(&self, timestamp: i64) -> Result<Option<IndexSegmentReader>> {
-        self.ensure_not_retired()?;
         let Some(segment_start) = self.point_lookup_segment_start(timestamp)? else {
             return Ok(None);
         };
@@ -2099,7 +2082,6 @@ impl IndexReader {
         cursor: Option<&IndexEntryPosition>,
         spec: IndexCursorSpec<'_>,
     ) -> Result<Option<IndexCursorEntry>> {
-        self.ensure_not_retired()?;
         spec.validate(self.index_data_size)?;
         let directory = self.directory.clone();
         let ic = self.index_continuous;
@@ -2120,7 +2102,6 @@ impl IndexReader {
         cursor: Option<&IndexEntryPosition>,
         spec: IndexCursorSpec<'_>,
     ) -> Result<Option<IndexCursorEntry>> {
-        self.ensure_not_retired()?;
         spec.validate(self.index_data_size)?;
         let directory = self.directory.clone();
         let ic = self.index_continuous;
@@ -2149,7 +2130,6 @@ impl IndexReader {
         spec: IndexCursorSpec<'_>,
         limit: usize,
     ) -> Result<Vec<IndexCursorEntry>> {
-        self.ensure_not_retired()?;
         spec.validate(self.index_data_size)?;
         if limit == 0 || start_ts > end_ts {
             return Ok(Vec::new());
@@ -2186,7 +2166,6 @@ impl IndexReader {
         spec: IndexCursorSpec<'_>,
         limit: usize,
     ) -> Result<Vec<IndexCursorEntry>> {
-        self.ensure_not_retired()?;
         spec.validate(self.index_data_size)?;
         if limit == 0 || start_ts > end_ts {
             return Ok(Vec::new());
@@ -2264,7 +2243,6 @@ impl IndexReader {
         end_ts: i64,
         filter: Option<&CompiledIndexFilter>,
     ) -> Result<usize> {
-        self.ensure_not_retired()?;
         if let Some(filter) = filter {
             filter.validate_size(self.index_data_size)?;
         }
@@ -2299,7 +2277,6 @@ impl IndexReader {
         filter: Option<&CompiledIndexFilter>,
         mut visit: impl FnMut(IndexEntry) -> Result<()>,
     ) -> Result<()> {
-        self.ensure_not_retired()?;
         if let Some(filter) = filter {
             filter.validate_size(self.index_data_size)?;
         }
@@ -2337,7 +2314,6 @@ impl IndexReader {
         reverse: bool,
         filter: Option<&CompiledIndexFilter>,
     ) -> Result<Option<i64>> {
-        self.ensure_not_retired()?;
         if let Some(filter) = filter {
             filter.validate_size(self.index_data_size)?;
         }
@@ -2399,7 +2375,6 @@ impl IndexReader {
         timestamp: i64,
         f: impl FnOnce(&IndexEntry) -> Result<R>,
     ) -> Result<Option<R>> {
-        self.ensure_not_retired()?;
         let Some(segment_start) = self.point_lookup_segment_start(timestamp)? else {
             return Ok(None);
         };
@@ -3088,7 +3063,6 @@ impl TimeIndex {
     }
 
     pub fn segment_start_for(&self, timestamp: i64) -> Result<i64> {
-        self.index_segments.ensure_not_retired()?;
         let base = self
             .index_segments
             .base_timestamp()?
@@ -3238,7 +3212,6 @@ impl TimeIndex {
     }
 
     fn point_lookup_segment_start(&self, timestamp: i64, ic: bool) -> Result<Option<i64>> {
-        self.index_segments.ensure_not_retired()?;
         if ic {
             match self.segment_start_for(timestamp) {
                 Ok(start) => Ok(Some(start)),
@@ -4117,10 +4090,10 @@ impl TimeIndex {
         creation_base_block_offset: u64,
         archived_range_sink: &mut Option<&mut dyn ArchivedIndexTimestampRangeSink>,
     ) -> Result<IndexSegmentHandle> {
-        self.index_segments.ensure_not_retired()?;
         if self.index_segments.contains_key(&segment_start) {
             return self.open_index_segment(segment_start);
         }
+        self.index_segments.ensure_not_retired()?;
 
         if let Some(latest_key) = self.index_segments.last_key() {
             if let Some(IndexSegmentEntryState::Open(handle)) = self.index_segments.get(&latest_key)
@@ -11316,7 +11289,90 @@ mod tests {
     }
 
     #[test]
-    fn index_reader_range_methods_reject_retired_directory() {
+    fn retired_empty_index_point_lookups_are_noop() {
+        for continuous in [false, true] {
+            let mode = if continuous { "continuous" } else { "sparse" };
+            let sub = fresh_subdir(&format!("retired_empty_point_{mode}"));
+            let size = segment_capacity_size(2);
+            let idx = TimeIndex::new(&sub, size, size, continuous, 0).unwrap();
+            let reader = idx.reader();
+            reader.retire().unwrap();
+
+            assert!(reader.pin_entry(100).unwrap().is_none());
+            assert!(reader.point_segment(100).unwrap().is_none());
+            assert!(reader
+                .with_checked_entry(100, |_| -> Result<()> { panic!("must not read") })
+                .unwrap()
+                .is_none());
+            assert!(idx.find_entry(100).unwrap().is_none());
+            assert!(idx.find_entry_with_index_data(100).unwrap().is_none());
+            assert!(idx
+                .find_visible_entry_with_index_data(100)
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn retired_metadata_segment_calculations_succeed_in_both_flows() {
+        let sparse_sub = fresh_subdir("retired_metadata_sparse");
+        let size = segment_capacity_size(2);
+        let mut sparse = TimeIndex::new(&sparse_sub, size, size, false, 0).unwrap();
+        sparse.add_entry(100, 1_000, 0).unwrap();
+        let sparse_reader = sparse.reader();
+        sparse_reader.retire().unwrap();
+        assert_eq!(
+            sparse_reader.point_lookup_segment_start(100).unwrap(),
+            Some(100)
+        );
+        assert_eq!(
+            sparse.point_lookup_segment_start(100, false).unwrap(),
+            Some(100)
+        );
+        assert_eq!(sparse.segment_start_candidate_for_ts(100), Some(100));
+
+        let continuous_sub = fresh_subdir("retired_metadata_continuous");
+        let mut continuous = TimeIndex::new(&continuous_sub, size, size, true, 0).unwrap();
+        continuous.add_entry(100, 1_000, 0).unwrap();
+        let continuous_reader = continuous.reader();
+        continuous_reader.retire().unwrap();
+        assert_eq!(continuous_reader.segment_start_for(100).unwrap(), 100);
+        assert_eq!(
+            continuous_reader.point_lookup_segment_start(100).unwrap(),
+            Some(100)
+        );
+        assert_eq!(
+            continuous.point_lookup_segment_start(100, true).unwrap(),
+            Some(100)
+        );
+        assert_eq!(continuous.segment_start_for(100).unwrap(), 100);
+        assert_eq!(continuous.entry_index_for(101).unwrap(), 1);
+    }
+
+    #[test]
+    fn retired_reader_read_mapped_rejects_stale_reader() {
+        let sub = fresh_subdir("retired_stale_reader");
+        let size = segment_capacity_size(2);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        idx.add_entry(100, 1_000, 0).unwrap();
+        let reader = idx.reader();
+        let pinned = reader.pin_entry(100).unwrap().expect("entry pinned");
+        reader.retire().unwrap();
+
+        for err in [
+            pinned.reader.start_timestamp().unwrap_err(),
+            pinned.reader.find_exact(100, false).unwrap_err(),
+            pinned
+                .reader
+                .find_visible_entry_with_index_data(100, false)
+                .unwrap_err(),
+        ] {
+            assert!(format!("{err}").contains("retired"), "err: {err}");
+        }
+    }
+
+    #[test]
+    fn index_reader_range_methods_allow_noop_paths_but_reject_mapped_range_after_retire() {
         let sub = fresh_subdir("reader_range_retired");
         let size = segment_capacity_size(2);
         let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
@@ -11324,13 +11380,49 @@ mod tests {
         let reader = idx.reader();
         reader.retire().unwrap();
 
+        // No-op paths that do not touch a mapped segment return normally.
+        assert_eq!(reader.count_visible(0, 0, None).unwrap(), 0);
+        assert_eq!(reader.count_visible(10, 5, None).unwrap(), 0);
+        reader.for_each_visible(0, 0, None, |_| Ok(())).unwrap();
+        reader
+            .for_each_visible(10, 5, None, |_| panic!("empty range must not visit"))
+            .unwrap();
+        assert_eq!(reader.skip_visible(0, 0, 0, false, None).unwrap(), Some(0));
+        assert_eq!(reader.skip_visible(0, 0, 0, true, None).unwrap(), Some(0));
+        assert_eq!(reader.skip_visible(10, 5, 1, false, None).unwrap(), None);
+        assert_eq!(reader.skip_visible(10, 5, 1, true, None).unwrap(), None);
+        assert!(reader
+            .next_entry_at_or_after(10, 5, None, IndexCursorSpec::all())
+            .unwrap()
+            .is_none());
+        assert!(reader
+            .next_entry_at_or_before(10, 5, None, IndexCursorSpec::all())
+            .unwrap()
+            .is_none());
+        assert!(reader
+            .next_entry_batch_at_or_after(100, 100, None, IndexCursorSpec::all(), 0)
+            .unwrap()
+            .is_empty());
+        assert!(reader
+            .next_entry_batch_at_or_before(100, 100, None, IndexCursorSpec::all(), 0)
+            .unwrap()
+            .is_empty());
+
+        // Any path that resolves the mapped segment still fails with retired.
         for err in [
-            reader.count_visible(0, 0, None).unwrap_err(),
-            reader.for_each_visible(0, 0, None, |_| Ok(())).unwrap_err(),
-            reader.skip_visible(0, 0, 0, false, None).unwrap_err(),
+            reader.count_visible(100, 100, None).unwrap_err(),
+            reader
+                .for_each_visible(100, 100, None, |_| Ok(()))
+                .unwrap_err(),
+            reader.skip_visible(100, 100, 1, false, None).unwrap_err(),
+            idx.find_entry(100).unwrap_err(),
         ] {
             assert!(format!("{err}").contains("retired"), "err: {err}");
         }
+        assert!(matches!(
+            reader.next_entry_at_or_after(100, 100, None, IndexCursorSpec::all()),
+            Err(TmslError::InvalidData(_))
+        ));
     }
     // ─── Batch cursor, checked position and eager-scan helpers ───────────
 
