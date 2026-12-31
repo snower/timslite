@@ -136,6 +136,7 @@ impl JournalQueue {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn notify_record_appended(&self) {
         let _ = self.notify.notify_data_available();
     }

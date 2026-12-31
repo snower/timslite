@@ -840,6 +840,7 @@ impl JournalSegment {
             .ok_or_else(|| TmslError::InvalidData("journal segment sequence overflow".into()))
     }
 
+    #[cfg(test)]
     pub(crate) fn wrote_position(&self) -> u64 {
         self.wrote_position
     }

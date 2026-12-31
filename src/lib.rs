@@ -7,8 +7,6 @@
 //! - Time-indexed queries with binary search
 //! - Explicit create/open/drop lifecycle for datasets
 
-// Intentionally unused public helpers are kept for wrapper crates and tests.
-#![allow(dead_code)]
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::wrong_self_convention)]
 //!

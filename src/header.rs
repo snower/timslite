@@ -512,6 +512,7 @@ impl DataFileMetadata {
 
     /// Update min_timestamp, max_timestamp, wrote_position, record_count, total_uncompressed_size in mmap.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub fn write_state_full(
         &mut self,
         mmap: &mut MmapMut,
@@ -539,6 +540,7 @@ impl DataFileMetadata {
     }
 
     /// Update all three pending fields in mmap.
+    #[cfg(test)]
     pub fn write_pending(&mut self, mmap: &mut MmapMut) {
         let state_start = self.state_start();
         write_u64_to_mmap(
@@ -559,6 +561,7 @@ impl DataFileMetadata {
     }
 
     /// Clear pending state in mmap (set to sentinel values).
+    #[cfg(test)]
     pub fn clear_pending(&mut self, mmap: &mut MmapMut) {
         self.pending_block_offset = PENDING_NONE;
         self.pending_wrote_position = 0;
@@ -741,6 +744,7 @@ impl IndexFileMetadata {
     }
 
     /// Update wrote_position in mmap.
+    #[cfg(test)]
     pub fn write_wrote_position(&mut self, mmap: &mut MmapMut, wrote_pos: u64) {
         self.wrote_position = wrote_pos;
         let state_start = self.state_start();

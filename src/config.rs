@@ -447,7 +447,6 @@ pub struct DataSetConfig {
     pub(crate) index_reserved_size: u64,
 }
 
-#[allow(dead_code)]
 impl DataSetConfig {
     pub fn from_store(config: &StoreConfig) -> Self {
         Self {

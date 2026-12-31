@@ -15,6 +15,7 @@ pub fn deflate_compress(data: &[u8], level: u8) -> Result<Vec<u8>> {
 }
 
 /// Decompress deflate-compressed data.
+#[cfg(test)]
 pub fn deflate_decompress(data: &[u8]) -> Result<Vec<u8>> {
     miniz_oxide::inflate::decompress_to_vec(data)
         .map_err(|e| TmslError::DecompressionError(format!("miniz_oxide inflate error: {e:?}")))
@@ -42,6 +43,7 @@ pub(crate) fn zstd_compress_parts(parts: &[&[u8]], level: u8) -> Result<Vec<u8>>
         .map_err(|e| TmslError::CompressionError(format!("zstd encode error: {e}")))
 }
 
+#[cfg(test)]
 pub fn zstd_decompress(data: &[u8]) -> Result<Vec<u8>> {
     zstd::stream::decode_all(data)
         .map_err(|e| TmslError::DecompressionError(format!("zstd decode error: {e}")))
@@ -66,6 +68,7 @@ pub fn compress(data: &[u8], level: u8, compress_type: u8) -> Result<Vec<u8>> {
     }
 }
 
+#[cfg(test)]
 pub fn decompress(data: &[u8], compress_type: u8) -> Result<Vec<u8>> {
     match compress_type {
         COMPRESS_TYPE_ZSTD => zstd_decompress(data),
@@ -198,6 +201,7 @@ fn zstd_window_log_for_output(max_output: usize) -> u32 {
 /// Determine if compression was worthwhile.
 ///
 /// Returns true when the compressed data is smaller than the original.
+#[cfg(test)]
 pub fn should_use_compressed(compressed: &[u8], original: &[u8]) -> bool {
     compressed.len() < original.len()
 }

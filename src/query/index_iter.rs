@@ -23,6 +23,7 @@ enum QueryDirection {
 }
 
 impl IndexQueryIterator {
+    #[cfg(test)]
     pub(crate) fn new(dataset: DataSet, start_ts: i64, end_ts: i64) -> Self {
         Self::new_with_index_filter(dataset, start_ts, end_ts, None)
     }
@@ -70,6 +71,7 @@ impl IndexQueryIterator {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn next_entry(&mut self) -> Result<Option<IndexEntry>> {
         self.next_with(|_dataset, entry| Ok(Some(*entry)))
     }

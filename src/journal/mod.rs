@@ -71,6 +71,7 @@ impl JournalManager {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn key() -> DataSetKey {
         DataSetKey {
             name: JOURNAL_DATASET_NAME.to_string(),
@@ -141,6 +142,7 @@ impl JournalManager {
         ))
     }
 
+    #[cfg(test)]
     pub(crate) fn append_data_write(
         &self,
         identifier: u64,
@@ -150,6 +152,7 @@ impl JournalManager {
         self.append(Self::data_write_record(identifier, entry, index_data))
     }
 
+    #[cfg(test)]
     pub(crate) fn append_data_delete(
         &self,
         identifier: u64,
@@ -158,6 +161,7 @@ impl JournalManager {
         self.append(JournalRecord::data_delete(identifier, entry))
     }
 
+    #[cfg(test)]
     pub(crate) fn append_data_append(
         &self,
         identifier: u64,

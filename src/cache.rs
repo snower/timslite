@@ -700,6 +700,7 @@ impl HotBlockCache {
     }
 
     #[inline]
+    #[cfg(test)]
     pub fn is_hit(&self, cache_scope_id: u64, seg_offset: u64, block_offset: u64) -> bool {
         self.hit_data(cache_scope_id, seg_offset, block_offset)
             .is_some()
@@ -729,6 +730,7 @@ impl HotBlockCache {
     }
 
     /// Extract a single record from the cached block payload.
+    #[cfg(test)]
     pub fn extract_record(&self, in_block_offset: u16) -> Result<(i64, Vec<u8>)> {
         let data = self
             .current_data
@@ -770,6 +772,7 @@ impl HotBlockCache {
         Ok((timestamp, data))
     }
 
+    #[cfg(test)]
     pub fn clear(&mut self) {
         self.current_key = None;
         self.current_data = Weak::new();

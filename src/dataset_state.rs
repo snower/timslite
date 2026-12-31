@@ -226,6 +226,7 @@ impl DatasetStateFile {
         self.snapshot.archived_until_offset
     }
 
+    #[cfg(test)]
     pub(crate) fn is_dirty(&self) -> bool {
         !self.is_flushed
     }

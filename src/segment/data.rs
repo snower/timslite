@@ -148,7 +148,6 @@ pub struct DataSegment {
     pub total_uncompressed_size: u64,
     pub min_timestamp: i64,
     pub max_timestamp: i64,
-    pub created_at: i64,
     pub compress_type: u8,
     /// Runtime access clock, owned by the segment so readers and idle-close
     /// observe one relaxed atomic timestamp.
@@ -208,6 +207,7 @@ impl DataSegment {
     ///
     /// The actual file on disk is truncated to `initial_size` to save disk space.
     /// The header always records `max_file_size` as the standard segment size.
+    #[cfg(test)]
     pub fn create(
         path: &Path,
         file_offset: u64,
@@ -224,6 +224,7 @@ impl DataSegment {
         )
     }
 
+    #[cfg(test)]
     pub fn create_with_compression(
         path: &Path,
         file_offset: u64,
@@ -290,7 +291,6 @@ impl DataSegment {
             total_uncompressed_size: 0,
             min_timestamp: TIMESTAMP_MIN_SENTINEL,
             max_timestamp: TIMESTAMP_MAX_SENTINEL,
-            created_at: metadata.created_at,
             compress_type,
             access_clock: ActivityClock::new(last_access_at),
             mmap: Some(mmap),
@@ -315,6 +315,7 @@ impl DataSegment {
     ///
     /// If the file has a pending block (pending_block_offset != u64::MAX), it is
     /// restored as pending raw state. Reopen does not seal or compress it.
+    #[cfg(test)]
     pub fn open(path: &Path, file_offset: u64, max_file_size: u64) -> Result<Self> {
         Self::open_at(path, file_offset, max_file_size, Instant::now())
     }
@@ -355,7 +356,6 @@ impl DataSegment {
             total_uncompressed_size: metadata.total_uncompressed_size,
             min_timestamp: metadata.min_timestamp,
             max_timestamp: metadata.max_timestamp,
-            created_at: metadata.created_at,
             compress_type: metadata.compress_type,
             access_clock: ActivityClock::new(last_access_at),
             mmap: Some(mmap),
@@ -433,6 +433,7 @@ impl DataSegment {
     ///
     /// This is used for lazy-open after idle-close. Pending blocks are restored
     /// as pending raw state.
+    #[cfg(test)]
     pub fn ensure_open(&mut self, compress_level: u8) -> Result<()> {
         if self.mmap.is_some() {
             return Ok(());
@@ -444,6 +445,7 @@ impl DataSegment {
         self.retired = true;
     }
 
+    #[cfg(test)]
     pub(crate) fn ensure_open_at(
         &mut self,
         _compress_level: u8,
@@ -508,7 +510,7 @@ impl DataSegment {
     /// fails, and cleanup is safe when no mapping is present (for example,
     /// read-only data or a retried close). Idle-close keeps its own retryable
     /// path and is not changed by this entry.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn permanent_close(&mut self) -> Result<()> {
         self.retired = true;
         let flush_result = match self.mmap.as_mut() {
@@ -684,6 +686,7 @@ impl DataSegment {
     ///
     /// If the segment file does not have enough space, returns `Err(TmslError::SegmentFull)`.
     /// The caller (DataSegmentSet) should call `expand()` and retry, or seal+create new segment.
+    #[cfg(test)]
     pub fn append_record(
         &mut self,
         timestamp: i64,
@@ -1605,6 +1608,7 @@ pub(crate) fn record_data_len_at(
 /// How a hot-cache read should handle the entry-local probes.
 enum HotReadProbe<'a> {
     /// Public low-level read: probe only the weak global hot entry.
+    #[cfg(test)]
     WeakOnly,
     /// Projector already probed the weak entry; optionally reuse a lock-scoped
     /// batch scratch block for cache-missing/disabled/oversized fallbacks.
@@ -1664,6 +1668,7 @@ impl DataSegment {
     }
 
     /// Read a record at the given index entry, with HotBlockCache support.
+    #[cfg(test)]
     pub fn read_at_index_with_hot_cache(
         &self,
         cache_scope_id: u64,
@@ -1725,6 +1730,7 @@ impl DataSegment {
 
         if block.header.is_compressed() {
             match &mut probe {
+                #[cfg(test)]
                 HotReadProbe::WeakOnly => {
                     if let Some(block_data) =
                         hot_block.hit_data(cache_scope_id, self.file_offset, entry.block_offset)
@@ -1838,23 +1844,6 @@ impl DataSegment {
         record_data_len_at(block_data.as_ref(), entry.in_block_offset, entry.timestamp)
     }
 
-    /// Read record data_len with HotBlockCache support.
-    pub fn read_record_data_len_with_hot_cache(
-        &self,
-        cache_scope_id: u64,
-        entry: &ReadIndexEntry,
-        cache: Option<&BlockCache>,
-        hot_block: &mut HotBlockCache,
-    ) -> Result<u32> {
-        self.read_record_data_len_with_hot_cache_impl(
-            cache_scope_id,
-            entry,
-            cache,
-            hot_block,
-            HotReadProbe::WeakOnly,
-        )
-    }
-
     /// Read record data_len after the caller already probed this entry's weak
     /// hot entry. The global block cache is still consulted. `scratch` follows
     /// the same batch-scan rules as the record projection.
@@ -1899,6 +1888,7 @@ impl DataSegment {
 
         if block.header.is_compressed() {
             match &mut probe {
+                #[cfg(test)]
                 HotReadProbe::WeakOnly => {
                     if let Some(block_data) =
                         hot_block.hit_data(cache_scope_id, self.file_offset, entry.block_offset)

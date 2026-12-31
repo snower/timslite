@@ -12,10 +12,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::bg::{DataSetFlushTarget, SegmentDirtySink, SegmentFlushQueue, SegmentFlushTarget};
 use crate::cache::{BlockCache, ScanBlockCache};
-use crate::config::{
-    validate_dataset_config_values, validate_index_reserved_size, DataSetConfig,
-    DEFAULT_INDEX_RESERVED_SIZE,
-};
+#[cfg(test)]
+use crate::config::DEFAULT_INDEX_RESERVED_SIZE;
+use crate::config::{validate_dataset_config_values, validate_index_reserved_size, DataSetConfig};
 use crate::dataset_state::{DatasetStateFile, DatasetStateSnapshot};
 use crate::dictionary::{validate_dictionary_name, DatasetDictionary};
 use crate::error::{Result, TmslError};
@@ -112,6 +111,7 @@ impl SharedDatasetState {
         self.lock().archived_until_offset()
     }
 
+    #[cfg(test)]
     fn is_dirty(&self) -> bool {
         self.lock().is_dirty()
     }
@@ -274,6 +274,7 @@ impl DataSetRuntimeContext {
         self
     }
 
+    #[cfg(test)]
     pub(crate) fn read_only() -> Self {
         Self {
             block_cache: None,
@@ -691,11 +692,13 @@ impl DataSet {
         f(&inner)
     }
 
+    #[cfg(test)]
     pub(crate) fn inner_arc(&self) -> Arc<Mutex<DataSetInner>> {
         Arc::clone(&self.inner)
     }
 
     /// Create a new dataset (explicit creation, errors if already exists).
+    #[cfg(test)]
     pub(crate) fn create(
         id: DataSetKey,
         base_dir: PathBuf,
@@ -804,6 +807,7 @@ impl DataSet {
             .map_err(|_| TmslError::InvalidData("queue state flush sink mutex poisoned".into()))
     }
 
+    #[cfg(test)]
     pub(crate) fn sync_flush_target(&self, target: SegmentFlushTarget) -> Result<()> {
         self.with_inner(|inner| inner.sync_flush_target(target))
     }
@@ -1868,6 +1872,7 @@ impl DataSet {
         self.with_open_inner_ref(|inner| inner.inspect())
     }
 
+    #[cfg(test)]
     pub(crate) fn idle_close_segments(&self) -> Result<()> {
         self.with_inner(|inner| inner.idle_close_segments())
     }
@@ -1942,6 +1947,7 @@ impl DataSetInner {
     ///
     /// Parameters are written to the meta file and are **immutable**; they cannot be changed
     /// after creation.
+    #[cfg(test)]
     pub(crate) fn create(
         id: DataSetKey,
         base_dir: PathBuf,
@@ -2403,34 +2409,6 @@ impl DataSetInner {
         queue.extend(queued);
     }
 
-    /// Find the first non-filler index entry in `[start_ts, end_ts]` using the
-    /// cursor-based index seek so the range is never materialized.
-    pub(crate) fn find_next_visible_index_entry(
-        &mut self,
-        start_ts: i64,
-        end_ts: i64,
-    ) -> Result<Option<IndexEntry>> {
-        let (start_ts, end_ts) = self.clamp_query_range(start_ts, end_ts)?;
-        if start_ts > end_ts {
-            return Ok(None);
-        }
-        let mut cursor = None;
-        let mut next_ts = start_ts;
-        loop {
-            let Some((position, entry)) =
-                self.time_index
-                    .next_query_entry_at_or_after(next_ts, end_ts, cursor.as_ref())?
-            else {
-                return Ok(None);
-            };
-            cursor = Some(position);
-            next_ts = entry.timestamp.saturating_add(1);
-            if entry.block_offset != BLOCK_OFFSET_FILLER {
-                return Ok(Some(entry));
-            }
-        }
-    }
-
     #[cfg(test)]
     fn flush_queue_len(&self) -> usize {
         self.runtime_context
@@ -2489,11 +2467,13 @@ impl DataSetInner {
     /// - `latest_written_timestamp.is_none()` or `timestamp > latest_written_timestamp.unwrap()`:
     ///   **normal write**. In continuous mode only materializes filler entries in the previous
     ///   and current edge index segments.
+    #[cfg(test)]
     pub fn write(&mut self, timestamp: i64, data: &[u8]) -> Result<()> {
         self.write_inner(timestamp, data, None)
             .map(run_journal_callbacks)
     }
 
+    #[cfg(test)]
     pub fn write_with_index_data(
         &mut self,
         timestamp: i64,
@@ -2502,18 +2482,6 @@ impl DataSetInner {
     ) -> Result<()> {
         self.validate_explicit_index_data(index_data)?;
         self.write_inner(timestamp, data, Some(index_data))
-            .map(run_journal_callbacks)
-    }
-
-    /// Overwrite a subrange of the custom index region for an existing real
-    /// slot. An empty patch validates the target and is a no-op.
-    pub fn write_index_data(
-        &mut self,
-        timestamp: i64,
-        index_data_offset: i32,
-        index_data: &[u8],
-    ) -> Result<()> {
-        self.write_index_data_inner(timestamp, index_data_offset, index_data)
             .map(run_journal_callbacks)
     }
 
@@ -2621,6 +2589,7 @@ impl DataSetInner {
 
     /// Write a record and invalidate global cache entries affected by
     /// correction/out-of-order index rewrites.
+    #[cfg(test)]
     pub(crate) fn write_with_cache(
         &mut self,
         timestamp: i64,
@@ -2631,6 +2600,7 @@ impl DataSetInner {
             .map(|_| ())
     }
 
+    #[cfg(test)]
     pub(crate) fn write_with_cache_outcome(
         &mut self,
         timestamp: i64,
@@ -2769,11 +2739,13 @@ impl DataSetInner {
         })
     }
 
+    #[cfg(test)]
     pub fn append(&mut self, timestamp: i64, data: &[u8]) -> Result<()> {
         self.append_inner(timestamp, data, None)
             .map(run_journal_callbacks)
     }
 
+    #[cfg(test)]
     pub fn append_with_index_data(
         &mut self,
         timestamp: i64,
@@ -2823,6 +2795,7 @@ impl DataSetInner {
         Ok(None)
     }
 
+    #[cfg(test)]
     pub(crate) fn append_with_cache_outcome(
         &mut self,
         timestamp: i64,
@@ -2931,6 +2904,7 @@ impl DataSetInner {
     /// Non-continuous mode requires an existing index entry at `timestamp`.
     /// Continuous mode may update a real entry, replace a filler, or materialize
     /// a sparse logical hole on demand.
+    #[cfg(test)]
     fn out_of_order_write(
         &mut self,
         timestamp: i64,
@@ -3096,6 +3070,7 @@ impl DataSetInner {
     /// - the dataset is empty
     /// - no entry exists at `timestamp`
     /// - the entry is already a filler (no real data)
+    #[cfg(test)]
     pub fn delete(&mut self, timestamp: i64) -> Result<()> {
         self.delete_inner(timestamp).map(run_journal_callbacks)
     }
@@ -3116,6 +3091,7 @@ impl DataSetInner {
     }
 
     /// Delete a record and invalidate any global cache entry for the old block.
+    #[cfg(test)]
     pub(crate) fn delete_with_cache(
         &mut self,
         timestamp: i64,
@@ -3165,11 +3141,13 @@ impl DataSetInner {
     ///
     /// Returns `Ok(Some((timestamp, data)))` if found, `Ok(None)` if not found
     /// or entry is a filler (deleted or never-written in continuous mode).
+    #[cfg(test)]
     pub fn read(&mut self, timestamp: i64) -> Result<Option<(i64, Vec<u8>)>> {
         let cache = self.scoped_block_cache();
         self.read_with_cache(timestamp, cache.as_deref())
     }
 
+    #[cfg(test)]
     pub(crate) fn read_with_cache(
         &mut self,
         timestamp: i64,
@@ -3209,6 +3187,7 @@ impl DataSetInner {
     }
 
     /// Read the record at latest_written_timestamp without searching backward.
+    #[cfg(test)]
     pub fn read_latest(&mut self) -> Result<Option<(i64, Vec<u8>)>> {
         let timestamp = self.committed_timestamp.load();
         let cache = self.scoped_block_cache();
@@ -3220,6 +3199,7 @@ impl DataSetInner {
     /// The custom bytes are copied only on this path; ordinary point reads use
     /// the entry-only index lookup and do not allocate them.
     #[allow(clippy::type_complexity)]
+    #[cfg(test)]
     pub fn read_with_index_data(
         &mut self,
         timestamp: i64,
@@ -3246,43 +3226,15 @@ impl DataSetInner {
 
     /// Read the latest record with its index data; no fallback when deleted.
     #[allow(clippy::type_complexity)]
+    #[cfg(test)]
     pub fn read_latest_with_index_data(&mut self) -> Result<Option<(i64, Vec<u8>, Vec<u8>)>> {
         self.read_with_index_data(self.committed_timestamp.load())
-    }
-
-    /// Read only a copy of the custom index data for an exact timestamp.
-    pub fn read_index_data(&mut self, timestamp: i64) -> Result<Option<(i64, Vec<u8>)>> {
-        if self.is_timestamp_expired(timestamp)? {
-            return Ok(None);
-        }
-        let Some((entry, index_data)) = self
-            .time_index
-            .find_visible_entry_with_index_data(timestamp)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some((entry.timestamp, index_data)))
-    }
-
-    /// Read the latest written timestamp's custom index data; no fallback.
-    pub fn read_latest_index_data(&mut self) -> Result<Option<(i64, Vec<u8>)>> {
-        self.read_index_data(self.committed_timestamp.load())
-    }
-
-    /// Check if index entry exists for the given timestamp.
-    /// `timestamp` is exact; `-1` is not a latest shortcut.
-    /// Returns true only when the timestamp has visible data.
-    pub fn read_exist(&mut self, timestamp: i64) -> Result<bool> {
-        if self.is_timestamp_expired(timestamp)? {
-            return Ok(false);
-        }
-        let entry = self.time_index.find_entry(timestamp)?;
-        Ok(entry.is_some_and(|entry| entry.block_offset != BLOCK_OFFSET_FILLER))
     }
 
     /// Read the logical data length for a timestamp.
     /// `timestamp` is exact; `-1` is not a latest shortcut.
     /// Returns Some(data_len) if record exists, None if not found, filler, or expired.
+    #[cfg(test)]
     pub fn read_length(&mut self, timestamp: i64) -> Result<Option<u32>> {
         if self.is_timestamp_expired(timestamp)? {
             return Ok(None);
@@ -3305,93 +3257,15 @@ impl DataSetInner {
         Ok(Some(data_len))
     }
 
-    /// Read a record at an exact timestamp when its index data matches.
-    pub fn read_with_index_filter(
-        &mut self,
-        timestamp: i64,
-        index_filter: &CompiledIndexFilter,
-    ) -> Result<Option<(i64, Vec<u8>)>> {
-        index_filter.validate_size(self.config.index_data_size)?;
-        if self.is_timestamp_expired(timestamp)? {
-            return Ok(None);
-        }
-        let Some(entry) = self
-            .time_index
-            .find_entry_with_index_filter(timestamp, index_filter)?
-        else {
-            return Ok(None);
-        };
-        let re = ReadIndexEntry {
-            timestamp: entry.timestamp,
-            block_offset: entry.block_offset,
-            in_block_offset: entry.in_block_offset,
-        };
-        let cache = self.scoped_block_cache();
-        // `read_at_index` validates the record timestamp against `entry`.
-        let (ts, data) = self.segments.read_at_index(&re, cache.as_deref())?;
-        Ok(Some((ts, data)))
-    }
-
-    /// Read the latest record only when its index data matches; never searches
-    /// backward to an earlier matching record.
-    pub fn read_latest_with_index_filter(
-        &mut self,
-        index_filter: &CompiledIndexFilter,
-    ) -> Result<Option<(i64, Vec<u8>)>> {
-        index_filter.validate_size(self.config.index_data_size)?;
-        self.read_with_index_filter(self.committed_timestamp.load(), index_filter)
-    }
-
-    /// Check whether an exact timestamp has visible data matching `filter`.
-    pub fn read_exist_with_index_filter(
-        &mut self,
-        timestamp: i64,
-        index_filter: &CompiledIndexFilter,
-    ) -> Result<bool> {
-        index_filter.validate_size(self.config.index_data_size)?;
-        if self.is_timestamp_expired(timestamp)? {
-            return Ok(false);
-        }
-        Ok(self
-            .time_index
-            .find_entry_with_index_filter(timestamp, index_filter)?
-            .is_some())
-    }
-
-    /// Read the logical data length for an exact timestamp whose index data
-    /// matches `filter`.
-    pub fn read_length_with_index_filter(
-        &mut self,
-        timestamp: i64,
-        index_filter: &CompiledIndexFilter,
-    ) -> Result<Option<u32>> {
-        index_filter.validate_size(self.config.index_data_size)?;
-        if self.is_timestamp_expired(timestamp)? {
-            return Ok(None);
-        }
-        let Some(entry) = self
-            .time_index
-            .find_entry_with_index_filter(timestamp, index_filter)?
-        else {
-            return Ok(None);
-        };
-        let re = ReadIndexEntry {
-            timestamp: entry.timestamp,
-            block_offset: entry.block_offset,
-            in_block_offset: entry.in_block_offset,
-        };
-        let cache = self.scoped_block_cache();
-        let data_len = self.segments.read_record_data_len(&re, cache.as_deref())?;
-        Ok(Some(data_len))
-    }
-
     /// Count visible records in the inclusive range without reading data segments.
+    #[cfg(test)]
     pub fn count(&mut self, start_ts: i64, end_ts: i64) -> Result<usize> {
         self.count_visible_index_entries(start_ts, end_ts, None)
     }
 
     /// Count visible records whose index data matches, without reading data
     /// segments.
+    #[cfg(test)]
     pub fn count_with_index_filter(
         &mut self,
         start_ts: i64,
@@ -3404,6 +3278,7 @@ impl DataSetInner {
 
     /// Shared count scan: clamp the retention range first, then let the index
     /// count one segment at a time without a per-entry cursor lookup.
+    #[cfg(test)]
     fn count_visible_index_entries(
         &mut self,
         start_ts: i64,
@@ -3419,6 +3294,7 @@ impl DataSetInner {
             .count_visible_entries_in_range(start_ts, end_ts, index_filter)
     }
 
+    #[cfg(test)]
     pub(crate) fn read_entry_with_hot_cache(
         &mut self,
         entry: &IndexEntry,
@@ -3444,6 +3320,7 @@ impl DataSetInner {
         Ok(Some(record))
     }
 
+    #[cfg(test)]
     pub(crate) fn try_read_entry_from_hot_cache(
         &self,
         entry: &IndexEntry,
@@ -3468,6 +3345,7 @@ impl DataSetInner {
         Ok(Some(record))
     }
 
+    #[cfg(test)]
     fn read_entry_data_len_with_hot_cache_inner(
         segments: &mut DataSegmentSet,
         cache: Option<&BlockCache>,
@@ -3505,6 +3383,7 @@ impl DataSetInner {
         )
     }
 
+    #[cfg(test)]
     fn try_read_entry_data_len_from_hot_cache_inner(
         segments: &DataSegmentSet,
         entry: &IndexEntry,
@@ -3536,6 +3415,7 @@ impl DataSetInner {
         Self::try_read_entry_data_len_from_hot_cache_inner(&self.segments, entry, hot_block)
     }
 
+    #[cfg(test)]
     fn project_entry_data_len_inner(
         segments: &mut DataSegmentSet,
         cache_context: (u64, &DataSetRuntimeContext),
@@ -3578,6 +3458,7 @@ impl DataSetInner {
         Ok(Some(data_len))
     }
 
+    #[cfg(test)]
     fn project_entry_record_inner(
         segments: &mut DataSegmentSet,
         cache_context: (u64, &DataSetRuntimeContext),
@@ -3621,6 +3502,7 @@ impl DataSetInner {
 
     /// Query records in the time range [start_ts, end_ts].
     /// Filler entries (sentinel block_offset) are skipped.
+    #[cfg(test)]
     pub fn query(&mut self, start_ts: i64, end_ts: i64) -> Result<Vec<(i64, Vec<u8>)>> {
         let (start_ts, end_ts) = self.clamp_query_range(start_ts, end_ts)?;
         if start_ts > end_ts {
@@ -3675,6 +3557,7 @@ impl DataSetInner {
 
     /// Query records in [start_ts, end_ts] whose index data matches.
     /// Non-matching candidates never reach the data segment.
+    #[cfg(test)]
     pub fn query_with_index_filter(
         &mut self,
         start_ts: i64,
@@ -3742,6 +3625,7 @@ impl DataSetInner {
     }
 
     /// Advance the cursor-based query scan without materializing the range.
+    #[cfg(test)]
     fn next_query_entry(
         &mut self,
         end_ts: i64,
@@ -3759,6 +3643,7 @@ impl DataSetInner {
         Ok(Some(entry))
     }
 
+    #[cfg(test)]
     fn next_filtered_query_entry(
         &mut self,
         end_ts: i64,
@@ -3780,6 +3665,7 @@ impl DataSetInner {
         Ok(Some(entry))
     }
 
+    #[cfg(test)]
     pub fn query_index_entries(&mut self, start_ts: i64, end_ts: i64) -> Result<Vec<IndexEntry>> {
         let (start_ts, end_ts) = self.clamp_query_range(start_ts, end_ts)?;
         if start_ts > end_ts {
@@ -3788,6 +3674,7 @@ impl DataSetInner {
         self.time_index.query(start_ts, end_ts)
     }
 
+    #[cfg(test)]
     pub fn query_index_entries_with_index_filter(
         &mut self,
         start_ts: i64,
@@ -3816,6 +3703,7 @@ impl DataSetInner {
     /// Returns bitmap as byte array. Bit i represents (start_ts + i).
     /// Bit is 1 if visible data exists, 0 otherwise.
     /// Bitmap allocation is capped at 4 MiB.
+    #[cfg(test)]
     pub fn query_exist(&mut self, start_ts: i64, end_ts: i64) -> Result<Vec<u8>> {
         if start_ts > end_ts {
             return Ok(Vec::new());
@@ -3858,6 +3746,7 @@ impl DataSetInner {
     /// Check visible data existence in [start_ts, end_ts] whose index data
     /// matches. The bitmap keeps its original `start_ts` origin; retention only
     /// moves the scan start.
+    #[cfg(test)]
     pub fn query_exist_with_index_filter(
         &mut self,
         start_ts: i64,
@@ -3907,6 +3796,7 @@ impl DataSetInner {
 
     /// Query data lengths for timestamps in [start_ts, end_ts].
     /// Returns Vec<(timestamp, data_len)> for valid records only (skips filler).
+    #[cfg(test)]
     pub fn query_length(&mut self, start_ts: i64, end_ts: i64) -> Result<Vec<(i64, u32)>> {
         let (start_ts, end_ts) = self.clamp_query_range(start_ts, end_ts)?;
         if start_ts > end_ts {
@@ -3942,6 +3832,7 @@ impl DataSetInner {
 
     /// Query data lengths for matching records in [start_ts, end_ts].
     /// Non-matching candidates never reach the data segment.
+    #[cfg(test)]
     pub fn query_length_with_index_filter(
         &mut self,
         start_ts: i64,
@@ -4144,6 +4035,7 @@ impl DataSetInner {
     }
 
     /// Get the last used time.
+    #[cfg(test)]
     pub fn last_used_at(&self) -> Instant {
         self.shared_state.last_used_at()
     }
@@ -4182,6 +4074,7 @@ impl DataSetInner {
     /// Clamp an inclusive query range to the data retention window.
     /// Returns (effective_start, effective_end). When retention is disabled
     /// (or legacy mode has no latest write), returns the original range.
+    #[cfg(test)]
     fn clamp_query_range(&self, start_ts: i64, end_ts: i64) -> Result<(i64, i64)> {
         match self.retention_threshold()? {
             Some(threshold) => Ok((start_ts.max(threshold), end_ts)),
@@ -4194,6 +4087,7 @@ impl DataSetInner {
         self.shared_state.retention_threshold()
     }
 
+    #[cfg(test)]
     fn is_timestamp_expired(&self, timestamp: i64) -> Result<bool> {
         self.shared_state.is_expired(timestamp)
     }

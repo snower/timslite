@@ -26,6 +26,7 @@ impl ActivityClock {
         *ACTIVITY_START + Duration::from_nanos(self.0.load(Ordering::Relaxed))
     }
 
+    #[cfg(test)]
     pub(crate) fn set(&self, at: Instant) {
         self.0.store(
             at.saturating_duration_since(*ACTIVITY_START).as_nanos() as u64,
@@ -59,6 +60,7 @@ pub fn read_u16_le(buf: &[u8; 2]) -> u16 {
 
 /// Write a little-endian u16 into a 2-byte buffer.
 #[inline]
+#[cfg(test)]
 pub fn write_u16_le(buf: &mut [u8; 2], v: u16) {
     buf.copy_from_slice(&v.to_le_bytes());
 }
@@ -71,6 +73,7 @@ pub fn read_u32_le(buf: &[u8; 4]) -> u32 {
 
 /// Write a little-endian u32 into a 4-byte buffer.
 #[inline]
+#[cfg(test)]
 pub fn write_u32_le(buf: &mut [u8; 4], v: u32) {
     buf.copy_from_slice(&v.to_le_bytes());
 }
@@ -83,6 +86,7 @@ pub fn read_i64_le(buf: &[u8; 8]) -> i64 {
 
 /// Write a little-endian i64 into an 8-byte buffer.
 #[inline]
+#[cfg(test)]
 pub fn write_i64_le(buf: &mut [u8; 8], v: i64) {
     buf.copy_from_slice(&v.to_le_bytes());
 }
@@ -95,6 +99,7 @@ pub fn read_u64_le(buf: &[u8; 8]) -> u64 {
 
 /// Write a little-endian u64 into an 8-byte buffer.
 #[inline]
+#[cfg(test)]
 pub fn write_u64_le(buf: &mut [u8; 8], v: u64) {
     buf.copy_from_slice(&v.to_le_bytes());
 }

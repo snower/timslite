@@ -591,6 +591,7 @@ impl Drop for ExclusiveFileCleanup {
 
 impl IndexSegment {
     /// Create a new index segment file at `base_dir/{start_timestamp}`.
+    #[cfg(test)]
     pub fn create(
         base_dir: &Path,
         start_timestamp: i64,
@@ -755,6 +756,7 @@ impl IndexSegment {
     }
 
     /// Open an existing index segment by path.
+    #[cfg(test)]
     pub fn open(
         path: &Path,
         start_timestamp: i64,
@@ -814,6 +816,7 @@ impl IndexSegment {
     }
 
     /// Append an index entry to the segment.
+    #[cfg(test)]
     pub fn append_entry(&mut self, entry: &IndexEntry) -> Result<()> {
         self.append_entry_with_index_data(entry, None)
     }
@@ -1009,6 +1012,7 @@ impl IndexSegment {
     /// Insert an already encoded slot at `entry_index`, shifting later full slots
     /// (including custom bytes and padding) to the right. Growth is capped at the
     /// nominal maximum capacity.
+    #[cfg(test)]
     pub(crate) fn insert_raw_slot_at(&mut self, entry_index: usize, bytes: &[u8]) -> Result<()> {
         self.validate_raw_slot_insert(entry_index, bytes)?;
         if self.wrote_count >= self.max_entries_capacity()? {
@@ -1021,6 +1025,7 @@ impl IndexSegment {
         self.insert_raw_slot_assuming_capacity(entry_index, bytes)
     }
 
+    #[cfg(test)]
     fn validate_raw_slot_insert(&self, entry_index: usize, bytes: &[u8]) -> Result<()> {
         if bytes.len() != self.entry_stride {
             return Err(TmslError::InvalidData(format!(
@@ -1040,6 +1045,7 @@ impl IndexSegment {
 
     /// Shift and store a slot; the caller must have validated bounds and made
     /// sure `entries_capacity > wrote_count`.
+    #[cfg(test)]
     fn insert_raw_slot_assuming_capacity(
         &mut self,
         entry_index: usize,
@@ -1073,12 +1079,6 @@ impl IndexSegment {
 
     pub(crate) fn first_timestamp_cached(&self) -> Option<i64> {
         self.read_timestamp_at_index(0)
-    }
-
-    /// Expand the segment file by doubling (up to max_file_size).
-    /// Unmaps → set_len → remaps → recalculates entries_capacity.
-    pub fn expand(&mut self) -> Result<()> {
-        self.expand_with_resize().map_err(|failure| failure.error)
     }
 
     /// Scoped growth entry point that preserves locally captured Closed
@@ -1424,6 +1424,7 @@ impl IndexSegment {
 
     /// Binary search: find entry index with timestamp == target_ts.
     /// Returns Some(entry_index) if found, None otherwise.
+    #[cfg(test)]
     pub fn find_entry_index(&self, target_ts: i64) -> Option<usize> {
         let mmap = self.mmap.as_ref()?;
         if self.wrote_count == 0 {
@@ -1460,6 +1461,7 @@ impl IndexSegment {
 
     /// Continuous-safe find entry index: O(1) direct calculation in continuous mode,
     /// falls back to binary search for non-continuous mode.
+    #[cfg(test)]
     pub fn find_entry_index_cs(
         &self,
         target_ts: i64,
@@ -1780,6 +1782,7 @@ impl IndexSegment {
     }
 
     /// Find one exact slot together with a copy of its custom region.
+    #[cfg(test)]
     pub(crate) fn find_entry_with_index_data_cs(
         &self,
         target_ts: i64,
@@ -1792,6 +1795,7 @@ impl IndexSegment {
     /// Find one exact visible (non-filler) slot and copy its custom region.
     ///
     /// Filler slots are skipped without allocating their custom bytes.
+    #[cfg(test)]
     pub(crate) fn find_visible_entry_with_index_data_cs(
         &self,
         target_ts: i64,
@@ -2160,6 +2164,7 @@ impl IndexSegment {
     /// Decode failures are skipped so a malformed slot does not abort the scan;
     /// the timestamp read still gates the end bound. Shared by
     /// [`Self::query_range_cs`] and the streaming bitmap path.
+    #[cfg(test)]
     pub(crate) fn for_each_entry_in_range(
         &self,
         start_ts: i64,
@@ -2190,6 +2195,7 @@ impl IndexSegment {
     }
 
     /// Continuous-safe range query: O(1) starting index in continuous mode.
+    #[cfg(test)]
     pub fn query_range_cs(
         &self,
         start_ts: i64,
@@ -2236,6 +2242,7 @@ impl IndexSegment {
         self.fail_next_resize_remap_dropping_mapping = true;
     }
 
+    #[cfg(test)]
     pub fn ensure_open(&mut self) -> Result<()> {
         if self.mmap.is_some() {
             return Ok(());
@@ -2249,6 +2256,7 @@ impl IndexSegment {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn idle_close(&mut self) -> Result<()> {
         self.sync()?;
         self.close_after_sync();
@@ -2263,6 +2271,7 @@ impl IndexSegment {
 
     /// Unmap during permanent shutdown after a successful sync, or without
     /// syncing a read-only mapping.
+    #[cfg(test)]
     pub(crate) fn close_for_shutdown(&mut self) {
         self.mmap = None;
         self.is_flushed = true;
@@ -2361,10 +2370,12 @@ impl Drop for IndexSegment {
 pub(crate) struct IndexSegmentMeta {
     pub path: std::path::PathBuf,
     pub start_timestamp: i64,
+    #[cfg(test)]
     pub entries_capacity: usize,
     pub wrote_count: usize, // record_count from header, enables O(1) range check without opening file
     pub header_size: u64,
     pub base_block_offset: u64,
+    #[cfg(test)]
     pub index_data_size: u32,
     pub first_timestamp: Option<i64>,
     pub last_timestamp: Option<i64>,
@@ -2372,6 +2383,7 @@ pub(crate) struct IndexSegmentMeta {
 
 impl IndexSegmentMeta {
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub fn new(
         path: std::path::PathBuf,
         start_timestamp: i64,
@@ -2398,22 +2410,24 @@ impl IndexSegmentMeta {
     pub fn new_with_timestamp_range(
         path: std::path::PathBuf,
         start_timestamp: i64,
-        entries_capacity: usize,
+        _entries_capacity: usize,
         wrote_count: usize,
         header_size: u64,
         base_block_offset: u64,
-        index_data_size: u32,
+        _index_data_size: u32,
         first_timestamp: Option<i64>,
         last_timestamp: Option<i64>,
     ) -> Self {
         Self {
             path,
             start_timestamp,
-            entries_capacity,
+            #[cfg(test)]
+            entries_capacity: _entries_capacity,
             wrote_count,
             header_size,
             base_block_offset,
-            index_data_size,
+            #[cfg(test)]
+            index_data_size: _index_data_size,
             first_timestamp,
             last_timestamp,
         }

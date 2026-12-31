@@ -450,11 +450,13 @@ impl IndexSegmentReader {
         Ok(seg)
     }
 
+    #[cfg(test)]
     pub(crate) fn start_timestamp(&self) -> Result<i64> {
         let seg = self.read_mapped()?;
         Ok(seg.start_timestamp)
     }
 
+    #[cfg(test)]
     pub(crate) fn find_exact(
         &self,
         timestamp: i64,
@@ -464,6 +466,7 @@ impl IndexSegmentReader {
         Ok(seg.find_exact_cs(timestamp, index_continuous))
     }
 
+    #[cfg(test)]
     pub(crate) fn find_visible_entry_with_index_data(
         &self,
         timestamp: i64,
@@ -503,6 +506,7 @@ impl IndexSegmentReader {
 /// Pinned point lookup: the owning segment handle plus the exact entry decoded
 /// from it, without holding the directory lock or a segment lock across calls.
 pub(crate) struct PinnedIndexEntry {
+    #[cfg(test)]
     pub(crate) reader: IndexSegmentReader,
     pub(crate) entry: IndexEntry,
 }
@@ -677,6 +681,7 @@ impl IndexDirectory {
         Ok(old)
     }
 
+    #[cfg(test)]
     pub(crate) fn remove(&self, key: &i64) -> Option<IndexSegmentEntryState> {
         let mut state = self
             .inner
@@ -815,6 +820,7 @@ impl IndexDirectory {
     /// attempts sync first and retains the old mapping for any segment whose
     /// sync fails; all remaining segments are still attempted and the first
     /// error is returned.
+    #[cfg(test)]
     pub(crate) fn close_all(&self, read_only: bool) -> Result<()> {
         self.retire()?;
         let handles = self.open_entries_snapshot();
@@ -832,6 +838,7 @@ impl IndexDirectory {
         }
     }
 
+    #[cfg(test)]
     fn close_open_segment_for_shutdown(
         &self,
         key: i64,
@@ -1948,6 +1955,7 @@ impl IndexReader {
     /// Permanently retire the shared directory and unmap every open index
     /// segment. `read_only` skips sync before unmapping. See
     /// [`IndexDirectory::close_all`].
+    #[cfg(test)]
     pub(crate) fn close_all(&self, read_only: bool) -> Result<()> {
         self.directory.close_all(read_only)
     }
@@ -2070,6 +2078,7 @@ impl IndexReader {
 
     /// Consume at most `limit` reverse cursor entries without materializing the
     /// whole range. `limit == 0` returns an empty batch without scanning.
+    #[cfg(test)]
     pub(crate) fn next_entry_batch_at_or_before(
         &self,
         start_ts: i64,
@@ -2368,6 +2377,7 @@ impl TimeIndex {
         self.open_index_segments().count()
     }
 
+    #[cfg(test)]
     pub(crate) fn closed_len(&self) -> usize {
         self.closed_index_segment_metas().count()
     }
@@ -2556,6 +2566,7 @@ impl TimeIndex {
         )
     }
 
+    #[cfg(test)]
     fn segment_reader(&self, handle: IndexSegmentHandle) -> IndexSegmentReader {
         IndexSegmentReader::new(
             handle,
@@ -2577,6 +2588,7 @@ impl TimeIndex {
             .map(|(start, _)| *start)
     }
 
+    #[cfg(test)]
     fn segment_keys_for_range(&self, start_ts: i64, end_ts: i64) -> Vec<i64> {
         let directory = self
             .index_segments
@@ -2599,6 +2611,7 @@ impl TimeIndex {
     }
 
     /// Create a new TimeIndex.
+    #[cfg(test)]
     pub fn new(
         base_dir: &Path,
         segment_size: u64,
@@ -2677,6 +2690,7 @@ impl TimeIndex {
     }
 
     /// Add an entry directly to the mmap-backed index segment.
+    #[cfg(test)]
     pub fn add_entry(
         &mut self,
         timestamp: i64,
@@ -2686,6 +2700,7 @@ impl TimeIndex {
         self.add_entry_with_archived_range_sink(timestamp, block_offset, in_block_offset, None)
     }
 
+    #[cfg(test)]
     pub(crate) fn add_entry_with_archived_range_sink(
         &mut self,
         timestamp: i64,
@@ -2734,6 +2749,7 @@ impl TimeIndex {
     }
 
     /// Add a real entry in continuous mode without materializing full middle gaps.
+    #[cfg(test)]
     pub fn add_sparse_continuous_entry(
         &mut self,
         previous_latest: Option<i64>,
@@ -2997,6 +3013,7 @@ impl TimeIndex {
             seg.find_exact_cs(timestamp, ic)
         };
         Ok(entry.map(|entry| PinnedIndexEntry {
+            #[cfg(test)]
             reader: IndexSegmentReader::new(
                 handle,
                 self.index_continuous,
@@ -3031,6 +3048,7 @@ impl TimeIndex {
     ///
     /// Filler slots are rejected before the predicate runs and the caller
     /// validates the filter width against the dataset index width.
+    #[cfg(test)]
     pub(crate) fn find_entry_with_index_filter(
         &self,
         timestamp: i64,
@@ -3053,6 +3071,7 @@ impl TimeIndex {
     }
 
     /// Find an exact entry and copy its custom index region in one lookup.
+    #[cfg(test)]
     pub(crate) fn find_entry_with_index_data(
         &self,
         timestamp: i64,
@@ -3072,6 +3091,7 @@ impl TimeIndex {
 
     /// Find an exact visible (non-filler) entry and copy its custom index
     /// region. Filler slots are skipped without copying their custom bytes.
+    #[cfg(test)]
     pub(crate) fn find_visible_entry_with_index_data(
         &self,
         timestamp: i64,
@@ -3175,6 +3195,7 @@ impl TimeIndex {
     /// (i.e. when old_entry.block_offset != BLOCK_OFFSET_FILLER).
     ///
     /// Returns Err(NotFound) if no entry exists at `timestamp`.
+    #[cfg(test)]
     pub fn update_entry(
         &mut self,
         timestamp: i64,
@@ -3242,6 +3263,7 @@ impl TimeIndex {
     /// Insert or overwrite a sparse (non-continuous) index entry without moving
     /// payload data. Returns the previous entry when the timestamp already
     /// existed, or `None` for a newly inserted timestamp.
+    #[cfg(test)]
     pub(crate) fn upsert_sparse_entry(
         &mut self,
         timestamp: i64,
@@ -3937,6 +3959,7 @@ impl TimeIndex {
     /// Uses the same per-segment opening order, open errors and invalid-slot
     /// skip as [`Self::query`], but hands each entry to `visit` instead of
     /// materializing a `Vec<IndexEntry>`.
+    #[cfg(test)]
     pub(crate) fn for_each_entry_in_range(
         &mut self,
         start_ts: i64,
@@ -3954,6 +3977,7 @@ impl TimeIndex {
 
     /// Query entries in the time range [start_ts, end_ts].
     /// In continuous mode, uses O(1) direct calculation for segment lookups.
+    #[cfg(test)]
     pub fn query(&mut self, start_ts: i64, end_ts: i64) -> Result<Vec<IndexEntry>> {
         let mut results = Vec::new();
         self.for_each_entry_in_range(start_ts, end_ts, |entry| {
@@ -3971,6 +3995,7 @@ impl TimeIndex {
     /// re-locate it. Filler rejection, filter evaluation, the first
     /// out-of-range termination and failable slot decoding mirror the cursor
     /// scan.
+    #[cfg(test)]
     pub(crate) fn count_visible_entries_in_range(
         &mut self,
         start_ts: i64,
@@ -4001,6 +4026,7 @@ impl TimeIndex {
     /// once, the lower bound moves monotonically across segments, filler entries
     /// are rejected, and slot decoding is failable. The visitor runs before the
     /// next slot is decoded so index errors keep the cursor scan's ordering.
+    #[cfg(test)]
     pub(crate) fn for_each_visible_entry_in_range(
         &mut self,
         start_ts: i64,
@@ -4025,6 +4051,7 @@ impl TimeIndex {
 
     /// Stream visible filtered entries in `[start_ts, end_ts]` one segment at
     /// a time, evaluating the filter on the borrowed slot before the visit.
+    #[cfg(test)]
     pub(crate) fn for_each_visible_filtered_entry_in_range(
         &mut self,
         start_ts: i64,
@@ -4048,6 +4075,7 @@ impl TimeIndex {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn next_query_entry_at_or_after(
         &mut self,
         start_ts: i64,
@@ -4074,6 +4102,7 @@ impl TimeIndex {
         Ok(matched.map(|matched| (matched.position, matched.entry)))
     }
 
+    #[cfg(test)]
     pub(crate) fn next_query_entry_at_or_before(
         &mut self,
         start_ts: i64,
@@ -4100,6 +4129,7 @@ impl TimeIndex {
         Ok(matched.map(|matched| (matched.position, matched.entry)))
     }
 
+    #[cfg(test)]
     pub(crate) fn next_filtered_query_entry_at_or_after(
         &mut self,
         start_ts: i64,
@@ -4127,6 +4157,7 @@ impl TimeIndex {
         Ok(matched.map(|matched| (matched.position, matched.entry)))
     }
 
+    #[cfg(test)]
     pub(crate) fn next_filtered_query_entry_at_or_before(
         &mut self,
         start_ts: i64,
@@ -4157,6 +4188,7 @@ impl TimeIndex {
     /// Permanently retire the shared index directory and unmap every open
     /// index segment. `read_only` skips sync before unmapping. See
     /// [`IndexDirectory::close_all`].
+    #[cfg(test)]
     pub(crate) fn close_all(&self, read_only: bool) -> Result<()> {
         self.index_segments.close_all(read_only)
     }
@@ -4331,6 +4363,7 @@ impl TimeIndex {
 
     /// Load existing index segments from disk.
     /// Index files are in the `index/` subdirectory.
+    #[cfg(test)]
     pub fn load_existing(
         base_dir: &Path,
         segment_size: u64,

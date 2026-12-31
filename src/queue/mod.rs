@@ -456,6 +456,7 @@ impl ConsumerStateFile {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn is_flushed(&self) -> bool {
         self.is_flushed
     }
@@ -488,6 +489,7 @@ impl ConsumerStateFile {
     }
 
     /// Find pending entry by timestamp.
+    #[cfg(test)]
     pub fn find_pending(&self, timestamp: i64) -> Option<&PendingEntry> {
         self.pending_entries
             .iter()
@@ -657,6 +659,7 @@ impl ConsumerStateFile {
         self.processed_ts
     }
 
+    #[cfg(test)]
     pub fn pending_count(&self) -> usize {
         self.pending_entries.len()
     }

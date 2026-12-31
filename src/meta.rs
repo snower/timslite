@@ -55,6 +55,7 @@ pub struct DataSetMeta {
 
 impl DataSetMeta {
     /// Create a new meta (for new datasets, immutable after creation).
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         data_segment_size: u64,

@@ -20,7 +20,9 @@ use crate::header::{DataFileMetadata, TIMESTAMP_MAX_SENTINEL, TIMESTAMP_MIN_SENT
 pub use self::data::{DataSegment, ReadIndexEntry};
 use self::data::{DataSegment as DS, SegmentLifecycle as SL};
 
-use crate::cache::{BlockCache, CacheKey, HotBlockCache, ScanBlockCache};
+use crate::cache::{BlockCache, CacheKey};
+#[cfg(test)]
+use crate::cache::{HotBlockCache, ScanBlockCache};
 
 #[cfg(test)]
 pub(crate) mod test_hooks {
@@ -100,7 +102,6 @@ pub(crate) mod test_hooks {
 pub(crate) struct DataSegmentMeta {
     pub path: PathBuf,
     pub file_offset: u64,
-    pub file_size: u64,
     pub min_timestamp: i64,
     pub max_timestamp: i64,
     pub record_count: u64,
@@ -183,7 +184,6 @@ impl DataSegmentMeta {
         Self {
             path: seg.path.clone(),
             file_offset: seg.file_offset,
-            file_size: seg.file_size,
             min_timestamp: seg.min_timestamp,
             max_timestamp: seg.max_timestamp,
             record_count: seg.record_count,
@@ -391,12 +391,14 @@ impl DataSegmentReader {
         (absolute_offset / self.runtime.segment_size) * self.runtime.segment_size
     }
 
+    #[cfg(test)]
     fn directory_read(&self) -> Result<RwLockReadGuard<'_, BTreeMap<u64, DataSegmentEntry>>> {
         self.segments
             .read()
             .map_err(|_| TmslError::InvalidData("data segment directory lock poisoned".into()))
     }
 
+    #[cfg(test)]
     fn ensure_not_revoked(&self) -> Result<()> {
         if self.runtime.is_revoked() {
             return Err(TmslError::InvalidData(
@@ -523,6 +525,7 @@ impl DataSegmentReader {
         seg.read_at_index(self.runtime.cache_scope_id(), &rel_entry, cache)
     }
 
+    #[cfg(test)]
     pub(crate) fn read_at_index_with_hot_cache_for_scan(
         &self,
         entry: &crate::segment::data::ReadIndexEntry,
@@ -564,23 +567,7 @@ impl DataSegmentReader {
         )
     }
 
-    pub(crate) fn read_at_index_with_hot_cache(
-        &self,
-        entry: &crate::segment::data::ReadIndexEntry,
-        cache: Option<&BlockCache>,
-        hot_block: &mut HotBlockCache,
-    ) -> Result<(i64, Vec<u8>)> {
-        let reader = self.open_read_segment(entry.block_offset)?;
-        let rel_entry = reader.relative_entry(entry)?;
-        let seg = reader.lock_read_first_use()?;
-        seg.read_at_index_with_hot_cache(
-            self.runtime.cache_scope_id(),
-            &rel_entry,
-            cache,
-            hot_block,
-        )
-    }
-
+    #[cfg(test)]
     pub(crate) fn read_at_index_with_hot_cache_after_probe(
         &self,
         entry: &crate::segment::data::ReadIndexEntry,
@@ -600,6 +587,7 @@ impl DataSegmentReader {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn read_record_data_len(
         &self,
         entry: &crate::segment::data::ReadIndexEntry,
@@ -611,6 +599,7 @@ impl DataSegmentReader {
         seg.read_record_data_len(self.runtime.cache_scope_id(), &rel_entry, cache)
     }
 
+    #[cfg(test)]
     pub(crate) fn read_record_data_len_with_hot_cache_for_scan(
         &self,
         entry: &crate::segment::data::ReadIndexEntry,
@@ -651,23 +640,7 @@ impl DataSegmentReader {
         )
     }
 
-    pub(crate) fn read_record_data_len_with_hot_cache(
-        &self,
-        entry: &crate::segment::data::ReadIndexEntry,
-        cache: Option<&BlockCache>,
-        hot_block: &mut HotBlockCache,
-    ) -> Result<u32> {
-        let reader = self.open_read_segment(entry.block_offset)?;
-        let rel_entry = reader.relative_entry(entry)?;
-        let seg = reader.lock_read_first_use()?;
-        seg.read_record_data_len_with_hot_cache(
-            self.runtime.cache_scope_id(),
-            &rel_entry,
-            cache,
-            hot_block,
-        )
-    }
-
+    #[cfg(test)]
     pub(crate) fn read_record_data_len_with_hot_cache_after_probe(
         &self,
         entry: &crate::segment::data::ReadIndexEntry,
@@ -687,6 +660,7 @@ impl DataSegmentReader {
         )
     }
 
+    #[cfg(test)]
     fn resolve_read_segment(
         &self,
         absolute_offset: u64,
@@ -708,6 +682,7 @@ impl DataSegmentReader {
     /// Returns `Ok(None)` only when a resolved open handle lost its mapping
     /// before the guard check (for example, concurrent idle-close). Real
     /// lookup, lock, I/O, and format errors remain `Err`.
+    #[cfg(test)]
     fn resolve_read_segment_if_mapped(
         &self,
         absolute_offset: u64,
@@ -822,6 +797,7 @@ impl DataSegmentSet {
             })
     }
 
+    #[cfg(test)]
     pub(crate) fn closed_segments(&self) -> impl Iterator<Item = DataSegmentMeta> {
         let metas: Vec<DataSegmentMeta> = {
             let segments = self
@@ -850,6 +826,7 @@ impl DataSegmentSet {
             .count()
     }
 
+    #[cfg(test)]
     pub(crate) fn closed_len(&self) -> usize {
         let segments = self
             .segments
@@ -1125,12 +1102,11 @@ impl DataSegmentSet {
                 }
                 if let Some(stem) = p.file_stem().and_then(|n| n.to_str()) {
                     if let Ok(offset) = stem.parse::<u64>() {
-                        let file_size = std::fs::metadata(&p)?.len();
+                        std::fs::metadata(&p)?;
                         let stats = read_segment_stats(&p);
                         metas.push(DataSegmentMeta {
                             path: p,
                             file_offset: offset,
-                            file_size,
                             min_timestamp: stats.min_timestamp,
                             max_timestamp: stats.max_timestamp,
                             record_count: stats.record_count,
@@ -1169,6 +1145,7 @@ impl DataSegmentSet {
     // ─── Write operations ────────────────────────────────────────────────
 
     /// Append a record. Returns (segment_offset, block_relative_offset, in_block_offset).
+    #[cfg(test)]
     pub fn append(&mut self, timestamp: i64, data: &[u8]) -> Result<(u64, u64, u16)> {
         self.append_with_archive_sink(timestamp, data, None)
     }
@@ -1358,6 +1335,7 @@ impl DataSegmentSet {
     }
 
     /// Get the segment size configuration.
+    #[cfg(test)]
     pub fn segment_size(&self) -> u64 {
         self.segment_size
     }
@@ -1512,6 +1490,7 @@ impl DataSegmentSet {
         self.reader().read_at_index(entry, cache)
     }
 
+    #[cfg(test)]
     pub(crate) fn read_at_index_with_hot_cache_for_scan(
         &self,
         entry: &crate::segment::data::ReadIndexEntry,
@@ -1531,17 +1510,7 @@ impl DataSegmentSet {
         )
     }
 
-    /// Find the segment and read the record with HotBlockCache support.
-    pub fn read_at_index_with_hot_cache(
-        &self,
-        entry: &crate::segment::data::ReadIndexEntry,
-        cache: Option<&BlockCache>,
-        hot_block: &mut HotBlockCache,
-    ) -> Result<(i64, Vec<u8>)> {
-        self.reader()
-            .read_at_index_with_hot_cache(entry, cache, hot_block)
-    }
-
+    #[cfg(test)]
     pub(crate) fn read_at_index_with_hot_cache_after_probe(
         &self,
         entry: &crate::segment::data::ReadIndexEntry,
@@ -1554,6 +1523,7 @@ impl DataSegmentSet {
     }
 
     /// Find the segment and read only the record data_len (lightweight).
+    #[cfg(test)]
     pub fn read_record_data_len(
         &self,
         entry: &crate::segment::data::ReadIndexEntry,
@@ -1562,6 +1532,7 @@ impl DataSegmentSet {
         self.reader().read_record_data_len(entry, cache)
     }
 
+    #[cfg(test)]
     pub(crate) fn read_record_data_len_with_hot_cache_for_scan(
         &self,
         entry: &crate::segment::data::ReadIndexEntry,
@@ -1581,17 +1552,7 @@ impl DataSegmentSet {
         )
     }
 
-    /// Find the segment and read record data_len with HotBlockCache support.
-    pub fn read_record_data_len_with_hot_cache(
-        &self,
-        entry: &crate::segment::data::ReadIndexEntry,
-        cache: Option<&BlockCache>,
-        hot_block: &mut HotBlockCache,
-    ) -> Result<u32> {
-        self.reader()
-            .read_record_data_len_with_hot_cache(entry, cache, hot_block)
-    }
-
+    #[cfg(test)]
     pub(crate) fn read_record_data_len_with_hot_cache_after_probe(
         &self,
         entry: &crate::segment::data::ReadIndexEntry,
@@ -1808,13 +1769,11 @@ mod tests {
         )
         .unwrap();
         seg.idle_close(set.compress_level).unwrap();
-        let file_size = set.initial_segment_size;
         directory_mut(set).insert(
             file_offset,
             DataSegmentEntry::Closed(DataSegmentMeta {
                 path: path.clone(),
                 file_offset,
-                file_size,
                 min_timestamp: TIMESTAMP_MIN_SENTINEL,
                 max_timestamp: TIMESTAMP_MAX_SENTINEL,
                 record_count: 0,

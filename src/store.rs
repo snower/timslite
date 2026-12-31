@@ -145,7 +145,8 @@ pub struct Store {
     max_identifier: u64,
     identifier_to_key: HashMap<u64, DataSetKey>,
     read_only: bool,
-    store_lock: Option<File>,
+    // Own the writer lock until the Store is dropped.
+    _store_lock: Option<File>,
 }
 
 impl Store {
@@ -329,7 +330,7 @@ impl Store {
             max_identifier,
             identifier_to_key,
             read_only,
-            store_lock,
+            _store_lock: store_lock,
         };
 
         // Start background tasks (or just the executor)
@@ -888,7 +889,7 @@ impl Drop for Store {
             bg.stop();
         }
         // Revoke dictionary state for every registered dataset before the
-        // writer lock is released when the `store_lock` field drops. Snapshot
+        // writer lock is released when the `_store_lock` field drops. Snapshot
         // the registry first so the dataset mutex is never acquired while
         // holding the registry lock.
         let datasets: Vec<Arc<DataSet>> = match self.datasets.read() {
