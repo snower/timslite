@@ -64,7 +64,7 @@
 
 **批量长度查询**: [`query_length` 按段扫描](docs/superpowers/specs/2026-12-11-query-length-segment-scan-design.md)，逐条交错执行索引解码和长度读取。
 
-**批量记录查询**: [`query` 按段扫描](docs/superpowers/specs/2026-12-11-query-record-segment-scan-design.md)，精确时间戳范围保留原游标路径。
+**批量记录查询**: [`query` 按段扫描](docs/superpowers/specs/2026-12-11-query-record-segment-scan-design.md)，精确时间戳范围保留原游标路径。索引选条后，本地不可变热块命中无需访问数据 mmap。
 
 **分段空闲关闭**: [后台任务](docs/design/background-and-cache.md)按普通 Dataset 的每个数据段、索引段独立回收空闲 mmap，不影响 Dataset handle。段访问时间与 [API 活动时间](docs/design/query-iterator.md)共用时钟基准，各自以非负原子偏移记录；段回收不使用 API 活动时间，惰性查询在同一已打开的索引段或数据段内继续读取时不刷新。Journal 不参与此策略。
 

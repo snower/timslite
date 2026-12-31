@@ -98,7 +98,6 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Duration;
 
     use crate::segment::test_hooks;
     use crate::util::ACTIVITY_START;
@@ -172,7 +171,7 @@ mod tests {
     }
 
     #[test]
-    fn hot_block_does_not_mask_idle_closed_data_segment() {
+    fn hot_block_serves_local_hit_after_idle_closed_data_segment() {
         let (_store, ds) = open_iter_dataset("closed_hot", 64 * 1024 * 1024, 4096);
         let payload = vec![0xAB; 20_000];
         for ts in 1..=20 {
@@ -181,12 +180,27 @@ mod tests {
 
         let mut iter = ds.query_iter(1, 2).unwrap();
         assert_eq!(iter.next_entry().unwrap(), Some((1, payload.clone())));
-        let stale = *ACTIVITY_START;
-        ds.set_data_segment_last_access_for_test(stale);
-        ds.set_idle_close_now_for_test(Some(stale + Duration::from_secs(120)));
-        ds.idle_close_expired_segments(Duration::from_secs(60))
-            .unwrap();
-        ds.set_idle_close_now_for_test(None);
+        ds.idle_close_data_segments_for_test().unwrap();
+        assert!(ds.data_segment_access_times_for_test().is_empty());
+        test_hooks::reset_find_or_open_segment_calls();
+        assert_eq!(iter.next_entry().unwrap(), Some((2, payload.clone())));
+        assert_eq!(test_hooks::find_or_open_segment_calls(), 0);
+        assert!(
+            ds.data_segment_access_times_for_test().is_empty(),
+            "local hot hit must not reopen or refresh the data segment"
+        );
+        assert_eq!(ds.read(2).unwrap(), Some((2, payload)));
+    }
+
+    #[test]
+    fn lazy_iterator_miss_on_idle_closed_data_segment_reports_mmap_error() {
+        let (_store, ds) = open_iter_dataset("closed_miss", 64 * 1024 * 1024, 4096);
+        for ts in 1..=3 {
+            ds.write(ts, b"raw").unwrap();
+        }
+        let mut iter = ds.query_iter(1, 3).unwrap();
+        assert_eq!(iter.next_entry().unwrap(), Some((1, b"raw".to_vec())));
+        ds.idle_close_data_segments_for_test().unwrap();
         assert!(ds.data_segment_access_times_for_test().is_empty());
         test_hooks::reset_find_or_open_segment_calls();
         assert!(matches!(
@@ -194,7 +208,7 @@ mod tests {
             Err(crate::TmslError::MmapError(_))
         ));
         assert_eq!(test_hooks::find_or_open_segment_calls(), 0);
-        assert_eq!(ds.read(2).unwrap(), Some((2, payload)));
+        assert!(ds.data_segment_access_times_for_test().is_empty());
     }
 
     #[test]

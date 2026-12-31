@@ -911,35 +911,11 @@ impl DataSet {
         if entry.is_filler() || self.shared_state.is_expired(entry.timestamp)? {
             return Ok(None);
         }
-        // Resolve a new segment before taking a segment guard. Within the
-        // current segment the iterator uses its existing handle directly.
-        let replacement = if last
-            .as_ref()
-            .is_some_and(|segment| segment.contains_offset(entry.block_offset))
-        {
-            None
-        } else {
-            match self.data_reader.open_read_segment(entry.block_offset) {
-                Ok(segment) => Some(segment),
-                Err(TmslError::NotFound(_)) if self.shared_state.is_expired(entry.timestamp)? => {
-                    return Ok(None);
-                }
-                Err(error) => return Err(error),
-            }
-        };
-        let switched = replacement.is_some();
-        let segment = match replacement {
-            Some(opened) => last.insert(opened),
-            None => last.as_ref().expect("current scan data segment"),
-        };
-        let data = segment.lock_read()?;
-        if switched {
-            segment.refresh_access(&data);
-        }
-
         let key = self
             .data_reader
             .cache_key_for_absolute_offset(entry.block_offset);
+        // A local hot-block hit is self-contained: it needs neither the
+        // current data mapping nor an access refresh, even after idle-close.
         if let Some(bytes) = hot.hit_data(
             key.cache_scope_id,
             key.segment_file_offset,
@@ -947,6 +923,28 @@ impl DataSet {
         ) {
             return decode(entry, bytes.as_slice()).map(Some);
         }
+
+        // Resolve a new segment before taking a segment guard. Within the
+        // current segment the iterator uses its existing handle directly.
+        let switched = !last
+            .as_ref()
+            .is_some_and(|segment| segment.contains_offset(entry.block_offset));
+        let segment: &OpenDataSegmentReader = if switched {
+            match self.data_reader.open_read_segment(entry.block_offset) {
+                Ok(segment) => last.insert(segment),
+                Err(TmslError::NotFound(_)) if self.shared_state.is_expired(entry.timestamp)? => {
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            last.as_ref().expect("current scan data segment")
+        };
+        let data = if switched {
+            segment.lock_read_first_use()?
+        } else {
+            segment.lock_read()?
+        };
         if let Some(bytes) = scratch.as_deref_mut().and_then(|scratch| scratch.hit(&key)) {
             return decode(entry, bytes).map(Some);
         }
@@ -1307,7 +1305,7 @@ impl DataSet {
             }
             Err(error) => return Err(error),
         };
-        let data = segment.lock_read()?;
+        let data = segment.lock_read_first_use()?;
         let key = self
             .data_reader
             .cache_key_for_absolute_offset(selected.block_offset);
@@ -1316,7 +1314,6 @@ impl DataSet {
             block_offset: key.block_offset,
             in_block_offset: selected.in_block_offset,
         };
-        segment.refresh_access(&data);
         read(&data, key.cache_scope_id, &relative, metadata).map(Some)
     }
 
@@ -1904,6 +1901,10 @@ impl DataSet {
 
     pub(crate) fn set_idle_close_now_for_test(&self, now: Option<Instant>) {
         self.shared_state.set_idle_close_now_for_test(now);
+    }
+
+    pub(crate) fn idle_close_data_segments_for_test(&self) -> Result<()> {
+        self.with_inner(|inner| inner.segments.idle_close_all())
     }
 
     pub(crate) fn set_data_segment_last_access_for_test(&self, at: Instant) {

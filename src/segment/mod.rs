@@ -426,8 +426,12 @@ impl OpenDataSegmentReader {
         Ok(guard)
     }
 
-    pub(crate) fn refresh_access(&self, segment: &DataSegment) {
-        DataSegmentSet::touch_segment_access(segment);
+    /// Take a read guard for a newly acquired/foreground segment and refresh
+    /// its foreground access time.
+    pub(crate) fn lock_read_first_use(&self) -> Result<RwLockReadGuard<'_, DataSegment>> {
+        let guard = self.lock_read()?;
+        DataSegmentSet::touch_segment_access(&guard);
+        Ok(guard)
     }
 
     fn relative_entry(
@@ -693,8 +697,7 @@ impl DataSegmentReader {
     ) -> Result<(i64, Vec<u8>)> {
         let reader = self.open_read_segment(entry.block_offset)?;
         let rel_entry = reader.relative_entry(entry)?;
-        let seg = reader.lock_read()?;
-        reader.refresh_access(&seg);
+        let seg = reader.lock_read_first_use()?;
         seg.read_at_index(self.runtime.cache_scope_id(), &rel_entry, cache)
     }
 
@@ -777,8 +780,7 @@ impl DataSegmentReader {
     ) -> Result<(i64, Vec<u8>)> {
         let reader = self.open_read_segment(entry.block_offset)?;
         let rel_entry = reader.relative_entry(entry)?;
-        let seg = reader.lock_read()?;
-        reader.refresh_access(&seg);
+        let seg = reader.lock_read_first_use()?;
         seg.read_at_index_with_hot_cache(
             self.runtime.cache_scope_id(),
             &rel_entry,
@@ -813,8 +815,7 @@ impl DataSegmentReader {
     ) -> Result<u32> {
         let reader = self.open_read_segment(entry.block_offset)?;
         let rel_entry = reader.relative_entry(entry)?;
-        let seg = reader.lock_read()?;
-        reader.refresh_access(&seg);
+        let seg = reader.lock_read_first_use()?;
         seg.read_record_data_len(self.runtime.cache_scope_id(), &rel_entry, cache)
     }
 
@@ -896,8 +897,7 @@ impl DataSegmentReader {
     ) -> Result<u32> {
         let reader = self.open_read_segment(entry.block_offset)?;
         let rel_entry = reader.relative_entry(entry)?;
-        let seg = reader.lock_read()?;
-        reader.refresh_access(&seg);
+        let seg = reader.lock_read_first_use()?;
         seg.read_record_data_len_with_hot_cache(
             self.runtime.cache_scope_id(),
             &rel_entry,

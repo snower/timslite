@@ -165,6 +165,28 @@ mod tests {
     }
 
     #[test]
+    fn hot_block_serves_local_length_hit_after_idle_closed_data_segment() {
+        let (_store, ds) = open_iter_dataset("closed_hot_length", 64 * 1024 * 1024, 4096);
+        let payload = vec![0xAB; 20_000];
+        for ts in 1..=20 {
+            ds.write(ts, &payload).unwrap();
+        }
+
+        let mut iter = ds.query_length_iter(1, 2).unwrap();
+        assert_eq!(iter.next_entry().unwrap(), Some((1, 20_000)));
+        ds.idle_close_data_segments_for_test().unwrap();
+        assert!(ds.data_segment_access_times_for_test().is_empty());
+        test_hooks::reset_find_or_open_segment_calls();
+        assert_eq!(iter.next_entry().unwrap(), Some((2, 20_000)));
+        assert_eq!(test_hooks::find_or_open_segment_calls(), 0);
+        assert!(
+            ds.data_segment_access_times_for_test().is_empty(),
+            "local hot hit must not reopen or refresh the data segment"
+        );
+        assert_eq!(ds.read(2).unwrap(), Some((2, payload)));
+    }
+
+    #[test]
     fn lazy_length_iterator_same_raw_segment_skips_access_refresh() {
         let (_store, ds) = open_iter_dataset("raw_length_iter", 64 * 1024 * 1024, 4 * 1024 * 1024);
         for ts in 1..=3 {
