@@ -20,7 +20,7 @@ use crate::dataset_state::{DatasetStateFile, DatasetStateSnapshot};
 use crate::dictionary::{validate_dictionary_name, DatasetDictionary};
 use crate::error::{Result, TmslError};
 use crate::header::{TIMESTAMP_MAX_SENTINEL, TIMESTAMP_MIN_SENTINEL};
-use crate::index::segment::{last_entry_timestamp, IndexEntry, IndexSegment, BLOCK_OFFSET_FILLER};
+use crate::index::segment::{last_entry_timestamp, IndexEntry, BLOCK_OFFSET_FILLER};
 use crate::index::{
     ArchivedIndexTimestampRangeSink, IndexCursorEntry, IndexCursorSpec, IndexEntryPosition,
     IndexEntryReadGuard, IndexForwardWriter, IndexReader, PreparedIndexDataUpdate, TimeIndex,
@@ -3419,208 +3419,6 @@ impl DataSetInner {
             .count_visible_entries_in_range(start_ts, end_ts, index_filter)
     }
 
-    pub(crate) fn next_query_index_entry_from_position(
-        &mut self,
-        start_ts: i64,
-        end_ts: i64,
-        cursor: Option<IndexEntryPosition>,
-    ) -> Result<Option<(IndexEntryPosition, IndexEntry)>> {
-        self.ensure_open()?;
-        if start_ts > end_ts {
-            return Ok(None);
-        }
-        self.time_index
-            .next_query_entry_at_or_after(start_ts, end_ts, cursor.as_ref())
-    }
-
-    pub(crate) fn previous_query_index_entry_from_position(
-        &mut self,
-        start_ts: i64,
-        end_ts: i64,
-        cursor: Option<IndexEntryPosition>,
-    ) -> Result<Option<(IndexEntryPosition, IndexEntry)>> {
-        self.ensure_open()?;
-        if start_ts > end_ts {
-            return Ok(None);
-        }
-        self.time_index
-            .next_query_entry_at_or_before(start_ts, end_ts, cursor.as_ref())
-    }
-
-    pub(crate) fn next_filtered_query_index_entry_from_position(
-        &mut self,
-        start_ts: i64,
-        end_ts: i64,
-        cursor: Option<IndexEntryPosition>,
-        index_filter: &CompiledIndexFilter,
-    ) -> Result<Option<(IndexEntryPosition, IndexEntry)>> {
-        self.ensure_open()?;
-        if start_ts > end_ts {
-            return Ok(None);
-        }
-        self.time_index.next_filtered_query_entry_at_or_after(
-            start_ts,
-            end_ts,
-            cursor.as_ref(),
-            index_filter,
-        )
-    }
-
-    pub(crate) fn previous_filtered_query_index_entry_from_position(
-        &mut self,
-        start_ts: i64,
-        end_ts: i64,
-        cursor: Option<IndexEntryPosition>,
-        index_filter: &CompiledIndexFilter,
-    ) -> Result<Option<(IndexEntryPosition, IndexEntry)>> {
-        self.ensure_open()?;
-        if start_ts > end_ts {
-            return Ok(None);
-        }
-        self.time_index.next_filtered_query_entry_at_or_before(
-            start_ts,
-            end_ts,
-            cursor.as_ref(),
-            index_filter,
-        )
-    }
-
-    pub(crate) fn skip_query_index_entries_forward(
-        &mut self,
-        next_ts: i64,
-        end_ts: i64,
-        count: usize,
-    ) -> Result<Option<i64>> {
-        self.skip_query_index_entries_forward_impl(next_ts, end_ts, count, None)
-    }
-
-    pub(crate) fn skip_query_index_entries_forward_filtered(
-        &mut self,
-        next_ts: i64,
-        end_ts: i64,
-        count: usize,
-        index_filter: &CompiledIndexFilter,
-    ) -> Result<Option<i64>> {
-        self.skip_query_index_entries_forward_impl(next_ts, end_ts, count, Some(index_filter))
-    }
-
-    fn skip_query_index_entries_forward_impl(
-        &mut self,
-        mut next_ts: i64,
-        end_ts: i64,
-        count: usize,
-        index_filter: Option<&CompiledIndexFilter>,
-    ) -> Result<Option<i64>> {
-        self.ensure_open()?;
-        if next_ts > end_ts {
-            return Ok(None);
-        }
-        if count == 0 {
-            return Ok(Some(next_ts));
-        }
-
-        let mut skipped = 0usize;
-        let mut cursor = None;
-        loop {
-            let next = match index_filter {
-                Some(filter) => self.time_index.next_filtered_query_entry_at_or_after(
-                    next_ts,
-                    end_ts,
-                    cursor.as_ref(),
-                    filter,
-                )?,
-                None => self.time_index.next_query_entry_at_or_after(
-                    next_ts,
-                    end_ts,
-                    cursor.as_ref(),
-                )?,
-            };
-            let Some((position, entry)) = next else {
-                return Ok(None);
-            };
-            cursor = Some(position);
-            next_ts = match entry.timestamp.checked_add(1) {
-                Some(next) => next,
-                None => return Ok(None),
-            };
-            if entry.is_filler() {
-                continue;
-            }
-            skipped += 1;
-            if skipped == count {
-                return Ok(Some(next_ts));
-            }
-        }
-    }
-
-    pub(crate) fn skip_query_index_entries_reverse(
-        &mut self,
-        start_ts: i64,
-        end_ts: i64,
-        count: usize,
-    ) -> Result<Option<i64>> {
-        self.skip_query_index_entries_reverse_impl(start_ts, end_ts, count, None)
-    }
-
-    pub(crate) fn skip_query_index_entries_reverse_filtered(
-        &mut self,
-        start_ts: i64,
-        end_ts: i64,
-        count: usize,
-        index_filter: &CompiledIndexFilter,
-    ) -> Result<Option<i64>> {
-        self.skip_query_index_entries_reverse_impl(start_ts, end_ts, count, Some(index_filter))
-    }
-
-    fn skip_query_index_entries_reverse_impl(
-        &mut self,
-        start_ts: i64,
-        mut end_ts: i64,
-        count: usize,
-        index_filter: Option<&CompiledIndexFilter>,
-    ) -> Result<Option<i64>> {
-        self.ensure_open()?;
-        if start_ts > end_ts {
-            return Ok(None);
-        }
-        if count == 0 {
-            return Ok(Some(end_ts));
-        }
-
-        let mut skipped = 0usize;
-        let mut cursor = None;
-        loop {
-            let next = match index_filter {
-                Some(filter) => self.time_index.next_filtered_query_entry_at_or_before(
-                    start_ts,
-                    end_ts,
-                    cursor.as_ref(),
-                    filter,
-                )?,
-                None => self.time_index.next_query_entry_at_or_before(
-                    start_ts,
-                    end_ts,
-                    cursor.as_ref(),
-                )?,
-            };
-            let Some((position, entry)) = next else {
-                return Ok(None);
-            };
-            cursor = Some(position);
-            end_ts = match entry.timestamp.checked_sub(1) {
-                Some(previous) => previous,
-                None => return Ok(None),
-            };
-            if entry.is_filler() {
-                continue;
-            }
-            skipped += 1;
-            if skipped == count {
-                return Ok(Some(end_ts));
-            }
-        }
-    }
-
     pub(crate) fn read_entry_with_hot_cache(
         &mut self,
         entry: &IndexEntry,
@@ -3641,45 +3439,6 @@ impl DataSetInner {
             cache.as_deref(),
             hot_block,
             scratch,
-        )?;
-        Self::ensure_entry_record_timestamp(entry, record.0)?;
-        Ok(Some(record))
-    }
-
-    pub(crate) fn read_entry_with_hot_cache_lazy(
-        &mut self,
-        entry: &IndexEntry,
-        hot_block: &mut HotBlockCache,
-        last_data_segment_offset: &mut Option<u64>,
-    ) -> Result<Option<(i64, Vec<u8>)>> {
-        if entry.block_offset == BLOCK_OFFSET_FILLER {
-            return Ok(None);
-        }
-        let key = self
-            .segments
-            .cache_key_for_absolute_offset(entry.block_offset);
-        if let Some(block_data) = hot_block.hit_data(
-            key.cache_scope_id,
-            key.segment_file_offset,
-            key.block_offset,
-        ) {
-            let record =
-                HotBlockCache::extract_record_from(block_data.as_slice(), entry.in_block_offset)?;
-            Self::ensure_entry_record_timestamp(entry, record.0)?;
-            return Ok(Some(record));
-        }
-        let re = ReadIndexEntry {
-            timestamp: entry.timestamp,
-            block_offset: entry.block_offset,
-            in_block_offset: entry.in_block_offset,
-        };
-        let cache = self.scoped_block_cache();
-        let record = self.segments.read_at_index_with_hot_cache_for_lazy_iter(
-            &re,
-            key.segment_file_offset,
-            cache.as_deref(),
-            hot_block,
-            last_data_segment_offset,
         )?;
         Self::ensure_entry_record_timestamp(entry, record.0)?;
         Ok(Some(record))
@@ -3775,48 +3534,6 @@ impl DataSetInner {
         hot_block: &HotBlockCache,
     ) -> Result<Option<u32>> {
         Self::try_read_entry_data_len_from_hot_cache_inner(&self.segments, entry, hot_block)
-    }
-
-    pub(crate) fn read_entry_data_len_with_hot_cache_lazy(
-        &mut self,
-        entry: &IndexEntry,
-        hot_block: &mut HotBlockCache,
-        last_data_segment_offset: &mut Option<u64>,
-    ) -> Result<Option<u32>> {
-        if entry.block_offset == BLOCK_OFFSET_FILLER {
-            return Ok(None);
-        }
-        let key = self
-            .segments
-            .cache_key_for_absolute_offset(entry.block_offset);
-        if let Some(block_data) = hot_block.hit_data(
-            key.cache_scope_id,
-            key.segment_file_offset,
-            key.block_offset,
-        ) {
-            let (record_timestamp, data_len) = HotBlockCache::read_record_header_from(
-                block_data.as_slice(),
-                entry.in_block_offset,
-            )?;
-            Self::ensure_entry_record_timestamp(entry, record_timestamp)?;
-            return Ok(Some(data_len));
-        }
-        let re = ReadIndexEntry {
-            timestamp: entry.timestamp,
-            block_offset: entry.block_offset,
-            in_block_offset: entry.in_block_offset,
-        };
-        let cache = self.scoped_block_cache();
-        let data_len = self
-            .segments
-            .read_record_data_len_with_hot_cache_for_lazy_iter(
-                &re,
-                key.segment_file_offset,
-                cache.as_deref(),
-                hot_block,
-                last_data_segment_offset,
-            )?;
-        Ok(Some(data_len))
     }
 
     fn project_entry_data_len_inner(
@@ -4419,10 +4136,6 @@ impl DataSetInner {
             .and_then(|(_, last_timestamp)| last_timestamp);
 
         latest_closed.into_iter().chain(latest_open).max()
-    }
-
-    fn last_open_index_entry_timestamp(seg: &IndexSegment) -> Option<i64> {
-        seg.last_timestamp_cached()
     }
 
     /// Get the base directory.

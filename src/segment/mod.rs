@@ -701,36 +701,6 @@ impl DataSegmentReader {
         seg.read_at_index(self.runtime.cache_scope_id(), &rel_entry, cache)
     }
 
-    pub(crate) fn read_at_index_with_hot_cache_for_lazy_iter(
-        &self,
-        entry: &crate::segment::data::ReadIndexEntry,
-        segment_file_offset: u64,
-        cache: Option<&BlockCache>,
-        hot_block: &mut HotBlockCache,
-        last_data_segment_offset: &mut Option<u64>,
-    ) -> Result<(i64, Vec<u8>)> {
-        self.ensure_not_revoked()?;
-        let cache_scope_id = self.runtime.cache_scope_id();
-        let handle = self.resolve_read_segment(
-            entry.block_offset,
-            segment_file_offset,
-            last_data_segment_offset,
-        )?;
-        let seg = read_open_segment(&handle)?;
-        let rel_entry = crate::segment::data::ReadIndexEntry {
-            timestamp: entry.timestamp,
-            block_offset: entry.block_offset - seg.file_offset,
-            in_block_offset: entry.in_block_offset,
-        };
-        seg.read_at_index_with_hot_cache_after_probe(
-            cache_scope_id,
-            &rel_entry,
-            cache,
-            hot_block,
-            None,
-        )
-    }
-
     pub(crate) fn read_at_index_with_hot_cache_for_scan(
         &self,
         entry: &crate::segment::data::ReadIndexEntry,
@@ -817,36 +787,6 @@ impl DataSegmentReader {
         let rel_entry = reader.relative_entry(entry)?;
         let seg = reader.lock_read_first_use()?;
         seg.read_record_data_len(self.runtime.cache_scope_id(), &rel_entry, cache)
-    }
-
-    pub(crate) fn read_record_data_len_with_hot_cache_for_lazy_iter(
-        &self,
-        entry: &crate::segment::data::ReadIndexEntry,
-        segment_file_offset: u64,
-        cache: Option<&BlockCache>,
-        hot_block: &mut HotBlockCache,
-        last_data_segment_offset: &mut Option<u64>,
-    ) -> Result<u32> {
-        self.ensure_not_revoked()?;
-        let cache_scope_id = self.runtime.cache_scope_id();
-        let handle = self.resolve_read_segment(
-            entry.block_offset,
-            segment_file_offset,
-            last_data_segment_offset,
-        )?;
-        let seg = read_open_segment(&handle)?;
-        let rel_entry = crate::segment::data::ReadIndexEntry {
-            timestamp: entry.timestamp,
-            block_offset: entry.block_offset - seg.file_offset,
-            in_block_offset: entry.in_block_offset,
-        };
-        seg.read_record_data_len_with_hot_cache_after_probe(
-            cache_scope_id,
-            &rel_entry,
-            cache,
-            hot_block,
-            None,
-        )
     }
 
     pub(crate) fn read_record_data_len_with_hot_cache_for_scan(
@@ -1771,23 +1711,6 @@ impl DataSegmentSet {
         self.reader().pin_scan_read(entry, previous_segment_offset)
     }
 
-    pub(crate) fn read_at_index_with_hot_cache_for_lazy_iter(
-        &self,
-        entry: &crate::segment::data::ReadIndexEntry,
-        segment_file_offset: u64,
-        cache: Option<&BlockCache>,
-        hot_block: &mut HotBlockCache,
-        last_data_segment_offset: &mut Option<u64>,
-    ) -> Result<(i64, Vec<u8>)> {
-        self.reader().read_at_index_with_hot_cache_for_lazy_iter(
-            entry,
-            segment_file_offset,
-            cache,
-            hot_block,
-            last_data_segment_offset,
-        )
-    }
-
     pub(crate) fn read_at_index_with_hot_cache_for_scan(
         &self,
         entry: &crate::segment::data::ReadIndexEntry,
@@ -1836,24 +1759,6 @@ impl DataSegmentSet {
         cache: Option<&BlockCache>,
     ) -> Result<u32> {
         self.reader().read_record_data_len(entry, cache)
-    }
-
-    pub(crate) fn read_record_data_len_with_hot_cache_for_lazy_iter(
-        &self,
-        entry: &crate::segment::data::ReadIndexEntry,
-        segment_file_offset: u64,
-        cache: Option<&BlockCache>,
-        hot_block: &mut HotBlockCache,
-        last_data_segment_offset: &mut Option<u64>,
-    ) -> Result<u32> {
-        self.reader()
-            .read_record_data_len_with_hot_cache_for_lazy_iter(
-                entry,
-                segment_file_offset,
-                cache,
-                hot_block,
-                last_data_segment_offset,
-            )
     }
 
     pub(crate) fn read_record_data_len_with_hot_cache_for_scan(

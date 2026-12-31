@@ -112,12 +112,6 @@ impl QueueNotifier {
         Ok(())
     }
 
-    pub(crate) fn notify_data_available_best_effort(&self) {
-        if self.notify_waiters().is_ok() {
-            self.run_callbacks();
-        }
-    }
-
     pub(crate) fn run_callbacks(&self) {
         let mut ready = Vec::new();
         let Ok(mut callbacks) = self.callbacks.lock() else {

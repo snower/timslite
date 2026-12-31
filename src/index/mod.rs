@@ -1338,30 +1338,6 @@ where
     )
 }
 
-fn cursor_next_filtered_at_or_after<F>(
-    directory: &IndexDirectory,
-    ic: bool,
-    lookup: &mut F,
-    start_ts: i64,
-    end_ts: i64,
-    cursor: Option<&IndexEntryPosition>,
-    filter: &CompiledIndexFilter,
-) -> Result<Option<IndexCursorMatch>>
-where
-    F: FnMut(i64, bool) -> Result<Option<IndexSegmentReader>>,
-{
-    cursor_next_forward(
-        directory,
-        ic,
-        lookup,
-        start_ts,
-        end_ts,
-        cursor,
-        true,
-        Some(filter),
-    )
-}
-
 fn cursor_next_batch_forward<F>(
     directory: &IndexDirectory,
     ic: bool,
@@ -1522,32 +1498,6 @@ where
         cursor,
         spec.visible_only,
         spec.filter,
-        limit,
-    )
-}
-
-fn cursor_next_filtered_batch_at_or_after<F>(
-    directory: &IndexDirectory,
-    ic: bool,
-    lookup: &mut F,
-    start_ts: i64,
-    end_ts: i64,
-    cursor: Option<&IndexEntryPosition>,
-    filter: &CompiledIndexFilter,
-    limit: usize,
-) -> Result<Vec<IndexCursorMatch>>
-where
-    F: FnMut(i64, bool) -> Result<Option<IndexSegmentReader>>,
-{
-    cursor_next_batch_forward(
-        directory,
-        ic,
-        lookup,
-        start_ts,
-        end_ts,
-        cursor,
-        true,
-        Some(filter),
         limit,
     )
 }
@@ -1725,30 +1675,6 @@ where
         cursor,
         spec.visible_only,
         spec.filter,
-    )
-}
-
-fn cursor_next_filtered_at_or_before<F>(
-    directory: &IndexDirectory,
-    ic: bool,
-    lookup: &mut F,
-    start_ts: i64,
-    end_ts: i64,
-    cursor: Option<&IndexEntryPosition>,
-    filter: &CompiledIndexFilter,
-) -> Result<Option<IndexCursorMatch>>
-where
-    F: FnMut(i64, bool) -> Result<Option<IndexSegmentReader>>,
-{
-    cursor_next_reverse(
-        directory,
-        ic,
-        lookup,
-        start_ts,
-        end_ts,
-        cursor,
-        true,
-        Some(filter),
     )
 }
 
@@ -2745,62 +2671,6 @@ impl TimeIndex {
         keys.sort_unstable();
         keys.dedup();
         keys
-    }
-
-    fn first_segment_key_for_range(&self, start_ts: i64, end_ts: i64) -> Option<i64> {
-        let directory = self
-            .index_segments
-            .inner
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        directory
-            .segments
-            .range(..start_ts)
-            .next_back()
-            .or_else(|| directory.segments.range(start_ts..=end_ts).next())
-            .map(|(key, _)| *key)
-    }
-
-    fn last_segment_key_for_range(&self, _start_ts: i64, end_ts: i64) -> Option<i64> {
-        let directory = self
-            .index_segments
-            .inner
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        directory
-            .segments
-            .range(..=end_ts)
-            .next_back()
-            .map(|(key, _)| *key)
-    }
-
-    fn next_segment_key_after(&self, segment_start_timestamp: i64) -> Option<i64> {
-        let directory = self
-            .index_segments
-            .inner
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        directory
-            .segments
-            .range((
-                std::ops::Bound::Excluded(segment_start_timestamp),
-                std::ops::Bound::Unbounded,
-            ))
-            .next()
-            .map(|(key, _)| *key)
-    }
-
-    fn previous_segment_key_before(&self, segment_start_timestamp: i64) -> Option<i64> {
-        let directory = self
-            .index_segments
-            .inner
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        directory
-            .segments
-            .range(..segment_start_timestamp)
-            .next_back()
-            .map(|(key, _)| *key)
     }
 
     /// Create a new TimeIndex.

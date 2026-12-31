@@ -1021,37 +1021,6 @@ impl IndexSegment {
         self.insert_raw_slot_assuming_capacity(entry_index, bytes)
     }
 
-    /// Insert a raw slot into a sparse segment, growing the physical file past
-    /// the nominal maximum by `growth_slots` complete slots when needed. The
-    /// growth increment is applied relative to the current physical capacity.
-    pub(crate) fn insert_raw_slot_at_growing(
-        &mut self,
-        entry_index: usize,
-        bytes: &[u8],
-        growth_slots: u64,
-    ) -> Result<()> {
-        self.validate_raw_slot_insert(entry_index, bytes)?;
-        if self.wrote_count >= self.entries_capacity {
-            let needed = self
-                .wrote_count
-                .checked_add(1)
-                .ok_or_else(|| TmslError::InvalidData("index segment capacity overflow".into()))?;
-            let target = self
-                .entries_capacity
-                .checked_add(usize::try_from(growth_slots.max(1)).map_err(|_| {
-                    TmslError::InvalidData(
-                        "sparse index growth step exceeds addressable capacity".into(),
-                    )
-                })?)
-                .ok_or_else(|| TmslError::InvalidData("index segment capacity overflow".into()))?
-                .max(needed);
-            // All fallible preparation happens before any slot is moved.
-            self.resize_to_capacity(target)
-                .map_err(|failure| failure.error)?;
-        }
-        self.insert_raw_slot_assuming_capacity(entry_index, bytes)
-    }
-
     fn validate_raw_slot_insert(&self, entry_index: usize, bytes: &[u8]) -> Result<()> {
         if bytes.len() != self.entry_stride {
             return Err(TmslError::InvalidData(format!(
@@ -1087,34 +1056,6 @@ impl IndexSegment {
         mmap[move_start..move_start + stride].copy_from_slice(bytes);
         self.wrote_count += 1;
         let abs_pos = self.header_size + self.wrote_count as u64 * stride as u64;
-        write_index_wrote_position_to_mmap(mmap, abs_pos)?;
-        self.mark_dirty();
-        Ok(())
-    }
-
-    /// Append a raw slot prepared by another segment with the same layout.
-    pub(crate) fn append_raw_slot(&mut self, bytes: &[u8]) -> Result<()> {
-        if bytes.len() != self.entry_stride {
-            return Err(TmslError::InvalidData(format!(
-                "index slot length {} does not match stride {}",
-                bytes.len(),
-                self.entry_stride
-            )));
-        }
-        if self.wrote_count >= self.max_entries_capacity()? {
-            return Err(TmslError::SegmentFull);
-        }
-        self.ensure_min_capacity(self.wrote_count + 1)
-            .map_err(|failure| failure.error)?;
-        let pos = self.header_size as usize + self.wrote_count * self.entry_stride;
-        let end = pos + self.entry_stride;
-        let mmap = self
-            .mmap
-            .as_mut()
-            .ok_or_else(|| TmslError::MmapError("index segment closed".into()))?;
-        mmap[pos..end].copy_from_slice(bytes);
-        self.wrote_count += 1;
-        let abs_pos = self.header_size + self.wrote_count as u64 * self.entry_stride as u64;
         write_index_wrote_position_to_mmap(mmap, abs_pos)?;
         self.mark_dirty();
         Ok(())

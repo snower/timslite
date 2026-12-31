@@ -10,7 +10,6 @@ const JOURNAL_META_FILE: &str = "meta";
 const JOURNAL_DATA_DIR: &str = "data";
 
 pub(crate) struct JournalLog {
-    base_dir: PathBuf,
     data_dir: PathBuf,
     segments: BTreeMap<i64, JournalSegment>,
     next_sequence: i64,
@@ -58,7 +57,6 @@ impl JournalLog {
         }
 
         Ok(Self {
-            base_dir,
             data_dir,
             segments,
             next_sequence,
@@ -100,7 +98,6 @@ impl JournalLog {
         }
 
         Ok(Some(Self {
-            base_dir,
             data_dir,
             segments,
             next_sequence,
