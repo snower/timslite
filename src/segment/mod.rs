@@ -291,6 +291,11 @@ enum SegmentSampled {
     Closed(SegmentStats),
 }
 
+enum LatestTailLookup {
+    Open(OpenDataSegment),
+    Closed(u64),
+}
+
 /// Owning read handle for one opened data segment generation.
 ///
 /// The handle keeps the opened generation alive without holding a segment
@@ -433,6 +438,8 @@ impl DataSegmentReader {
                     "data segment directory lock poisoned".into(),
                 ))
             })?;
+            #[cfg(test)]
+            test_hooks::record_append_segment_lookup();
             if self.runtime.is_revoked() {
                 return Err(SegmentLookupError::Revoked);
             }
@@ -448,6 +455,8 @@ impl DataSegmentReader {
                 "data segment directory lock poisoned".into(),
             ))
         })?;
+        #[cfg(test)]
+        test_hooks::record_append_segment_lookup();
         if self.runtime.is_revoked() {
             return Err(SegmentLookupError::Revoked);
         }
@@ -1242,36 +1251,51 @@ impl DataSegmentSet {
 
     /// Try to reuse the latest occupied segment for a normal write.
     ///
-    /// The common append path acquires the registry entry exactly once and
-    /// returns the still-open tail. `None` means the tail cannot take the write
+    /// The hot tail path reads the latest key and its open handle under one
+    /// directory lock, releases that lock before taking the published segment
+    /// guard, and returns the still-open tail. A closed tail falls back to the
+    /// regular cold-open path. `None` means the tail cannot take the write
     /// (empty registry, over capacity, or closing) and creation is required.
     fn try_reuse_latest_segment(&mut self) -> Result<Option<OpenDataSegment>> {
         let segment_size = self.segment_size;
 
-        #[cfg(test)]
-        test_hooks::record_append_segment_lookup();
-
-        let latest_offset = {
+        let latest = {
             let segments = self.segments.read().map_err(|_| {
                 TmslError::InvalidData("data segment directory lock poisoned".into())
             })?;
-            segments.last_key_value().map(|(key, _)| *key)
-        };
-        if let Some(latest_offset) = latest_offset {
-            let handle = self.reader().open_or_get_handle_by_offset(latest_offset)?;
-            let can_reuse = {
-                let seg = read_open_segment(&handle)?;
-                seg.lifecycle != SL::Closed
-                    && seg.data_wrote_position
-                        + crate::block::BLOCK_HEADER_SIZE
-                        + data::RECORD_OVERHEAD
-                        <= segment_size
+            #[cfg(test)]
+            test_hooks::record_append_segment_lookup();
+            let Some((latest_offset, entry)) = segments.last_key_value() else {
+                return Ok(None);
             };
-            if can_reuse {
-                return Ok(Some(handle));
+            let latest_offset = *latest_offset;
+            if self.runtime.is_revoked() {
+                return Err(DataSegmentReader::revoked_error());
             }
+            match entry {
+                DataSegmentEntry::Open(handle) => LatestTailLookup::Open(Arc::clone(handle)),
+                DataSegmentEntry::Closed(_) => LatestTailLookup::Closed(latest_offset),
+            }
+        };
+        let handle = match latest {
+            LatestTailLookup::Open(handle) => handle,
+            LatestTailLookup::Closed(latest_offset) => {
+                self.reader().open_or_get_handle_by_offset(latest_offset)?
+            }
+        };
+        // The directory lock is released before acquiring the published
+        // segment guard, so segment close cannot deadlock against this lookup.
+        let can_reuse = {
+            let seg = read_open_segment(&handle)?;
+            seg.lifecycle != SL::Closed
+                && seg.data_wrote_position + crate::block::BLOCK_HEADER_SIZE + data::RECORD_OVERHEAD
+                    <= segment_size
+        };
+        if can_reuse {
+            Ok(Some(handle))
+        } else {
+            Ok(None)
         }
-        Ok(None)
     }
 
     /// Create and register a new tail segment at `current_offset`, syncing the
@@ -2097,11 +2121,124 @@ mod tests {
         assert_eq!(
             test_hooks::append_segment_lookups(),
             1,
-            "hot append must acquire the registry entry exactly once"
+            "hot append must look up the tail entry exactly once under the directory lock"
         );
         assert_eq!(set.total_len(), 1, "hot append must not create a segment");
         assert_eq!(set.next_offset, next_offset_after_first);
         assert!(sink.calls.is_empty(), "reuse must not archive");
+    }
+
+    #[test]
+    fn test_try_reuse_latest_segment_empty_returns_none() {
+        let mut set = new_test_set("append_reuse_empty_tail", 4096, 4096);
+        test_hooks::reset_append_segment_lookups();
+
+        assert!(set.try_reuse_latest_segment().unwrap().is_none());
+        assert_eq!(test_hooks::append_segment_lookups(), 1);
+    }
+
+    #[test]
+    fn test_try_reuse_latest_segment_empty_returns_none_when_revoked() {
+        let mut set = new_test_set("append_reuse_empty_revoked_tail", 4096, 4096);
+        set.revoke_reader();
+        test_hooks::reset_append_segment_lookups();
+
+        assert!(set.try_reuse_latest_segment().unwrap().is_none());
+        assert_eq!(test_hooks::append_segment_lookups(), 1);
+    }
+
+    #[test]
+    fn test_append_rollover_when_latest_tail_cannot_be_reused() {
+        let mut set = new_test_set("append_rollover_tail", 4096, 4096);
+        let (old_offset, block_rel, in_block) = set.append(100, b"first").unwrap();
+        let old_idx = idx_for(old_offset, block_rel, in_block);
+        let segment_size = set.segment_size;
+        {
+            let tail = set.open_segments_mut().next().unwrap();
+            tail.data_wrote_position =
+                segment_size - crate::block::BLOCK_HEADER_SIZE - data::RECORD_OVERHEAD + 1;
+        }
+        let next_offset_before = set.next_offset;
+        test_hooks::reset_append_segment_lookups();
+
+        let (new_offset, _, _) = set.append(200, b"second").unwrap();
+
+        assert_eq!(
+            new_offset, next_offset_before,
+            "capacity rollover must create the next tail segment"
+        );
+        assert!(new_offset > old_offset);
+        assert_eq!(
+            test_hooks::append_segment_lookups(),
+            1,
+            "rollover decision must still use one tail lookup"
+        );
+        assert_eq!(set.total_len(), 2);
+        assert_eq!(set.next_offset, next_offset_before + segment_size);
+        assert_eq!(
+            set.read_at_index(&old_idx, None).unwrap(),
+            (100, b"first".to_vec())
+        );
+    }
+
+    #[test]
+    fn test_append_rollover_when_latest_tail_is_closed() {
+        let mut set = new_test_set("append_rollover_closed_tail", 4096, 4096);
+        let (old_offset, _, _) = set.append(100, b"first").unwrap();
+        {
+            let tail = set.open_segments_mut().next().unwrap();
+            tail.lifecycle = SL::Closed;
+        }
+        let next_offset_before = set.next_offset;
+        test_hooks::reset_append_segment_lookups();
+
+        let (new_offset, _, _) = set.append(200, b"second").unwrap();
+
+        assert_eq!(new_offset, next_offset_before);
+        assert!(new_offset > old_offset);
+        assert_eq!(test_hooks::append_segment_lookups(), 1);
+        assert_eq!(set.total_len(), 2);
+        assert_eq!(set.next_offset, next_offset_before + set.segment_size);
+    }
+
+    #[test]
+    fn test_append_rejects_revoked_tail_under_directory_lock() {
+        let mut set = new_test_set("append_revoked_tail", 4096, 4096);
+        set.append(100, b"first").unwrap();
+        set.revoke_reader();
+        let next_offset_before = set.next_offset;
+        test_hooks::reset_append_segment_lookups();
+
+        let err = set.append(200, b"second").unwrap_err();
+        assert!(
+            matches!(err, TmslError::InvalidData(ref message) if message.contains("revoked")),
+            "revoked hot tail: {err:?}"
+        );
+        assert_eq!(
+            test_hooks::append_segment_lookups(),
+            1,
+            "revoked hot tail must fail on its single directory lookup"
+        );
+        assert_eq!(set.total_len(), 1);
+        assert_eq!(set.next_offset, next_offset_before);
+        assert_eq!(set.active_tail_stats().unwrap().record_count, 1);
+
+        set.idle_close_all().unwrap();
+        test_hooks::reset_append_segment_lookups();
+
+        let err = set.append(300, b"third").unwrap_err();
+        assert!(
+            matches!(err, TmslError::InvalidData(ref message) if message.contains("revoked")),
+            "revoked idle-closed tail: {err:?}"
+        );
+        assert_eq!(
+            test_hooks::append_segment_lookups(),
+            1,
+            "revoked idle-closed tail must fail before cold-open fallback"
+        );
+        assert_eq!(set.total_len(), 1);
+        assert_eq!(set.next_offset, next_offset_before);
+        assert_eq!(set.open_len(), 0);
     }
 
     #[test]
@@ -2135,8 +2272,8 @@ mod tests {
         );
         assert_eq!(
             test_hooks::append_segment_lookups(),
-            1,
-            "lazy reopen reuses the tail through a single registry lookup"
+            3,
+            "lazy reopen needs the tail lookup plus cold-open read and write directory lookups"
         );
         assert_eq!(set.total_len(), 1);
         assert_eq!(set.open_len(), 1);

@@ -114,6 +114,8 @@ impl DataSet {
 
 正序 `write` 和非空前向 `append` 在各自完成长度、保留期和顺序校验后进入同一个正序写入路径。只有索引写入成功才推进 latest 并通知队列；journal 仍按调用记录为 write 或 append。
 
+普通写入、追加和流水线准备共享只读检查与 journal 写前校验。前置校验仍在各自原有锁边界内执行；空 append 跳过 journal 预检，但不跳过保留期和顺序检查。
+
 同时间戳 append 和 correction 显式替换非空索引字节时，单次索引定位同时得到数据位置和可提交的更新。索引字节只在 payload 原地更新成功后写入；correction 需要回退时放弃该更新，由乱序写入分支处理索引。
 
 ```

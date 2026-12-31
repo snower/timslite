@@ -1,7 +1,7 @@
 use crate::dataset::DataSet;
 use crate::error::Result;
 use crate::index::segment::IndexEntry;
-use crate::index::IndexEntryPosition;
+use crate::index::{IndexCursorEntry, IndexEntryPosition};
 use crate::CompiledIndexFilter;
 
 pub(crate) struct IndexQueryIterator {
@@ -14,6 +14,8 @@ pub(crate) struct IndexQueryIterator {
     pending_skip_high: usize,
     index_filter: Option<CompiledIndexFilter>,
     done: bool,
+    #[cfg(test)]
+    raw_entries: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,7 +27,9 @@ enum QueryDirection {
 impl IndexQueryIterator {
     #[cfg(test)]
     pub(crate) fn new(dataset: DataSet, start_ts: i64, end_ts: i64) -> Self {
-        Self::new_with_index_filter(dataset, start_ts, end_ts, None)
+        let mut iter = Self::new_with_index_filter(dataset, start_ts, end_ts, None);
+        iter.raw_entries = true;
+        iter
     }
 
     pub(crate) fn new_with_index_filter(
@@ -44,7 +48,31 @@ impl IndexQueryIterator {
             pending_skip_high: 0,
             index_filter,
             done: start_ts > end_ts,
+            #[cfg(test)]
+            raw_entries: false,
         }
+    }
+
+    fn seek_query_entry(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        cursor: Option<&IndexEntryPosition>,
+        reverse: bool,
+    ) -> Result<Option<IndexCursorEntry>> {
+        #[cfg(test)]
+        if self.raw_entries {
+            return self
+                .dataset
+                .seek_query_index_entry_all(start_ts, end_ts, cursor, reverse);
+        }
+        self.dataset.seek_query_index_entry(
+            start_ts,
+            end_ts,
+            cursor,
+            reverse,
+            self.index_filter.as_ref(),
+        )
     }
 
     pub(crate) fn reverse(mut self) -> Self {
@@ -94,13 +122,8 @@ impl IndexQueryIterator {
             }
 
             let reverse = matches!(self.direction, QueryDirection::Reverse);
-            let next = self.dataset.seek_query_index_entry(
-                self.start_ts,
-                self.end_ts,
-                self.cursor.as_ref(),
-                reverse,
-                self.index_filter.as_ref(),
-            )?;
+            let next =
+                self.seek_query_entry(self.start_ts, self.end_ts, self.cursor.as_ref(), reverse)?;
 
             let Some(cursor_entry) = next else {
                 self.done = true;
@@ -168,13 +191,8 @@ impl IndexQueryIterator {
                 self.done = true;
                 break Ok(false);
             }
-            let next = self.dataset.seek_query_index_entry(
-                self.start_ts,
-                self.end_ts,
-                skip_cursor.as_ref(),
-                reverse,
-                self.index_filter.as_ref(),
-            )?;
+            let next =
+                self.seek_query_entry(self.start_ts, self.end_ts, skip_cursor.as_ref(), reverse)?;
             let Some(cursor_entry) = next else {
                 self.done = true;
                 break Ok(false);
@@ -333,6 +351,78 @@ mod tests {
         assert_eq!(last.timestamp, 30);
         assert!(!last.is_filler());
         assert!(iter.next_entry().unwrap().is_none());
+    }
+
+    #[test]
+    fn visible_iterator_skips_fillers_in_both_directions_and_on_skip() {
+        let dir = temp_dir();
+        let config = StoreConfig::builder()
+            .enable_journal(false)
+            .enable_background_thread(false)
+            .build();
+        let mut store = Store::open(&dir, config).unwrap();
+        store
+            .create_dataset("visible", "type", 64 * 1024 * 1024, 256, 6, 1, 0)
+            .unwrap();
+        let ds = store.open_dataset("visible", "type").unwrap();
+        ds.write(10, b"ten").unwrap();
+        ds.write(30, b"thirty").unwrap();
+        ds.write(50, b"fifty").unwrap();
+
+        let mut forward = IndexQueryIterator::new_with_index_filter(ds.clone(), 10, 50, None);
+        let mut timestamps = Vec::new();
+        while let Some(entry) = forward.next_entry().unwrap() {
+            assert!(!entry.is_filler());
+            timestamps.push(entry.timestamp);
+        }
+        assert_eq!(timestamps, vec![10, 30, 50]);
+
+        let mut reverse =
+            IndexQueryIterator::new_with_index_filter(ds.clone(), 10, 50, None).reverse();
+        let mut reverse_timestamps = Vec::new();
+        while let Some(entry) = reverse.next_entry().unwrap() {
+            assert!(!entry.is_filler());
+            reverse_timestamps.push(entry.timestamp);
+        }
+        assert_eq!(reverse_timestamps, vec![50, 30, 10]);
+
+        let mut skipped =
+            IndexQueryIterator::new_with_index_filter(ds.clone(), 10, 50, None).skip(1);
+        assert_eq!(skipped.next_entry().unwrap().unwrap().timestamp, 30);
+        assert_eq!(skipped.next_entry().unwrap().unwrap().timestamp, 50);
+        assert!(skipped.next_entry().unwrap().is_none());
+
+        let mut cursor = IndexQueryIterator::new_with_index_filter(ds.clone(), 10, 50, None);
+        assert_eq!(cursor.next_entry().unwrap().unwrap().timestamp, 10);
+        let mut skipped_cursor = cursor.skip(1);
+        assert_eq!(skipped_cursor.next_entry().unwrap().unwrap().timestamp, 50);
+        assert!(skipped_cursor.next_entry().unwrap().is_none());
+
+        let mut reverse_cursor =
+            IndexQueryIterator::new_with_index_filter(ds.clone(), 10, 50, None).reverse();
+        assert_eq!(reverse_cursor.next_entry().unwrap().unwrap().timestamp, 50);
+        let mut reverse_skipped_cursor = reverse_cursor.skip(1);
+        assert_eq!(
+            reverse_skipped_cursor
+                .next_entry()
+                .unwrap()
+                .unwrap()
+                .timestamp,
+            10
+        );
+        assert!(reverse_skipped_cursor.next_entry().unwrap().is_none());
+
+        for (start, end) in [(11, 29), (31, 49)] {
+            assert!(
+                IndexQueryIterator::new_with_index_filter(ds.clone(), start, end, None)
+                    .next_entry()
+                    .unwrap()
+                    .is_none()
+            );
+            let mut filler_reverse =
+                IndexQueryIterator::new_with_index_filter(ds.clone(), start, end, None).reverse();
+            assert!(filler_reverse.next_entry().unwrap().is_none());
+        }
     }
 
     fn multi_segment_dataset(name: &str) -> (Store, crate::DataSet) {

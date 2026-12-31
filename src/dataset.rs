@@ -337,6 +337,22 @@ enum RecordMutation {
     Append,
 }
 
+impl RecordMutation {
+    fn read_only_error(self) -> &'static str {
+        match self {
+            RecordMutation::Write => "read-only dataset cannot be written",
+            RecordMutation::Append => "read-only dataset cannot be appended",
+        }
+    }
+
+    fn journal_kind(self) -> JournalRecordKind {
+        match self {
+            RecordMutation::Write => JournalRecordKind::DataWrite,
+            RecordMutation::Append => JournalRecordKind::DataAppend,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum WriteTimestamp {
     Exact(i64),
@@ -855,8 +871,19 @@ impl DataSet {
             end,
             position,
             reverse,
-            filter.map_or_else(IndexCursorSpec::all, IndexCursorSpec::filtered),
+            filter.map_or_else(IndexCursorSpec::visible, IndexCursorSpec::filtered),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seek_query_index_entry_all(
+        &self,
+        start: i64,
+        end: i64,
+        position: Option<&IndexEntryPosition>,
+        reverse: bool,
+    ) -> Result<Option<IndexCursorEntry>> {
+        self.seek_index(start, end, position, reverse, IndexCursorSpec::all())
     }
 
     fn seek_index(
@@ -1119,7 +1146,7 @@ impl DataSet {
             data,
             index_data,
             |writer, previous, prepared| {
-                writer.publish(
+                writer.publish_prevalidated(
                     previous,
                     prepared.entry,
                     index_data,
@@ -2557,28 +2584,42 @@ impl DataSetInner {
         Ok(None)
     }
 
+    /// Check read-only status and preflight an optional non-empty journal
+    /// index event within the caller's existing lock boundary. Returns the
+    /// journal sink captured at the same point for the later record call.
+    fn preflight_mutation(
+        &self,
+        mutation: RecordMutation,
+        index_data: Option<&[u8]>,
+        preflight_journal: bool,
+    ) -> Result<Option<Arc<dyn DataSetJournalSink>>> {
+        if self.runtime_context.read_only {
+            return Err(TmslError::InvalidData(mutation.read_only_error().into()));
+        }
+        let journal = self.runtime_context.journal.clone();
+        if preflight_journal {
+            if let (Some(journal), Some(bytes)) = (
+                journal.as_ref(),
+                index_data.filter(|bytes| !bytes.is_empty()),
+            ) {
+                journal.preflight_index_event(
+                    mutation.journal_kind(),
+                    self.identifier,
+                    bytes.len(),
+                )?;
+            }
+        }
+        Ok(journal)
+    }
+
     fn write_inner(
         &mut self,
         timestamp: i64,
         data: &[u8],
         index_data: Option<&[u8]>,
     ) -> Result<Option<Arc<QueueNotifier>>> {
-        if self.runtime_context.read_only {
-            return Err(TmslError::InvalidData(
-                "read-only dataset cannot be written".into(),
-            ));
-        }
+        let journal = self.preflight_mutation(RecordMutation::Write, index_data, true)?;
         let cache = self.scoped_block_cache();
-        let journal = self.runtime_context.journal.clone();
-        if let (Some(journal), Some(bytes)) =
-            (journal.as_ref(), index_data.filter(|b| !b.is_empty()))
-        {
-            journal.preflight_index_event(
-                JournalRecordKind::DataWrite,
-                self.identifier,
-                bytes.len(),
-            )?;
-        }
         let outcome =
             self.write_with_cache_outcome_inner(timestamp, data, index_data, cache.as_deref())?;
         if let Some(journal) = journal.as_ref() {
@@ -2708,23 +2749,7 @@ impl DataSetInner {
         data: &[u8],
         index_data: Option<&[u8]>,
     ) -> Result<PreparedForwardWrite> {
-        let (read_only_error, journal_kind) = match mutation {
-            RecordMutation::Write => (
-                "read-only dataset cannot be written",
-                JournalRecordKind::DataWrite,
-            ),
-            RecordMutation::Append => (
-                "read-only dataset cannot be appended",
-                JournalRecordKind::DataAppend,
-            ),
-        };
-        if self.runtime_context.read_only {
-            return Err(TmslError::InvalidData(read_only_error.into()));
-        }
-        let journal = self.runtime_context.journal.clone();
-        if let (Some(journal), Some(bytes)) = (&journal, index_data.filter(|b| !b.is_empty())) {
-            journal.preflight_index_event(journal_kind, self.identifier, bytes.len())?;
-        }
+        let journal = self.preflight_mutation(mutation, index_data, true)?;
         validate_record_data_len(data.len())?;
         self.ensure_not_expired(timestamp)?;
         let data_len = data_len_u32(data.len())?;
@@ -2763,24 +2788,9 @@ impl DataSetInner {
         data: &[u8],
         index_data: Option<&[u8]>,
     ) -> Result<Option<Arc<QueueNotifier>>> {
-        if self.runtime_context.read_only {
-            return Err(TmslError::InvalidData(
-                "read-only dataset cannot be appended".into(),
-            ));
-        }
+        let journal =
+            self.preflight_mutation(RecordMutation::Append, index_data, !data.is_empty())?;
         let cache = self.scoped_block_cache();
-        let journal = self.runtime_context.journal.clone();
-        if !data.is_empty() {
-            if let (Some(journal), Some(bytes)) =
-                (journal.as_ref(), index_data.filter(|b| !b.is_empty()))
-            {
-                journal.preflight_index_event(
-                    JournalRecordKind::DataAppend,
-                    self.identifier,
-                    bytes.len(),
-                )?;
-            }
-        }
         let outcome =
             self.append_with_cache_outcome_inner(timestamp, data, index_data, cache.as_deref())?;
         if let (Some(outcome), Some(journal)) = (outcome, journal.as_ref()) {
@@ -6367,6 +6377,147 @@ mod tests {
         ds.write(100, b"a").unwrap();
         let almost_too_large = vec![0u8; MAX_RECORD_DATA_SIZE];
         assert!(ds.append(100, &almost_too_large).is_err());
+    }
+
+    struct RecordingJournalSink {
+        preflights: Mutex<Vec<(JournalRecordKind, u64, usize)>>,
+    }
+
+    impl DataSetJournalSink for RecordingJournalSink {
+        fn preflight_index_event(
+            &self,
+            kind: JournalRecordKind,
+            identifier: u64,
+            index_data_len: usize,
+        ) -> Result<()> {
+            self.preflights
+                .lock()
+                .unwrap()
+                .push((kind, identifier, index_data_len));
+            Ok(())
+        }
+
+        fn record_write(
+            &self,
+            _identifier: u64,
+            _entry: IndexEntry,
+            _index_data: Option<&[u8]>,
+        ) -> Result<Option<Arc<QueueNotifier>>> {
+            Ok(None)
+        }
+
+        fn record_delete(
+            &self,
+            _identifier: u64,
+            _entry: IndexEntry,
+        ) -> Result<Option<Arc<QueueNotifier>>> {
+            Ok(None)
+        }
+
+        fn record_append(
+            &self,
+            _identifier: u64,
+            _entry: IndexEntry,
+            _data_offset: u32,
+            _data_len: u32,
+            _index_data: Option<&[u8]>,
+        ) -> Result<Option<Arc<QueueNotifier>>> {
+            Ok(None)
+        }
+
+        fn record_index_data_write(
+            &self,
+            _identifier: u64,
+            _timestamp: i64,
+            _index_data_offset: u32,
+            _index_data: &[u8],
+        ) -> Result<Option<Arc<QueueNotifier>>> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn mutation_preflight_preserves_read_only_and_empty_append_checks() {
+        let (_id, _dir, mut ds) = create_with_index_data_size("mutation_preflight_dedupe", 4, 0);
+        let sink = Arc::new(RecordingJournalSink {
+            preflights: Mutex::new(Vec::new()),
+        });
+        ds.runtime_context.journal = Some(sink.clone());
+        let identifier = ds.identifier;
+        let bytes = [1u8, 2, 3, 4];
+
+        ds.write_inner(10, b"first", Some(&bytes)).unwrap();
+        assert_eq!(
+            *sink.preflights.lock().unwrap(),
+            vec![(JournalRecordKind::DataWrite, identifier, 4)]
+        );
+
+        let before = sink.preflights.lock().unwrap().len();
+        assert!(matches!(ds.append_inner(10, b"", Some(&bytes)), Ok(None)));
+        let err = match ds.append_inner(5, b"", Some(&bytes)) {
+            Err(err) => err,
+            Ok(_) => panic!("empty append with an older timestamp must fail"),
+        };
+        assert!(
+            matches!(err, TmslError::InvalidData(ref msg)
+                if msg == "append timestamp is older than latest_written_timestamp"),
+            "err: {err}"
+        );
+        assert_eq!(
+            sink.preflights.lock().unwrap().len(),
+            before,
+            "empty append must skip journal preflight but keep order validation"
+        );
+
+        ds.append_inner(20, b"more", Some(&bytes)).unwrap();
+        ds.write_inner(30, b"", Some(&bytes)).unwrap();
+        let preflights = sink.preflights.lock().unwrap().clone();
+        assert_eq!(
+            preflights,
+            vec![
+                (JournalRecordKind::DataWrite, identifier, 4),
+                (JournalRecordKind::DataAppend, identifier, 4),
+                (JournalRecordKind::DataWrite, identifier, 4),
+            ]
+        );
+
+        let (_id, _dir, mut write_only) =
+            create_with_index_data_size("mutation_preflight_write_only", 4, 0);
+        write_only.set_runtime_context(DataSetRuntimeContext::read_only());
+        let err = match write_only.write_inner(1, b"x", Some(&bytes)) {
+            Err(err) => err,
+            Ok(_) => panic!("read-only write must fail"),
+        };
+        assert!(
+            matches!(err, TmslError::InvalidData(ref msg)
+                if msg == "read-only dataset cannot be written"),
+            "err: {err}"
+        );
+        let err = match write_only.append_inner(1, b"", Some(&bytes)) {
+            Err(err) => err,
+            Ok(_) => panic!("read-only append must fail"),
+        };
+        assert!(
+            matches!(err, TmslError::InvalidData(ref msg)
+                if msg == "read-only dataset cannot be appended"),
+            "err: {err}"
+        );
+
+        let (_id, _dir, inner) =
+            create_with_index_data_size("mutation_preflight_forward_read_only", 4, 1);
+        let forward_read_only = DataSet::new(inner);
+        forward_read_only
+            .set_runtime_context(DataSetRuntimeContext::read_only())
+            .unwrap();
+        for err in [
+            forward_read_only.write(1, b"x").unwrap_err(),
+            forward_read_only.append(1, b"x").unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, TmslError::InvalidData(_)),
+                "read-only forward mutation must fail: {err}"
+            );
+        }
     }
 
     #[test]
@@ -10519,6 +10670,111 @@ mod tests {
             .find_next_visible_index_entry(0, 199)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn lazy_iterators_skip_fillers_without_projection_in_both_directions() {
+        use crate::query::test_hooks;
+
+        let (_, _, inner) = create_with_index_layout("lazy_iter_visible_fillers", 0, 1, 256, 0);
+        let ds = DataSet::new(inner);
+        ds.write(10, b"ten").unwrap();
+        ds.write(30, b"thirty").unwrap();
+        ds.write(50, b"fifty").unwrap();
+
+        test_hooks::reset_projection_attempts();
+        let forward = ds.query_iter(10, 50).unwrap().collect_all().unwrap();
+        assert_eq!(
+            forward.iter().map(|(ts, _)| *ts).collect::<Vec<_>>(),
+            vec![10, 30, 50]
+        );
+        assert_eq!(
+            test_hooks::projection_attempts(),
+            3,
+            "fillers must not reach payload projection"
+        );
+
+        test_hooks::reset_projection_attempts();
+        let reverse = ds
+            .query_iter(10, 50)
+            .unwrap()
+            .reverse()
+            .collect_all()
+            .unwrap();
+        assert_eq!(
+            reverse.iter().map(|(ts, _)| *ts).collect::<Vec<_>>(),
+            vec![50, 30, 10]
+        );
+        assert_eq!(test_hooks::projection_attempts(), 3);
+
+        test_hooks::reset_projection_attempts();
+        let skipped = ds
+            .query_iter(10, 50)
+            .unwrap()
+            .skip(1)
+            .collect_all()
+            .unwrap();
+        assert_eq!(
+            skipped.iter().map(|(ts, _)| *ts).collect::<Vec<_>>(),
+            vec![30, 50]
+        );
+        assert_eq!(test_hooks::projection_attempts(), 2);
+
+        test_hooks::reset_projection_attempts();
+        let reverse_skipped = ds
+            .query_iter(10, 50)
+            .unwrap()
+            .reverse()
+            .skip(1)
+            .collect_all()
+            .unwrap();
+        assert_eq!(
+            reverse_skipped
+                .iter()
+                .map(|(ts, _)| *ts)
+                .collect::<Vec<_>>(),
+            vec![30, 10]
+        );
+        assert_eq!(test_hooks::projection_attempts(), 2);
+
+        test_hooks::reset_projection_attempts();
+        let mut iter = ds.query_iter(10, 50).unwrap();
+        assert_eq!(iter.next_entry().unwrap().unwrap().0, 10);
+        let skipped_after_cursor = iter.skip(1).collect_all().unwrap();
+        assert_eq!(
+            skipped_after_cursor
+                .iter()
+                .map(|(ts, _)| *ts)
+                .collect::<Vec<_>>(),
+            vec![50]
+        );
+        assert_eq!(test_hooks::projection_attempts(), 2);
+
+        test_hooks::reset_projection_attempts();
+        assert!(ds
+            .query_iter(11, 29)
+            .unwrap()
+            .collect_all()
+            .unwrap()
+            .is_empty());
+        assert!(ds
+            .query_iter(11, 29)
+            .unwrap()
+            .reverse()
+            .collect_all()
+            .unwrap()
+            .is_empty());
+        assert_eq!(test_hooks::projection_attempts(), 0);
+
+        test_hooks::reset_projection_attempts();
+        let lengths = ds
+            .query_length_iter(10, 50)
+            .unwrap()
+            .reverse()
+            .collect_all()
+            .unwrap();
+        assert_eq!(lengths, vec![(50, 5u32), (30, 6u32), (10, 3u32)]);
+        assert_eq!(test_hooks::projection_attempts(), 3);
     }
 
     #[test]

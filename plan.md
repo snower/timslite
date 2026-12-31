@@ -108,6 +108,8 @@ DataSet 读写热路径专项的实现与验证见 [实施 checklist](docs/plan/
 
 后续 DataSet 读写热路径优化见[验证记录](docs/plan/dataset-read-write-hot-path.md)。
 
+Dataset 点读、惰性扫描和前向发布去重见[实施清单](docs/plan/dataset-hotpath-dedup.md)。
+
 DataSet 扫描与写入复用见[验证记录](docs/plan/dataset-scan-and-write-reuse.md)。
 
 DataSet 索引读写复用见[验证记录](docs/plan/dataset-index-work-reuse.md)。

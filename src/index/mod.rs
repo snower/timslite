@@ -42,6 +42,7 @@ pub(crate) mod test_hooks {
         static INTERMEDIATE_INDEX_COLLECTIONS: Cell<usize> = const { Cell::new(0) };
         static LATEST_MAX_SCANS: Cell<usize> = const { Cell::new(0) };
         static INDEX_SEGMENT_ACCESSES: Cell<usize> = const { Cell::new(0) };
+        static INDEX_SEGMENT_READS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn reset_intermediate_index_collections() {
@@ -78,6 +79,18 @@ pub(crate) mod test_hooks {
 
     pub(super) fn record_index_segment_access() {
         INDEX_SEGMENT_ACCESSES.set(INDEX_SEGMENT_ACCESSES.get() + 1);
+    }
+
+    pub(crate) fn reset_index_segment_reads() {
+        INDEX_SEGMENT_READS.set(0);
+    }
+
+    pub(crate) fn index_segment_reads() -> usize {
+        INDEX_SEGMENT_READS.get()
+    }
+
+    pub(super) fn record_index_segment_read() {
+        INDEX_SEGMENT_READS.set(INDEX_SEGMENT_READS.get() + 1);
     }
 
     pub(super) fn reset_slot_buffer_encodings() {
@@ -373,8 +386,7 @@ fn index_reader_retired_error() -> TmslError {
 pub(crate) struct IndexEntryReadGuard<'a> {
     segment: RwLockReadGuard<'a, IndexSegment>,
     entry: IndexEntry,
-    index_continuous: bool,
-    slot_index: Option<usize>,
+    entry_index: usize,
 }
 
 impl IndexEntryReadGuard<'_> {
@@ -383,40 +395,25 @@ impl IndexEntryReadGuard<'_> {
     }
 
     /// Copy the exact slot's custom index region while the segment read lock
-    /// is held. The stored slot index is reused when it still holds this
-    /// entry's timestamp; otherwise the slot is re-located from the locked
-    /// mapping.
+    /// is held. The slot was already decoded and validated under this read
+    /// lock, so it is read directly without re-probing the timestamp.
     pub(crate) fn index_data(&self) -> Result<Vec<u8>> {
-        if let Some(entry_index) = self.slot_index {
-            if let Some(data) = self
-                .segment
-                .index_data_at_slot_index_cs(entry_index, self.entry.timestamp)?
-            {
-                return Ok(data);
-            }
-        }
-        self.segment
-            .exact_slot_index_data_cs(self.entry.timestamp, self.index_continuous)
+        Ok(self
+            .segment
+            .custom_index_data_at_slot(self.entry_index)?
+            .to_vec())
     }
 
     /// Evaluate `filter` against the borrowed custom bytes of the exact slot
-    /// while the segment read lock is held. The stored slot index is reused
-    /// when it still holds this entry's timestamp.
+    /// while the segment read lock is held. The filter width is validated
+    /// before accessing the slot and fillers never match.
     pub(crate) fn matches_filter(&self, filter: &CompiledIndexFilter) -> Result<bool> {
-        if let Some(entry_index) = self.slot_index {
-            if let Some(matched) = self.segment.matches_index_filter_at_slot_index_cs(
-                entry_index,
-                self.entry.timestamp,
-                filter,
-            )? {
-                return Ok(matched);
-            }
+        filter.validate_size(self.segment.index_data_size)?;
+        if self.entry.is_filler() {
+            return Ok(false);
         }
-        self.segment.matches_index_filter_at_exact_slot_cs(
-            self.entry.timestamp,
-            self.index_continuous,
-            filter,
-        )
+        let custom = self.segment.custom_index_data_at_slot(self.entry_index)?;
+        Ok(filter.matches(self.entry.timestamp, custom))
     }
 }
 
@@ -484,6 +481,9 @@ impl IndexSegmentReader {
         timestamp: i64,
     ) -> Result<Option<IndexEntryReadGuard<'_>>> {
         let seg = self.read_mapped()?;
+        seg.touch();
+        #[cfg(test)]
+        test_hooks::record_index_segment_access();
         let Some((entry_index, entry)) =
             seg.find_entry_index_and_entry_cs(timestamp, self.index_continuous, None)
         else {
@@ -492,8 +492,7 @@ impl IndexSegmentReader {
         Ok(Some(IndexEntryReadGuard {
             segment: seg,
             entry,
-            index_continuous: self.index_continuous,
-            slot_index: Some(entry_index),
+            entry_index,
         }))
     }
 
@@ -522,6 +521,8 @@ fn index_segment_lock_poisoned() -> TmslError {
 }
 
 fn read_index_segment(handle: &IndexSegmentHandle) -> Result<RwLockReadGuard<'_, IndexSegment>> {
+    #[cfg(test)]
+    test_hooks::record_index_segment_read();
     handle.read().map_err(|_| index_segment_lock_poisoned())
 }
 
@@ -918,6 +919,45 @@ impl IndexDirectory {
         index_continuous: bool,
         refresh: bool,
     ) -> Result<Option<IndexSegmentHandle>> {
+        self.open_or_get_segment_with_access(
+            start_timestamp,
+            segment_size,
+            index_data_size,
+            index_continuous,
+            refresh,
+            false,
+        )
+    }
+
+    /// Resolve a point segment without taking the published segment lock.
+    /// Validation, touch and access accounting happen in the checked-entry
+    /// guard under a single segment read lock.
+    fn open_or_get_segment_for_point(
+        &self,
+        start_timestamp: i64,
+        segment_size: u64,
+        index_data_size: u32,
+        index_continuous: bool,
+    ) -> Result<Option<IndexSegmentHandle>> {
+        self.open_or_get_segment_with_access(
+            start_timestamp,
+            segment_size,
+            index_data_size,
+            index_continuous,
+            false,
+            true,
+        )
+    }
+
+    fn open_or_get_segment_with_access(
+        &self,
+        start_timestamp: i64,
+        segment_size: u64,
+        index_data_size: u32,
+        index_continuous: bool,
+        refresh: bool,
+        deferred_access: bool,
+    ) -> Result<Option<IndexSegmentHandle>> {
         let existing = {
             let directory = self.read()?;
             match directory.segments.get(&start_timestamp) {
@@ -927,6 +967,9 @@ impl IndexDirectory {
             }
         };
         if let Some(handle) = existing {
+            if deferred_access {
+                return Ok(Some(handle));
+            }
             return self.validate_open_handle(&handle, refresh).map(Some);
         }
 
@@ -935,6 +978,9 @@ impl IndexDirectory {
             Some(IndexSegmentEntryState::Open(handle)) => {
                 let handle = Arc::clone(handle);
                 drop(directory);
+                if deferred_access {
+                    return Ok(Some(handle));
+                }
                 return self.validate_open_handle(&handle, refresh).map(Some);
             }
             Some(IndexSegmentEntryState::Closed(meta)) => meta.clone(),
@@ -971,7 +1017,9 @@ impl IndexDirectory {
         Self::bump_generation(&mut directory, start_timestamp);
         drop(directory);
         #[cfg(test)]
-        test_hooks::record_index_segment_access();
+        if !deferred_access {
+            test_hooks::record_index_segment_access();
+        }
         Ok(Some(handle))
     }
 }
@@ -1104,6 +1152,7 @@ pub(crate) struct IndexCursorSpec<'a> {
 
 impl<'a> IndexCursorSpec<'a> {
     /// Match the legacy unfiltered cursor: all slots, including filler.
+    #[cfg(test)]
     pub(crate) fn all() -> Self {
         Self::default()
     }
@@ -1175,6 +1224,18 @@ fn cursor_forward_start_index(
     };
     if next_index >= seg.wrote_count {
         return Some((bound, None));
+    }
+    if ic {
+        let slot_matches = (seg.start_timestamp as i128) + position.entry_index as i128
+            == position.timestamp as i128;
+        let next_timestamp = (seg.start_timestamp as i128) + next_index as i128;
+        if slot_matches && next_timestamp >= bound as i128 {
+            return Some((bound, Some(next_index)));
+        }
+        return Some((
+            bound,
+            Some(TimeIndex::lower_bound_cs_probed(seg, bound, ic)),
+        ));
     }
     let slot_matches = TimeIndex::cursor_slot_matches(seg, position);
     if slot_matches
@@ -1543,41 +1604,55 @@ where
             None => end_ts,
         };
 
-        let lower_bound = TimeIndex::lower_bound_cs_probed(&seg, start_ts, ic);
-        let slot_matches =
-            same_in_bounds.is_some_and(|position| TimeIndex::cursor_slot_matches(&seg, position));
-        let before_index = same_in_bounds.and_then(|position| position.entry_index.checked_sub(1));
-        let adjacent_upper_index = if ic || !slot_matches {
-            None
-        } else {
-            before_index.filter(|index| {
-                seg.read_timestamp_at_index(*index)
-                    .is_some_and(|timestamp| timestamp <= bound_end)
-            })
-        };
-        let last_index = match adjacent_upper_index {
-            Some(index) => index,
-            None => {
-                let upper_bound = TimeIndex::upper_bound_cs_probed(&seg, bound_end, ic);
-                if lower_bound >= upper_bound {
-                    drop(seg);
-                    key = directory.previous_key_before(segment_start_timestamp);
-                    active = None;
-                    continue;
-                }
-                match (same_in_bounds, slot_matches) {
-                    (Some(_), true) => match before_index {
-                        Some(index) => index.min(upper_bound - 1),
-                        None => {
-                            drop(seg);
-                            key = directory.previous_key_before(segment_start_timestamp);
-                            active = None;
-                            continue;
-                        }
-                    },
-                    _ => upper_bound - 1,
-                }
+        let (lower_bound, last_index) = if ic {
+            let lower_bound = TimeIndex::lower_bound_cs_probed(&seg, start_ts, ic);
+            let upper_bound = TimeIndex::upper_bound_cs_probed(&seg, bound_end, ic);
+            if lower_bound >= upper_bound {
+                drop(seg);
+                key = directory.previous_key_before(segment_start_timestamp);
+                active = None;
+                continue;
             }
+            (lower_bound, upper_bound - 1)
+        } else {
+            let lower_bound = TimeIndex::lower_bound_cs_probed(&seg, start_ts, ic);
+            let slot_matches = same_in_bounds
+                .is_some_and(|position| TimeIndex::cursor_slot_matches(&seg, position));
+            let before_index =
+                same_in_bounds.and_then(|position| position.entry_index.checked_sub(1));
+            let adjacent_upper_index = if !slot_matches {
+                None
+            } else {
+                before_index.filter(|index| {
+                    seg.read_timestamp_at_index(*index)
+                        .is_some_and(|timestamp| timestamp <= bound_end)
+                })
+            };
+            let last_index = match adjacent_upper_index {
+                Some(index) => index,
+                None => {
+                    let upper_bound = TimeIndex::upper_bound_cs_probed(&seg, bound_end, ic);
+                    if lower_bound >= upper_bound {
+                        drop(seg);
+                        key = directory.previous_key_before(segment_start_timestamp);
+                        active = None;
+                        continue;
+                    }
+                    match (same_in_bounds, slot_matches) {
+                        (Some(_), true) => match before_index {
+                            Some(index) => index.min(upper_bound - 1),
+                            None => {
+                                drop(seg);
+                                key = directory.previous_key_before(segment_start_timestamp);
+                                active = None;
+                                continue;
+                            }
+                        },
+                        _ => upper_bound - 1,
+                    }
+                }
+            };
+            (lower_bound, last_index)
         };
         if last_index < lower_bound {
             drop(seg);
@@ -1937,6 +2012,15 @@ impl IndexReader {
         )
     }
 
+    fn open_segment_for_point(&self, start_timestamp: i64) -> Result<Option<IndexSegmentHandle>> {
+        self.directory.open_or_get_segment_for_point(
+            start_timestamp,
+            self.segment_size,
+            self.index_data_size,
+            self.index_continuous,
+        )
+    }
+
     fn segment_reader(&self, handle: IndexSegmentHandle) -> IndexSegmentReader {
         IndexSegmentReader::new(
             handle,
@@ -1986,7 +2070,7 @@ impl IndexReader {
         let Some(segment_start) = self.point_lookup_segment_start(timestamp)? else {
             return Ok(None);
         };
-        let Some(handle) = self.open_segment(segment_start)? else {
+        let Some(handle) = self.open_segment_for_point(segment_start)? else {
             return Ok(None);
         };
         Ok(Some(self.segment_reader(handle)))
@@ -2434,13 +2518,17 @@ impl TimeIndex {
 
     fn lower_bound_cs_probed(seg: &IndexSegment, target_ts: i64, index_continuous: bool) -> usize {
         #[cfg(test)]
-        test_hooks::record_index_bound_search();
+        if !index_continuous {
+            test_hooks::record_index_bound_search();
+        }
         seg.lower_bound_cs(target_ts, index_continuous)
     }
 
     fn upper_bound_cs_probed(seg: &IndexSegment, target_ts: i64, index_continuous: bool) -> usize {
         #[cfg(test)]
-        test_hooks::record_index_bound_search();
+        if !index_continuous {
+            test_hooks::record_index_bound_search();
+        }
         seg.upper_bound_cs(target_ts, index_continuous)
     }
 
@@ -2777,6 +2865,26 @@ impl TimeIndex {
         archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
     ) -> Result<()> {
         validate_index_data(index_data, self.index_data_size)?;
+        self.add_sparse_continuous_entry_with_index_data_and_archived_range_sink_validated(
+            previous_latest,
+            timestamp,
+            block_offset,
+            in_block_offset,
+            index_data,
+            archived_range_sink,
+        )
+    }
+
+    /// Caller has already validated immutable index-data width.
+    pub(crate) fn add_sparse_continuous_entry_with_index_data_and_archived_range_sink_validated(
+        &mut self,
+        previous_latest: Option<i64>,
+        timestamp: i64,
+        block_offset: u64,
+        in_block_offset: u16,
+        index_data: Option<&[u8]>,
+        archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
+    ) -> Result<()> {
         if !self.index_continuous {
             return self.add_entry_with_index_data_and_archived_range_sink(
                 timestamp,
@@ -4488,6 +4596,7 @@ impl IndexForwardWriter {
     /// or continuous base validation) fail before any index mutation. Later
     /// failures leave any published filler prefix visible only as logical
     /// holes; a retry resumes from each segment's actual published wrote count.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn publish(
         &mut self,
         previous_committed: Option<i64>,
@@ -4495,8 +4604,19 @@ impl IndexForwardWriter {
         index_data: Option<&[u8]>,
         archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
     ) -> Result<()> {
+        validate_index_data(index_data, self.index.index_data_size)?;
+        self.publish_prevalidated(previous_committed, entry, index_data, archived_range_sink)
+    }
+
+    /// Publish after the caller has validated immutable index-data width.
+    pub(crate) fn publish_prevalidated(
+        &mut self,
+        previous_committed: Option<i64>,
+        entry: IndexEntry,
+        index_data: Option<&[u8]>,
+        archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
+    ) -> Result<()> {
         let index = &mut self.index;
-        validate_index_data(index_data, index.index_data_size)?;
         index.index_segments.ensure_not_retired()?;
 
         if let Some(previous) = previous_committed {
@@ -4533,17 +4653,7 @@ impl IndexForwardWriter {
                     }
                 }
             }
-        } else if let Some(latest) = index.latest_materialized_timestamp() {
-            if entry.timestamp <= latest {
-                return Err(TmslError::InvalidData(format!(
-                    "non-continuous index append timestamp {} must be greater than latest {}",
-                    entry.timestamp, latest
-                )));
-            }
-        }
-
-        if index.index_continuous {
-            index.add_sparse_continuous_entry_with_index_data_and_archived_range_sink(
+            index.add_sparse_continuous_entry_with_index_data_and_archived_range_sink_validated(
                 previous_committed,
                 entry.timestamp,
                 entry.block_offset,
@@ -4552,10 +4662,19 @@ impl IndexForwardWriter {
                 archived_range_sink,
             )
         } else {
-            index.add_entry_with_index_data_and_archived_range_sink(
-                entry.timestamp,
-                entry.block_offset,
-                entry.in_block_offset,
+            if let Some(latest) = index.latest_materialized_timestamp() {
+                if entry.timestamp <= latest {
+                    return Err(TmslError::InvalidData(format!(
+                        "non-continuous index append timestamp {} must be greater than latest {}",
+                        entry.timestamp, latest
+                    )));
+                }
+            }
+            let normalized =
+                IndexEntry::new(entry.timestamp, entry.block_offset, entry.in_block_offset);
+            index.append_noncontinuous_entry_to_disk_forward_checked(
+                &normalized,
+                normalized.block_offset,
                 index_data,
                 archived_range_sink,
             )
@@ -11603,5 +11722,273 @@ mod tests {
             Ok(_) => panic!("closed mapping must fail point lookup"),
         };
         assert!(matches!(err, TmslError::MmapError(ref msg) if msg == "index segment closed"));
+    }
+
+    #[test]
+    fn forward_writer_publish_scans_global_max_once_and_keeps_precedence() {
+        let sub = fresh_subdir("forward_writer_publish_max_once");
+        let size = index_data_segment_capacity_size(8, 1);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
+        idx.add_entry(100, 1_000, 0).unwrap();
+        idx.add_entry(200, 2_000, 0).unwrap();
+        idx.sync_all().unwrap();
+        idx.idle_close_all().unwrap();
+        let mut writer = idx.forward_writer();
+
+        super::test_hooks::reset_latest_max_scans();
+        let err = writer
+            .publish(None, IndexEntry::new(300, 3_000, 0), Some(&[1, 2]), None)
+            .unwrap_err();
+        assert!(format!("{err}").contains("index data length"), "err: {err}");
+        assert_eq!(super::test_hooks::latest_max_scans(), 0);
+
+        super::test_hooks::reset_latest_max_scans();
+        let err = writer
+            .publish(Some(300), IndexEntry::new(300, 3_000, 0), Some(&[1]), None)
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("previous committed"),
+            "err: {err}"
+        );
+        assert_eq!(super::test_hooks::latest_max_scans(), 0);
+
+        super::test_hooks::reset_latest_max_scans();
+        let err = writer
+            .publish(None, IndexEntry::new(150, 1_500, 0), Some(&[1]), None)
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("greater than latest"),
+            "err: {err}"
+        );
+        assert_eq!(super::test_hooks::latest_max_scans(), 1);
+
+        super::test_hooks::reset_latest_max_scans();
+        writer
+            .publish(None, IndexEntry::new(300, 3_000, 0), Some(&[1]), None)
+            .unwrap();
+        assert_eq!(
+            super::test_hooks::latest_max_scans(),
+            1,
+            "sparse forward publish must scan the materialized maximum once"
+        );
+        assert_eq!(idx.find_entry(300).unwrap().unwrap().timestamp, 300);
+
+        let retired_sub = fresh_subdir("forward_writer_publish_retired_precedence");
+        let mut retired = TimeIndex::new(&retired_sub, size, size, false, 1).unwrap();
+        retired.add_entry(100, 1_000, 0).unwrap();
+        let reader = retired.reader();
+        let mut retired_writer = retired.forward_writer();
+        reader.retire().unwrap();
+        super::test_hooks::reset_latest_max_scans();
+        let err = retired_writer
+            .publish(None, IndexEntry::new(200, 2_000, 0), Some(&[1]), None)
+            .unwrap_err();
+        assert!(format!("{err}").contains("retired"), "err: {err}");
+        assert_eq!(super::test_hooks::latest_max_scans(), 0);
+    }
+
+    #[test]
+    fn forward_writer_publish_prevalidated_keeps_non_width_validation() {
+        let sub = fresh_subdir("forward_writer_publish_prevalidated");
+        let size = index_data_segment_capacity_size(4, 1);
+        let idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
+        let mut writer = idx.forward_writer();
+
+        super::test_hooks::reset_latest_max_scans();
+        let err = writer
+            .publish_prevalidated(Some(100), IndexEntry::new(100, 1_000, 0), Some(&[1]), None)
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("previous committed"),
+            "err: {err}"
+        );
+        assert_eq!(super::test_hooks::latest_max_scans(), 0);
+
+        super::test_hooks::reset_latest_max_scans();
+        writer
+            .publish_prevalidated(None, IndexEntry::new(100, 1_000, 0), Some(&[1]), None)
+            .unwrap();
+        assert_eq!(super::test_hooks::latest_max_scans(), 1);
+
+        super::test_hooks::reset_latest_max_scans();
+        let err = writer
+            .publish_prevalidated(None, IndexEntry::new(100, 1_100, 0), Some(&[1]), None)
+            .unwrap_err();
+        assert!(
+            format!("{err}").contains("greater than latest"),
+            "err: {err}"
+        );
+        assert_eq!(super::test_hooks::latest_max_scans(), 1);
+    }
+
+    #[test]
+    fn point_lookup_hot_path_uses_single_lock_touch_and_slot_reuse() {
+        let sub = fresh_subdir("point_single_lock_slot_reuse");
+        let size = index_data_segment_capacity_size(8, 1);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
+        for (timestamp, value) in [(100, 7u8), (101, 9), (102, 7)] {
+            add_u8_index_data_entry(&mut idx, timestamp, value);
+        }
+        let stale = stale_segment_instant();
+        set_index_segment_accessed_at(&mut idx, 100, stale);
+        let reader = idx.reader();
+        super::test_hooks::reset_index_segment_reads();
+        super::test_hooks::reset_index_segment_accesses();
+        super::segment::reset_index_slot_decodes();
+
+        let segment = reader.point_segment(102).unwrap().unwrap();
+        assert_eq!(super::test_hooks::index_segment_reads(), 0);
+        assert_eq!(super::test_hooks::index_segment_accesses(), 0);
+        assert_eq!(super::segment::index_slot_decodes(), 0);
+        assert_eq!(index_segment_accessed_at(&idx, 100), stale);
+
+        let guard = segment.lock_checked_entry(102).unwrap().unwrap();
+        assert_eq!(super::test_hooks::index_segment_reads(), 1);
+        assert_eq!(super::test_hooks::index_segment_accesses(), 1);
+        assert_eq!(super::segment::index_slot_decodes(), 1);
+        assert_eq!(guard.entry().timestamp, 102);
+        assert_eq!(guard.index_data().unwrap(), vec![7u8]);
+        let filter = compiled_u8_eq(7);
+        assert!(guard.matches_filter(&filter).unwrap());
+        assert!(!guard.matches_filter(&compiled_u8_eq(9)).unwrap());
+        let wrong_width = CompiledIndexFilter::compile(
+            &vec![("<B0".to_string(), crate::IndexFilterValue::U64(7))],
+            2,
+        )
+        .unwrap();
+        let err = guard.matches_filter(&wrong_width).unwrap_err();
+        assert!(format!("{err}").contains("width"), "err: {err}");
+        assert_eq!(super::segment::index_slot_decodes(), 1);
+        assert_eq!(super::test_hooks::index_segment_reads(), 1);
+        assert_eq!(super::test_hooks::index_segment_accesses(), 1);
+        drop(guard);
+        assert!(index_segment_accessed_at(&idx, 100) > stale);
+    }
+
+    #[test]
+    fn point_lookup_cold_open_defers_and_counts_single_access() {
+        let sub = fresh_subdir("point_cold_open_single_access");
+        let size = segment_capacity_size(4);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        idx.add_entry(100, 1_000, 0).unwrap();
+        idx.sync_all().unwrap();
+        idx.idle_close_all().unwrap();
+        let reader = idx.reader();
+        super::test_hooks::reset_index_segment_reads();
+        super::test_hooks::reset_index_segment_accesses();
+
+        let segment = reader.point_segment(100).unwrap().unwrap();
+        assert_eq!(idx.open_len(), 1);
+        assert_eq!(super::test_hooks::index_segment_reads(), 0);
+        assert_eq!(super::test_hooks::index_segment_accesses(), 0);
+        let guard = segment.lock_checked_entry(100).unwrap().unwrap();
+        assert_eq!(guard.entry().timestamp, 100);
+        assert_eq!(super::test_hooks::index_segment_reads(), 1);
+        assert_eq!(super::test_hooks::index_segment_accesses(), 1);
+        drop(guard);
+
+        let reader = idx.reader();
+        reader.retire().unwrap();
+        let segment = reader.point_segment(100).unwrap().unwrap();
+        let err = match segment.lock_checked_entry(100) {
+            Err(err) => err,
+            Ok(_) => panic!("retired segment guard must reject lookup"),
+        };
+        assert!(format!("{err}").contains("retired"), "err: {err}");
+    }
+
+    #[test]
+    fn continuous_cursor_uses_grid_arithmetic_and_preserves_held_bounds() {
+        let sub = fresh_subdir("continuous_cursor_grid_probes");
+        let size = segment_capacity_size(8);
+        let mut idx = TimeIndex::new(&sub, size, size, true, 0).unwrap();
+        let mut previous = None;
+        for (ts, off) in [(100, 1_000u64), (101, 1_010), (105, 1_050)] {
+            idx.add_sparse_continuous_entry(previous, ts, off, 0)
+                .unwrap();
+            previous = Some(ts);
+        }
+        let reader = idx.reader();
+        let first = reader
+            .next_entry_at_or_after(100, 105, None, IndexCursorSpec::visible())
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.entry.timestamp, 100);
+        let last = reader
+            .next_entry_at_or_before(100, 105, None, IndexCursorSpec::visible())
+            .unwrap()
+            .unwrap();
+        assert_eq!(last.entry.timestamp, 105);
+
+        super::segment::reset_index_slot_timestamp_probes();
+        let next = reader
+            .next_entry_at_or_after(100, 105, Some(&first.position), IndexCursorSpec::visible())
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.entry.timestamp, 101);
+        let prev = reader
+            .next_entry_at_or_before(100, 105, Some(&last.position), IndexCursorSpec::visible())
+            .unwrap()
+            .unwrap();
+        assert_eq!(prev.entry.timestamp, 101);
+
+        let batch_forward = reader
+            .next_entry_batch_at_or_after(
+                100,
+                105,
+                Some(&first.position),
+                IndexCursorSpec::visible(),
+                5,
+            )
+            .unwrap();
+        assert_eq!(
+            batch_forward
+                .iter()
+                .map(|found| found.entry.timestamp)
+                .collect::<Vec<_>>(),
+            vec![101, 105]
+        );
+        let batch_reverse = reader
+            .next_entry_batch_at_or_before(
+                100,
+                105,
+                Some(&last.position),
+                IndexCursorSpec::visible(),
+                5,
+            )
+            .unwrap();
+        assert_eq!(
+            batch_reverse
+                .iter()
+                .map(|found| found.entry.timestamp)
+                .collect::<Vec<_>>(),
+            vec![101, 100]
+        );
+        assert_eq!(
+            super::segment::index_slot_timestamp_probes(),
+            0,
+            "continuous same-segment cursor continuation must use grid arithmetic"
+        );
+
+        let overflow_sub = fresh_subdir("continuous_cursor_grid_overflow");
+        let mut overflow = TimeIndex::new(&overflow_sub, size, size, true, 0).unwrap();
+        overflow
+            .add_sparse_continuous_entry(None, i64::MAX, 1_000, 0)
+            .unwrap();
+        let overflow_reader = overflow.reader();
+        let max_entry = overflow_reader
+            .next_entry_at_or_after(i64::MAX, i64::MAX, None, IndexCursorSpec::visible())
+            .unwrap()
+            .unwrap();
+        assert_eq!(max_entry.entry.timestamp, i64::MAX);
+        assert!(overflow_reader
+            .next_entry_at_or_after(
+                i64::MAX,
+                i64::MAX,
+                Some(&max_entry.position),
+                IndexCursorSpec::visible(),
+            )
+            .unwrap()
+            .is_none());
     }
 }

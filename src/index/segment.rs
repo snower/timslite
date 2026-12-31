@@ -18,6 +18,7 @@ use crate::header::{
     IndexFileMetadata, FIXED_PREFIX_SIZE,
 };
 use crate::util::ActivityClock;
+#[cfg(test)]
 use crate::CompiledIndexFilter;
 
 /// Deterministic decode instrumentation used by sparse-overwrite tests.
@@ -26,6 +27,7 @@ mod test_hooks {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static OLD_SLOT_DECODES: AtomicUsize = AtomicUsize::new(0);
+    static SLOT_TIMESTAMP_PROBES: AtomicUsize = AtomicUsize::new(0);
 
     pub(super) fn reset_old_slot_decodes() {
         OLD_SLOT_DECODES.store(0, Ordering::SeqCst);
@@ -38,6 +40,38 @@ mod test_hooks {
     pub(super) fn record_old_slot_decode() {
         OLD_SLOT_DECODES.fetch_add(1, Ordering::SeqCst);
     }
+
+    pub(super) fn reset_slot_timestamp_probes() {
+        SLOT_TIMESTAMP_PROBES.store(0, Ordering::SeqCst);
+    }
+
+    pub(super) fn slot_timestamp_probes() -> usize {
+        SLOT_TIMESTAMP_PROBES.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn record_slot_timestamp_probe() {
+        SLOT_TIMESTAMP_PROBES.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_index_slot_decodes() {
+    test_hooks::reset_old_slot_decodes();
+}
+
+#[cfg(test)]
+pub(crate) fn index_slot_decodes() -> usize {
+    test_hooks::old_slot_decodes()
+}
+
+#[cfg(test)]
+pub(crate) fn reset_index_slot_timestamp_probes() {
+    test_hooks::reset_slot_timestamp_probes();
+}
+
+#[cfg(test)]
+pub(crate) fn index_slot_timestamp_probes() -> usize {
+    test_hooks::slot_timestamp_probes()
 }
 
 // ─── IndexEntry ──────────────────────────────────────────────────────────────
@@ -1073,6 +1107,8 @@ impl IndexSegment {
             return None;
         }
         let mmap = self.mmap.as_ref()?;
+        #[cfg(test)]
+        test_hooks::record_slot_timestamp_probe();
         let pos = self.entry_pos(entry_index);
         Self::read_timestamp_at_pos(mmap, pos)
     }
@@ -1562,6 +1598,7 @@ impl IndexSegment {
     /// matches the existing exact-lookup paths. The custom bytes are borrowed
     /// from the same validated slot, so the point lookup neither re-reads the
     /// core fields nor takes a second mmap borrow for the filter.
+    #[cfg(test)]
     pub(crate) fn find_entry_with_index_filter_cs(
         &self,
         target_ts: i64,
@@ -1628,157 +1665,19 @@ impl IndexSegment {
         Some((entry_index, entry, custom))
     }
 
-    /// Evaluate `filter` against the borrowed custom region of an exact slot
-    /// while an outer segment read lock is already held.
-    ///
-    /// The filter width contract is validated against this segment before any
-    /// slot access; missing, filler or malformed slots are misses, matching the
-    /// existing exact filter lookup.
-    pub(crate) fn matches_index_filter_at_exact_slot_cs(
-        &self,
-        target_ts: i64,
-        index_continuous: bool,
-        filter: &CompiledIndexFilter,
-    ) -> Result<bool> {
-        filter.validate_size(self.index_data_size)?;
-        if self.mmap.is_none() {
-            return Err(TmslError::MmapError("index segment closed".into()));
-        }
-        Ok(self
-            .find_entry_with_index_filter_cs(target_ts, index_continuous, filter)
-            .is_some())
-    }
-
-    /// Evaluate `filter` against the borrowed custom region of a known slot
-    /// index while an outer segment read lock is already held.
-    ///
-    /// Returns `Ok(None)` when the slot index is stale (out of range or no
-    /// longer holds `target_ts`) so callers can fall back to an exact lookup.
-    /// The filter width is validated before any slot access. A matching slot
-    /// that is malformed, a filler, or does not satisfy the filter is a miss.
-    pub(crate) fn matches_index_filter_at_slot_index_cs(
-        &self,
-        entry_index: usize,
-        target_ts: i64,
-        filter: &CompiledIndexFilter,
-    ) -> Result<Option<bool>> {
-        filter.validate_size(self.index_data_size)?;
-        let mmap = self
-            .mmap
-            .as_ref()
-            .ok_or_else(|| TmslError::MmapError("index segment closed".into()))?;
-        if entry_index >= self.wrote_count
-            || self.read_timestamp_at_index(entry_index) != Some(target_ts)
-        {
-            return Ok(None);
-        }
-        let pos = self.entry_pos(entry_index);
-        let Some(slot_end) = pos.checked_add(self.entry_stride) else {
-            return Ok(Some(false));
-        };
-        let Some(slot) = mmap.get(pos..slot_end) else {
-            return Ok(Some(false));
-        };
-        let Ok((entry, _)) = IndexEntry::decode_slot(
-            slot,
-            self.base_block_offset,
-            self.entry_stride,
-            self.index_data_size,
-            false,
-        ) else {
-            return Ok(Some(false));
-        };
-        if entry.is_filler() {
-            return Ok(Some(false));
-        }
+    /// Borrow the custom index region for an already-decoded slot while the
+    /// caller holds this segment's read lock. The slot was validated by the
+    /// decoding lookup under the same read lock, so only bounds are checked
+    /// here and the timestamp is not re-probed.
+    pub(crate) fn custom_index_data_at_slot(&self, entry_index: usize) -> Result<&[u8]> {
+        let slot = self.checked_slot(entry_index)?;
         let custom_end = CUSTOM_OFFSET + self.index_data_size as usize;
-        Ok(Some(filter.matches(
-            entry.timestamp,
-            &slot[CUSTOM_OFFSET..custom_end],
-        )))
-    }
-
-    /// Copy the custom index region for an exact slot while an outer segment
-    /// read lock is already held.
-    ///
-    /// The slot is located and validated from the current mapping; a missing
-    /// or malformed slot is an error instead of silently returning zero bytes.
-    pub(crate) fn exact_slot_index_data_cs(
-        &self,
-        target_ts: i64,
-        index_continuous: bool,
-    ) -> Result<Vec<u8>> {
-        let mmap = self
-            .mmap
-            .as_ref()
-            .ok_or_else(|| TmslError::MmapError("index segment closed".into()))?;
-        let (_, pos) = self
-            .find_slot_position(mmap, target_ts, index_continuous, None)
-            .ok_or_else(|| {
-                TmslError::InvalidData(format!(
-                    "index entry at timestamp {} is missing from segment",
-                    target_ts
-                ))
-            })?;
-        if pos + self.entry_stride > mmap.len() {
-            return Err(TmslError::InvalidData(format!(
-                "index entry at timestamp {} is beyond segment bounds",
-                target_ts
-            )));
-        }
-        let slot = &mmap[pos..pos + self.entry_stride];
-        IndexEntry::decode_slot(
-            slot,
-            self.base_block_offset,
-            self.entry_stride,
-            self.index_data_size,
-            false,
-        )?;
-        let custom_start = pos + CUSTOM_OFFSET;
-        let custom_end = custom_start + self.index_data_size as usize;
-        Ok(mmap[custom_start..custom_end].to_vec())
-    }
-
-    /// Copy the custom index region for a known slot index while an outer
-    /// segment read lock is already held, but only when the slot still holds
-    /// `target_ts`.
-    ///
-    /// Returns `Ok(None)` when the slot index is stale (out of range or points
-    /// at another timestamp), avoiding out-of-bounds access and letting the
-    /// caller fall back to exact lookup. A matching but malformed slot remains
-    /// an error.
-    pub(crate) fn index_data_at_slot_index_cs(
-        &self,
-        entry_index: usize,
-        target_ts: i64,
-    ) -> Result<Option<Vec<u8>>> {
-        let mmap = self
-            .mmap
-            .as_ref()
-            .ok_or_else(|| TmslError::MmapError("index segment closed".into()))?;
-        if entry_index >= self.wrote_count
-            || self.read_timestamp_at_index(entry_index) != Some(target_ts)
-        {
-            return Ok(None);
-        }
-        let pos = self.entry_pos(entry_index);
-        if pos + self.entry_stride > mmap.len() {
-            return Err(TmslError::InvalidData(format!(
-                "index entry at timestamp {} is beyond segment bounds",
-                target_ts
-            )));
-        }
-        let slot = &mmap[pos..pos + self.entry_stride];
-        IndexEntry::decode_slot(
-            slot,
-            self.base_block_offset,
-            self.entry_stride,
-            self.index_data_size,
-            false,
-        )?;
-        let custom_start = pos + CUSTOM_OFFSET;
-        let custom_end = custom_start + self.index_data_size as usize;
-        Ok(Some(mmap[custom_start..custom_end].to_vec()))
+        slot.get(CUSTOM_OFFSET..custom_end).ok_or_else(|| {
+            TmslError::InvalidData(format!(
+                "index entry at index {} is missing its custom region",
+                entry_index
+            ))
+        })
     }
 
     /// Find one exact slot together with a copy of its custom region.

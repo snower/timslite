@@ -58,6 +58,8 @@
 
 **DataSet 读写热路径**: [专项设计](docs/superpowers/specs/2026-12-10-dataset-read-write-hot-path-design.md)说明过滤点查、索引段重开、pending 段头及压缩块扫描的优化边界。
 
+**DataSet 热路径去重**：在不改变发布和映射生命周期的前提下，复用稀疏写入已检查的索引顺序、点读的已验证槽位和热尾段句柄；惰性扫描在索引侧跳过 filler。见[实施与验证](docs/plan/dataset-hotpath-dedup.md)。
+
 **DataSet 扫描与写入复用**: [专项设计](docs/superpowers/specs/2026-12-11-dataset-scan-and-write-reuse-design.md)说明扫描局部缓冲、索引段定位、尾部修改及 journal 编码的复用边界。
 
 **DataSet 索引读写复用**: [专项设计](docs/superpowers/specs/2026-12-11-dataset-index-work-reuse-design.md)说明计数、稀疏插入、全段最大值检查及覆盖回退的优化边界。

@@ -374,6 +374,8 @@ impl DataSegment {
 
 ### 6.5.1 DataSegmentSet 分段注册表与定位
 
+追加时用一次目录读锁同时选定 active tail 并取得已打开的句柄；释放目录锁后再检查段状态与容量。尾段尚未打开时，仍按原有冷打开路径处理。
+
 `DataSegmentSet` 使用单个 `BTreeMap<u64, DataSegmentEntry>` 保存所有数据分段, key 为 `file_offset`:
 
 - `DataSegmentEntry::Open(...)`: 当前已打开的数据段句柄。
