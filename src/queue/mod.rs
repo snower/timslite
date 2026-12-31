@@ -539,49 +539,6 @@ impl ConsumerStateFile {
         count
     }
 
-    /// Find a retryable pending entry, or mark retry-exhausted entries completed.
-    pub(crate) fn take_retryable_pending(
-        &mut self,
-        config: QueueConsumerConfig,
-        now: i64,
-    ) -> PendingScanResult {
-        let mut changed = false;
-        let mut timestamp = None;
-
-        for entry in &mut self.pending_entries {
-            if entry.status != PENDING_STATUS_UNACKED {
-                continue;
-            }
-            let recovery_expired = entry.start_time == 0;
-            let running_expired = config.running_expired_seconds > 0
-                && now.saturating_sub(entry.start_time) >= config.running_expired_seconds as i64;
-            if !recovery_expired && !running_expired {
-                continue;
-            }
-
-            if config.max_retry_count > 0 && entry.retry_count >= config.max_retry_count {
-                entry.status = PENDING_STATUS_ACKED;
-                changed = true;
-                continue;
-            }
-
-            entry.retry_count = entry.retry_count.saturating_add(1);
-            entry.start_time = now;
-            timestamp = Some(entry.timestamp);
-            changed = true;
-            break;
-        }
-
-        if self.cleanup_acked() > 0 {
-            changed = true;
-        }
-        if changed {
-            self.mark_dirty();
-        }
-
-        PendingScanResult { timestamp, changed }
-    }
-
     /// Snapshot the next retryable pending entry without mutating state.
     ///
     /// Claiming is deferred to [`Self::commit_retryable_pending`] so a failed
@@ -726,11 +683,6 @@ impl ConsumerStateFile {
     pub fn sync(&mut self) -> Result<()> {
         self.sync_to_mmap()
     }
-}
-
-pub(crate) struct PendingScanResult {
-    pub(crate) timestamp: Option<i64>,
-    pub(crate) changed: bool,
 }
 
 pub(crate) struct PendingRetryScan {
@@ -2033,7 +1985,7 @@ mod tests {
     }
 
     #[test]
-    fn csf_take_retryable_pending_skips_unexpired() {
+    fn csf_peek_commit_retryable_pending_skips_unexpired() {
         let dir = temp_queue_dir();
         let path = dir.join("group1");
         let mut sf = ConsumerStateFile::open_or_create(path, 0).unwrap();
@@ -2048,17 +2000,23 @@ mod tests {
             .running_expired_seconds(60)
             .build()
             .unwrap();
-        let scan = sf.take_retryable_pending(config, 1010);
+        let scan = sf.peek_retryable_pending(config, 1010);
         assert!(scan.timestamp.is_none());
-        assert!(!scan.changed);
+        assert!(!scan.has_exhausted);
+        let commit = sf
+            .commit_retryable_pending(config, 1010, scan.timestamp)
+            .unwrap();
+        assert!(!commit.claimed);
+        assert!(!commit.changed);
         assert_eq!(sf.pending_count(), 1);
         assert_eq!(sf.pending_entries()[0].retry_count, 0);
+        assert_eq!(sf.pending_entries()[0].start_time, 1000);
         drop(sf);
         cleanup(&dir);
     }
 
     #[test]
-    fn csf_take_retryable_pending_increments_retry() {
+    fn csf_peek_commit_retryable_pending_increments_retry() {
         let dir = temp_queue_dir();
         let path = dir.join("group1");
         let mut sf = ConsumerStateFile::open_or_create(path, 0).unwrap();
@@ -2074,9 +2032,14 @@ mod tests {
             .max_retry_count(3)
             .build()
             .unwrap();
-        let scan = sf.take_retryable_pending(config, 1010);
+        let scan = sf.peek_retryable_pending(config, 1010);
         assert_eq!(scan.timestamp, Some(100));
-        assert!(scan.changed);
+        assert!(!scan.has_exhausted);
+        let commit = sf
+            .commit_retryable_pending(config, 1010, scan.timestamp)
+            .unwrap();
+        assert!(commit.claimed);
+        assert!(commit.changed);
         assert_eq!(sf.pending_entries()[0].retry_count, 1);
         assert_eq!(sf.pending_entries()[0].start_time, 1010);
         drop(sf);
@@ -2084,7 +2047,7 @@ mod tests {
     }
 
     #[test]
-    fn csf_take_retryable_pending_drops_retry_exhausted_prefix() {
+    fn csf_peek_commit_retryable_pending_drops_retry_exhausted_prefix() {
         let dir = temp_queue_dir();
         let path = dir.join("group1");
         let mut sf = ConsumerStateFile::open_or_create(path, 0).unwrap();
@@ -2107,12 +2070,18 @@ mod tests {
             .max_retry_count(1)
             .build()
             .unwrap();
-        let scan = sf.take_retryable_pending(config, 1010);
+        let scan = sf.peek_retryable_pending(config, 1010);
         assert!(scan.timestamp.is_none());
-        assert!(scan.changed);
+        assert!(scan.has_exhausted);
+        let commit = sf
+            .commit_retryable_pending(config, 1010, scan.timestamp)
+            .unwrap();
+        assert!(!commit.claimed);
+        assert!(commit.changed);
         assert_eq!(sf.processed_ts(), 1);
         assert_eq!(sf.pending_count(), 1);
         assert_eq!(sf.pending_entries()[0].timestamp, 2);
+        assert_eq!(sf.pending_entries()[0].status, PENDING_STATUS_UNACKED);
         drop(sf);
         cleanup(&dir);
     }

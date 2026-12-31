@@ -4578,12 +4578,18 @@ mod tests {
             block_offset: index.entry.block_offset,
             in_block_offset: index.entry.in_block_offset,
         };
-        let pin = dataset.data_reader.pin_point_read(&entry).unwrap();
+        let opened = dataset
+            .data_reader
+            .open_read_segment(entry.block_offset)
+            .unwrap();
         dataset.close().unwrap();
         assert!(dataset.index_reader.pin_entry(42).is_err());
         assert!(index.reader.lock_checked_entry(42).is_err());
-        assert!(dataset.data_reader.pin_point_read(&entry).is_err());
-        assert!(pin.try_lock_segment().is_err());
+        assert!(dataset
+            .data_reader
+            .open_read_segment(entry.block_offset)
+            .is_err());
+        assert!(opened.lock_read().is_err());
         assert!(dataset.read(42).is_err());
         assert_eq!(dataset.latest_written_timestamp(), Some(42));
         dataset.close().unwrap();

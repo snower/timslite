@@ -494,21 +494,6 @@ impl IndexSegmentReader {
         }))
     }
 
-    /// Run `f` inside the checked entry guard. The index segment read lock is
-    /// held for the callback scope; the callback may acquire a data segment
-    /// read lock (index -> data) and must not re-enter the index directory.
-    pub(crate) fn with_checked_exact_entry<R>(
-        &self,
-        timestamp: i64,
-        f: impl FnOnce(&IndexEntry) -> Result<R>,
-    ) -> Result<Option<R>> {
-        let guard = match self.lock_checked_entry(timestamp)? {
-            Some(guard) => guard,
-            None => return Ok(None),
-        };
-        f(guard.entry()).map(Some)
-    }
-
     #[cfg(test)]
     pub(crate) fn same_segment(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.handle, &other.handle)
@@ -1971,6 +1956,7 @@ impl IndexReader {
     ///
     /// A mapping idle-closed before the exact read returns `MmapError` instead
     /// of retrying through the directory.
+    #[cfg(test)]
     pub(crate) fn pin_entry(&self, timestamp: i64) -> Result<Option<PinnedIndexEntry>> {
         let Some(segment_start) = self.point_lookup_segment_start(timestamp)? else {
             return Ok(None);
@@ -2119,48 +2105,6 @@ impl IndexReader {
         Ok(entries)
     }
 
-    /// Convenience wrapper: visible forward entries only (filler skipped).
-    pub(crate) fn next_visible_entry_at_or_after(
-        &self,
-        start_ts: i64,
-        end_ts: i64,
-        cursor: Option<&IndexEntryPosition>,
-    ) -> Result<Option<IndexCursorEntry>> {
-        self.next_entry_at_or_after(start_ts, end_ts, cursor, IndexCursorSpec::visible())
-    }
-
-    /// Convenience wrapper: visible reverse entries only (filler skipped).
-    pub(crate) fn next_visible_entry_at_or_before(
-        &self,
-        start_ts: i64,
-        end_ts: i64,
-        cursor: Option<&IndexEntryPosition>,
-    ) -> Result<Option<IndexCursorEntry>> {
-        self.next_entry_at_or_before(start_ts, end_ts, cursor, IndexCursorSpec::visible())
-    }
-
-    /// Convenience wrapper: visible filtered forward entries.
-    pub(crate) fn next_filtered_entry_at_or_after(
-        &self,
-        start_ts: i64,
-        end_ts: i64,
-        cursor: Option<&IndexEntryPosition>,
-        filter: &CompiledIndexFilter,
-    ) -> Result<Option<IndexCursorEntry>> {
-        self.next_entry_at_or_after(start_ts, end_ts, cursor, IndexCursorSpec::filtered(filter))
-    }
-
-    /// Convenience wrapper: visible filtered reverse entries.
-    pub(crate) fn next_filtered_entry_at_or_before(
-        &self,
-        start_ts: i64,
-        end_ts: i64,
-        cursor: Option<&IndexEntryPosition>,
-        filter: &CompiledIndexFilter,
-    ) -> Result<Option<IndexCursorEntry>> {
-        self.next_entry_at_or_before(start_ts, end_ts, cursor, IndexCursorSpec::filtered(filter))
-    }
-
     /// Count visible entries in `[start_ts, end_ts]` one segment at a time.
     /// Optional `filter` applies to borrowed custom index bytes.
     pub(crate) fn count_visible(
@@ -2290,25 +2234,6 @@ impl IndexReader {
             )?;
         }
         Ok(boundary)
-    }
-
-    /// Resolve the segment, re-read the exact entry under the segment read lock
-    /// and run `f` inside that guard. The directory lock is released before the
-    /// guard is taken; callbacks may acquire a data segment read lock and must
-    /// not re-enter the index directory.
-    pub(crate) fn with_checked_entry<R>(
-        &self,
-        timestamp: i64,
-        f: impl FnOnce(&IndexEntry) -> Result<R>,
-    ) -> Result<Option<R>> {
-        let Some(segment_start) = self.point_lookup_segment_start(timestamp)? else {
-            return Ok(None);
-        };
-        let Some(handle) = self.open_segment(segment_start)? else {
-            return Ok(None);
-        };
-        self.segment_reader(handle)
-            .with_checked_exact_entry(timestamp, f)
     }
 }
 
@@ -9820,22 +9745,12 @@ mod tests {
             .expect("writer must proceed after guard drop");
         writer.join().unwrap();
 
-        let result = reader
-            .with_checked_entry(100, |entry| {
-                assert_eq!(entry.timestamp, 100);
-                Ok(entry.block_offset)
-            })
-            .unwrap();
-        assert_eq!(result, Some(1_000));
-        let mut called = false;
-        let missing = reader
-            .with_checked_entry(101, |_| {
-                called = true;
-                Ok(())
-            })
-            .unwrap();
-        assert!(missing.is_none());
-        assert!(!called);
+        let segment = reader.point_segment(100).unwrap().unwrap();
+        let guard = segment.lock_checked_entry(100).unwrap().unwrap();
+        assert_eq!(guard.entry().block_offset, 1_000);
+        drop(guard);
+        let segment = reader.point_segment(101).unwrap().unwrap();
+        assert!(segment.lock_checked_entry(101).unwrap().is_none());
     }
 
     #[test]
@@ -9848,17 +9763,19 @@ mod tests {
         let callback_reader = reader.clone();
         let callback = std::thread::spawn(move || {
             let probe = callback_reader.clone();
-            let result = callback_reader.with_checked_entry(100, move |entry| {
+            let result = (|| {
+                let segment = callback_reader.point_segment(100)?.expect("segment");
+                let guard = segment.lock_checked_entry(100)?.expect("entry");
                 probe.retire()?;
-                Ok(entry.timestamp)
-            });
+                Ok::<_, TmslError>(guard.entry().timestamp)
+            })();
             let _ = send.send(result);
         });
         let result = receive
             .recv_timeout(Duration::from_secs(2))
             .expect("callback must not hold the index directory lock");
         callback.join().unwrap();
-        assert_eq!(result.unwrap(), Some(100));
+        assert_eq!(result.unwrap(), 100);
         assert!(matches!(
             reader.pin_entry(100),
             Err(TmslError::InvalidData(_))
@@ -9880,7 +9797,7 @@ mod tests {
             Err(TmslError::InvalidData(_))
         ));
         assert!(matches!(
-            reader.with_checked_entry(100, |_| Ok(())),
+            reader.point_segment(100),
             Err(TmslError::InvalidData(_))
         ));
         assert!(matches!(
@@ -10176,7 +10093,7 @@ mod tests {
         let mut cursor = None;
         let mut next_ts = 100;
         while let Some(found) = reader
-            .next_visible_entry_at_or_after(next_ts, 102, cursor.as_ref())
+            .next_entry_at_or_after(next_ts, 102, cursor.as_ref(), IndexCursorSpec::visible())
             .unwrap()
         {
             visible_forward.push(found.entry.timestamp);
@@ -10189,7 +10106,7 @@ mod tests {
         let mut cursor = None;
         let mut next_ts = 102;
         while let Some(found) = reader
-            .next_visible_entry_at_or_before(100, next_ts, cursor.as_ref())
+            .next_entry_at_or_before(100, next_ts, cursor.as_ref(), IndexCursorSpec::visible())
             .unwrap()
         {
             visible_reverse.push(found.entry.timestamp);
@@ -10203,7 +10120,12 @@ mod tests {
         let mut cursor = None;
         let mut next_ts = 100;
         while let Some(found) = reader
-            .next_filtered_entry_at_or_after(next_ts, 102, cursor.as_ref(), &filter)
+            .next_entry_at_or_after(
+                next_ts,
+                102,
+                cursor.as_ref(),
+                IndexCursorSpec::filtered(&filter),
+            )
             .unwrap()
         {
             filtered_forward.push(found.entry.timestamp);
@@ -10216,7 +10138,12 @@ mod tests {
         let mut cursor = None;
         let mut next_ts = 102;
         while let Some(found) = reader
-            .next_filtered_entry_at_or_before(100, next_ts, cursor.as_ref(), &filter)
+            .next_entry_at_or_before(
+                100,
+                next_ts,
+                cursor.as_ref(),
+                IndexCursorSpec::filtered(&filter),
+            )
             .unwrap()
         {
             filtered_reverse.push(found.entry.timestamp);
@@ -10265,7 +10192,7 @@ mod tests {
         let mut cursor = None;
         let mut next_ts = 100;
         while let Some(found) = reader
-            .next_visible_entry_at_or_after(next_ts, 107, cursor.as_ref())
+            .next_entry_at_or_after(next_ts, 107, cursor.as_ref(), IndexCursorSpec::visible())
             .unwrap()
         {
             visible.push(found.entry.timestamp);
@@ -10279,7 +10206,12 @@ mod tests {
         let mut cursor = None;
         let mut next_ts = 100;
         while let Some(found) = reader
-            .next_filtered_entry_at_or_after(next_ts, 107, cursor.as_ref(), &filter)
+            .next_entry_at_or_after(
+                next_ts,
+                107,
+                cursor.as_ref(),
+                IndexCursorSpec::filtered(&filter),
+            )
             .unwrap()
         {
             filtered_forward.push(found.entry.timestamp);
@@ -10292,7 +10224,12 @@ mod tests {
         let mut cursor = None;
         let mut next_ts = 107;
         while let Some(found) = reader
-            .next_filtered_entry_at_or_before(100, next_ts, cursor.as_ref(), &filter)
+            .next_entry_at_or_before(
+                100,
+                next_ts,
+                cursor.as_ref(),
+                IndexCursorSpec::filtered(&filter),
+            )
             .unwrap()
         {
             filtered_reverse.push(found.entry.timestamp);
@@ -10302,16 +10239,16 @@ mod tests {
         assert_eq!(filtered_reverse, vec![107, 100]);
 
         let exact = reader
-            .next_visible_entry_at_or_after(103, 103, None)
+            .next_entry_at_or_after(103, 103, None, IndexCursorSpec::visible())
             .unwrap()
             .unwrap();
         assert_eq!(exact.entry.timestamp, 103);
         assert!(reader
-            .next_visible_entry_at_or_after(101, 102, None)
+            .next_entry_at_or_after(101, 102, None, IndexCursorSpec::visible())
             .unwrap()
             .is_none());
         let exact_reverse = reader
-            .next_visible_entry_at_or_before(103, 103, None)
+            .next_entry_at_or_before(103, 103, None, IndexCursorSpec::visible())
             .unwrap()
             .unwrap();
         assert_eq!(exact_reverse.entry.timestamp, 103);
@@ -10465,12 +10402,12 @@ mod tests {
         );
 
         let single = reader
-            .next_visible_entry_at_or_after(i64::MIN, i64::MIN, None)
+            .next_entry_at_or_after(i64::MIN, i64::MIN, None, IndexCursorSpec::visible())
             .unwrap()
             .unwrap();
         assert_eq!(single.entry.timestamp, i64::MIN);
         let single_reverse = reader
-            .next_visible_entry_at_or_before(i64::MAX, i64::MAX, None)
+            .next_entry_at_or_before(i64::MAX, i64::MAX, None, IndexCursorSpec::visible())
             .unwrap()
             .unwrap();
         assert_eq!(single_reverse.entry.timestamp, i64::MAX);
@@ -10607,7 +10544,7 @@ mod tests {
         }
         assert!(reader.pin_entry(100).is_err());
         assert!(reader
-            .next_visible_entry_at_or_after(100, 102, None)
+            .next_entry_at_or_after(100, 102, None, IndexCursorSpec::visible())
             .is_err());
     }
 
@@ -10695,7 +10632,7 @@ mod tests {
         let mut cursor = None;
         let mut next_ts = 100;
         while let Some(found) = reader
-            .next_visible_entry_at_or_after(next_ts, 104, cursor.as_ref())
+            .next_entry_at_or_after(next_ts, 104, cursor.as_ref(), IndexCursorSpec::visible())
             .unwrap()
         {
             visible.push(found.entry.timestamp);
@@ -11170,10 +11107,6 @@ mod tests {
 
             assert!(reader.pin_entry(100).unwrap().is_none());
             assert!(reader.point_segment(100).unwrap().is_none());
-            assert!(reader
-                .with_checked_entry(100, |_| -> Result<()> { panic!("must not read") })
-                .unwrap()
-                .is_none());
             assert!(idx.find_entry(100).unwrap().is_none());
             assert!(idx.find_entry_with_index_data(100).unwrap().is_none());
             assert!(idx
