@@ -2007,6 +2007,88 @@ impl IndexSegment {
         IndexEntry::from_bytes_for_disk(slot, base_block_offset, entry_stride, index_data_size)
     }
 
+    /// Fast filler classification for an already bounds-checked cursor slot.
+    ///
+    /// A layout-valid filler has the contiguous 8-byte all-ones paired sentinel
+    /// and zero alignment padding. Custom bytes are intentionally not inspected:
+    /// the full decoder permits arbitrary custom bytes on filler slots. Any
+    /// mismatch returns `None` so malformed slots go through the existing
+    /// decoder and keep its errors unchanged.
+    fn filler_timestamp_from_checked_slot(
+        slot: &[u8],
+        entry_stride: usize,
+        index_data_size: u32,
+    ) -> Option<i64> {
+        let paired_sentinel =
+            u64::from_le_bytes(slot.get(DELTA_OFFSET..CUSTOM_OFFSET)?.try_into().ok()?);
+        if paired_sentinel != u64::MAX {
+            return None;
+        }
+        if index_entry_stride(index_data_size).ok()? != entry_stride {
+            return None;
+        }
+        if slot.len() != entry_stride {
+            return None;
+        }
+        let custom_end = CUSTOM_OFFSET.checked_add(index_data_size as usize)?;
+        if custom_end > slot.len() {
+            return None;
+        }
+        if slot[custom_end..].iter().any(|byte| *byte != 0) {
+            return None;
+        }
+        Some(i64::from_le_bytes(
+            slot.get(..TIMESTAMP_LEN)?.try_into().ok()?,
+        ))
+    }
+
+    /// Read one cursor entry, fast-classifying a layout-valid filler from the
+    /// checked slot without running the full decoder.
+    pub(crate) fn read_cursor_entry_at_index(&self, entry_index: usize) -> Result<IndexEntry> {
+        let base_block_offset = self.base_block_offset;
+        let entry_stride = self.entry_stride;
+        let index_data_size = self.index_data_size;
+        let slot = self.checked_slot(entry_index)?;
+        if let Some(timestamp) =
+            Self::filler_timestamp_from_checked_slot(slot, entry_stride, index_data_size)
+        {
+            return Ok(IndexEntry::new(
+                timestamp,
+                BLOCK_OFFSET_FILLER,
+                IN_BLOCK_OFFSET_FILLER,
+            ));
+        }
+        IndexEntry::from_bytes_for_disk(slot, base_block_offset, entry_stride, index_data_size)
+    }
+
+    /// Read one cursor entry and borrow its custom index region from the same
+    /// checked slot, fast-classifying layout-valid fillers.
+    pub(crate) fn read_cursor_entry_and_index_data_at(
+        &self,
+        entry_index: usize,
+    ) -> Result<(IndexEntry, &[u8])> {
+        let base_block_offset = self.base_block_offset;
+        let entry_stride = self.entry_stride;
+        let index_data_size = self.index_data_size;
+        let slot = self.checked_slot(entry_index)?;
+        let entry = if let Some(timestamp) =
+            Self::filler_timestamp_from_checked_slot(slot, entry_stride, index_data_size)
+        {
+            IndexEntry::new(timestamp, BLOCK_OFFSET_FILLER, IN_BLOCK_OFFSET_FILLER)
+        } else {
+            let (entry, _) = IndexEntry::decode_slot(
+                slot,
+                base_block_offset,
+                entry_stride,
+                index_data_size,
+                false,
+            )?;
+            entry
+        };
+        let custom_end = CUSTOM_OFFSET + index_data_size as usize;
+        Ok((entry, &slot[CUSTOM_OFFSET..custom_end]))
+    }
+
     /// Read one entry and borrow its custom index region from a single checked
     /// slot access.
     ///
@@ -2373,6 +2455,7 @@ pub(crate) fn inspect_index_file(
 /// Opens the file read-only (safe on Windows), then immediately drops the mmap
 /// and file handle. Only the header and the tail slot are validated; a full walk
 /// is reserved for open/inspect.
+#[cfg(test)]
 pub fn last_entry_timestamp(path: &Path) -> Result<Option<i64>> {
     last_entry_timestamp_for_mode(path, false)
 }

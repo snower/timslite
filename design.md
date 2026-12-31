@@ -60,6 +60,8 @@
 
 **DataSet 热路径去重**：在不改变发布和映射生命周期的前提下，复用稀疏写入已检查的索引顺序、点读的已验证槽位和热尾段句柄；惰性扫描在索引侧跳过 filler。见[实施与验证](docs/plan/dataset-hotpath-dedup.md)。
 
+**DataSet 热路径第二轮**：独占写入下，稀疏正序发布直接以提交水位检查顺序；稀疏补点在候选段内即可确认插入时也跳过目录扫描。按 filler 密度和压缩块共享方式分别验证读路径改动。见[设计边界与对照](docs/plan/dataset-hotpath-followup.md)。
+
 **DataSet 扫描与写入复用**: [专项设计](docs/superpowers/specs/2026-12-11-dataset-scan-and-write-reuse-design.md)说明扫描局部缓冲、索引段定位、尾部修改及 journal 编码的复用边界。
 
 **DataSet 索引读写复用**: [专项设计](docs/superpowers/specs/2026-12-11-dataset-index-work-reuse-design.md)说明计数、稀疏插入、全段最大值检查及覆盖回退的优化边界。

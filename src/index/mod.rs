@@ -41,6 +41,7 @@ pub(crate) mod test_hooks {
         static SLOT_BUFFER_ENCODINGS: Cell<usize> = const { Cell::new(0) };
         static INTERMEDIATE_INDEX_COLLECTIONS: Cell<usize> = const { Cell::new(0) };
         static LATEST_MAX_SCANS: Cell<usize> = const { Cell::new(0) };
+        static LATEST_MAX_SNAPSHOTS: Cell<usize> = const { Cell::new(0) };
         static INDEX_SEGMENT_ACCESSES: Cell<usize> = const { Cell::new(0) };
         static INDEX_SEGMENT_READS: Cell<usize> = const { Cell::new(0) };
     }
@@ -105,16 +106,28 @@ pub(crate) mod test_hooks {
         SLOT_BUFFER_ENCODINGS.set(SLOT_BUFFER_ENCODINGS.get() + 1);
     }
 
-    pub(super) fn reset_latest_max_scans() {
+    pub(crate) fn reset_latest_max_scans() {
         LATEST_MAX_SCANS.set(0);
     }
 
-    pub(super) fn latest_max_scans() -> usize {
+    pub(crate) fn latest_max_scans() -> usize {
         LATEST_MAX_SCANS.get()
     }
 
     pub(super) fn record_latest_max_scan() {
         LATEST_MAX_SCANS.set(LATEST_MAX_SCANS.get() + 1);
+    }
+
+    pub(crate) fn reset_latest_max_snapshots() {
+        LATEST_MAX_SNAPSHOTS.set(0);
+    }
+
+    pub(crate) fn latest_max_snapshots() -> usize {
+        LATEST_MAX_SNAPSHOTS.get()
+    }
+
+    pub(super) fn record_latest_max_snapshot() {
+        LATEST_MAX_SNAPSHOTS.set(LATEST_MAX_SNAPSHOTS.get() + 1);
     }
 
     struct ColdOpenPause {
@@ -1307,6 +1320,7 @@ where
             continue;
         };
 
+        let mut fast_filler_start = None;
         for entry_index in start_index..seg.wrote_count {
             if filter.is_some() {
                 let (entry, index_data) = seg.read_entry_and_index_data_at(entry_index)?;
@@ -1317,7 +1331,8 @@ where
                     return Ok(None);
                 }
                 if entry.is_filler() {
-                    continue;
+                    fast_filler_start = Some(entry_index + 1);
+                    break;
                 }
                 if let Some(filter) = filter {
                     if !filter.matches(entry.timestamp, index_data) {
@@ -1344,7 +1359,8 @@ where
                 return Ok(None);
             }
             if visible_only && entry.is_filler() {
-                continue;
+                fast_filler_start = Some(entry_index + 1);
+                break;
             }
             let timestamp = entry.timestamp;
             return Ok(Some(IndexCursorMatch {
@@ -1357,6 +1373,60 @@ where
                 },
                 entry,
             }));
+        }
+        if let Some(fast_start) = fast_filler_start {
+            for entry_index in fast_start..seg.wrote_count {
+                if filter.is_some() {
+                    let (entry, index_data) =
+                        seg.read_cursor_entry_and_index_data_at(entry_index)?;
+                    if entry.timestamp < bound {
+                        continue;
+                    }
+                    if entry.timestamp > end_ts {
+                        return Ok(None);
+                    }
+                    if entry.is_filler() {
+                        continue;
+                    }
+                    if let Some(filter) = filter {
+                        if !filter.matches(entry.timestamp, index_data) {
+                            continue;
+                        }
+                    }
+                    let timestamp = entry.timestamp;
+                    return Ok(Some(IndexCursorMatch {
+                        position: IndexEntryPosition {
+                            segment_start_timestamp,
+                            entry_index,
+                            timestamp,
+                            segment: reader.clone(),
+                            held_only: false,
+                        },
+                        entry,
+                    }));
+                }
+                let entry = seg.read_cursor_entry_at_index(entry_index)?;
+                if entry.timestamp < bound {
+                    continue;
+                }
+                if entry.timestamp > end_ts {
+                    return Ok(None);
+                }
+                if visible_only && entry.is_filler() {
+                    continue;
+                }
+                let timestamp = entry.timestamp;
+                return Ok(Some(IndexCursorMatch {
+                    position: IndexEntryPosition {
+                        segment_start_timestamp,
+                        entry_index,
+                        timestamp,
+                        segment: reader.clone(),
+                        held_only: false,
+                    },
+                    entry,
+                }));
+            }
         }
 
         drop(seg);
@@ -1661,6 +1731,7 @@ where
             continue;
         }
 
+        let mut fast_filler_before = None;
         for entry_index in (lower_bound..=last_index).rev() {
             if filter.is_some() {
                 let (entry, index_data) = seg.read_entry_and_index_data_at(entry_index)?;
@@ -1671,7 +1742,8 @@ where
                     return Ok(None);
                 }
                 if entry.is_filler() {
-                    continue;
+                    fast_filler_before = Some(entry_index);
+                    break;
                 }
                 if let Some(filter) = filter {
                     if !filter.matches(entry.timestamp, index_data) {
@@ -1698,7 +1770,8 @@ where
                 return Ok(None);
             }
             if visible_only && entry.is_filler() {
-                continue;
+                fast_filler_before = Some(entry_index);
+                break;
             }
             let timestamp = entry.timestamp;
             return Ok(Some(IndexCursorMatch {
@@ -1711,6 +1784,60 @@ where
                 },
                 entry,
             }));
+        }
+        if let Some(fast_before) = fast_filler_before {
+            for entry_index in (lower_bound..fast_before).rev() {
+                if filter.is_some() {
+                    let (entry, index_data) =
+                        seg.read_cursor_entry_and_index_data_at(entry_index)?;
+                    if entry.timestamp > bound_end {
+                        continue;
+                    }
+                    if entry.timestamp < start_ts {
+                        return Ok(None);
+                    }
+                    if entry.is_filler() {
+                        continue;
+                    }
+                    if let Some(filter) = filter {
+                        if !filter.matches(entry.timestamp, index_data) {
+                            continue;
+                        }
+                    }
+                    let timestamp = entry.timestamp;
+                    return Ok(Some(IndexCursorMatch {
+                        position: IndexEntryPosition {
+                            segment_start_timestamp,
+                            entry_index,
+                            timestamp,
+                            segment: reader.clone(),
+                            held_only: false,
+                        },
+                        entry,
+                    }));
+                }
+                let entry = seg.read_cursor_entry_at_index(entry_index)?;
+                if entry.timestamp > bound_end {
+                    continue;
+                }
+                if entry.timestamp < start_ts {
+                    return Ok(None);
+                }
+                if visible_only && entry.is_filler() {
+                    continue;
+                }
+                let timestamp = entry.timestamp;
+                return Ok(Some(IndexCursorMatch {
+                    position: IndexEntryPosition {
+                        segment_start_timestamp,
+                        entry_index,
+                        timestamp,
+                        segment: reader.clone(),
+                        held_only: false,
+                    },
+                    entry,
+                }));
+            }
         }
 
         drop(seg);
@@ -2438,6 +2565,7 @@ impl TimeIndex {
         handles.into_iter()
     }
 
+    #[cfg(test)]
     pub(crate) fn closed_index_segment_metas(&self) -> impl Iterator<Item = IndexSegmentMeta> {
         let metas: Vec<IndexSegmentMeta> = {
             let state = self
@@ -2609,14 +2737,54 @@ impl TimeIndex {
         }
     }
 
-    fn latest_materialized_timestamp(&self) -> Option<i64> {
+    pub(crate) fn latest_materialized_timestamp(&self) -> Option<i64> {
         #[cfg(test)]
         test_hooks::record_latest_max_scan();
-        self.directory_entries_snapshot()
-            .iter()
-            .filter_map(|(_, entry)| Self::segment_timestamp_range(entry))
-            .map(|(_, max)| max)
-            .max()
+        enum SoleSegment {
+            Empty,
+            Closed(Option<i64>),
+            Open(IndexSegmentHandle),
+            Multiple,
+        }
+        let sole = {
+            let state = self
+                .index_segments
+                .inner
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut entries = state.segments.values();
+            match (entries.next(), entries.next()) {
+                (None, _) => SoleSegment::Empty,
+                (Some(IndexSegmentEntryState::Closed(meta)), None) => {
+                    SoleSegment::Closed(if meta.wrote_count == 0 {
+                        None
+                    } else {
+                        meta.first_timestamp.and(meta.last_timestamp)
+                    })
+                }
+                (Some(IndexSegmentEntryState::Open(handle)), None) => {
+                    SoleSegment::Open(Arc::clone(handle))
+                }
+                _ => SoleSegment::Multiple,
+            }
+        };
+        match sole {
+            SoleSegment::Empty => None,
+            SoleSegment::Closed(last) => last,
+            SoleSegment::Open(handle) => {
+                let entry = IndexSegmentEntryState::Open(handle);
+                Self::segment_timestamp_range(&entry).map(|(_, max)| max)
+            }
+            SoleSegment::Multiple => {
+                #[cfg(test)]
+                test_hooks::record_latest_max_snapshot();
+                self.directory_entries_snapshot()
+                    .iter()
+                    .filter_map(|(_, entry)| Self::segment_timestamp_range(entry))
+                    .map(|(_, max)| max)
+                    .max()
+            }
+        }
     }
 
     fn try_open_index_segment(&self, start_timestamp: i64) -> Result<Option<IndexSegmentHandle>> {
@@ -3411,18 +3579,26 @@ impl TimeIndex {
 
         let entry = IndexEntry::new(timestamp, new_block_offset, new_in_block_offset);
         let candidate = self.segment_start_candidate_for_ts(timestamp);
+        let mut proven_historical = false;
         if let Some(start) = candidate {
             let handle = self.open_index_segment(start)?;
             let mut seg = write_index_segment(&handle)?;
             if let Some(old_entry) = seg.overwrite_sparse_entry_if_present(&entry, index_data)? {
                 return Ok(Some(old_entry));
             }
+            // The opened candidate is the only segment that may hold `timestamp`.
+            // A strictly larger actual tail therefore proves the insertion is
+            // historical without scanning the whole directory.
+            proven_historical = seg
+                .last_timestamp_cached()
+                .is_some_and(|tail| tail > timestamp);
         }
 
-        let forward = self.index_segments.is_empty()
-            || self
-                .latest_materialized_timestamp()
-                .is_none_or(|latest| timestamp > latest);
+        let forward = !proven_historical
+            && (self.index_segments.is_empty()
+                || self
+                    .latest_materialized_timestamp()
+                    .is_none_or(|latest| timestamp > latest));
         if forward {
             self.append_noncontinuous_entry_to_disk_forward_checked(
                 &entry,
@@ -3850,7 +4026,7 @@ impl TimeIndex {
         if let Some(latest_key) = self.index_segments.last_key() {
             let forward_limit = self.forward_append_limit();
             let handle = self.open_index_segment(latest_key)?;
-            let (has_room, preflight_base) = {
+            let (has_room, preflight_base, published_latest) = {
                 let latest = read_index_segment(&handle)?;
                 let has_room = latest.wrote_count < forward_limit;
                 let preflight_base = if has_room {
@@ -3858,7 +4034,16 @@ impl TimeIndex {
                 } else {
                     creation_base_block_offset
                 };
-                (has_room, preflight_base)
+                let published_latest = if latest.wrote_count == 0 {
+                    None
+                } else {
+                    Some(latest.last_timestamp_cached().ok_or_else(|| {
+                        TmslError::MmapError(
+                            "index segment closed while checking latest timestamp".into(),
+                        )
+                    })?)
+                };
+                (has_room, preflight_base, published_latest)
             };
             Self::preflight_against_base_parts(
                 entry,
@@ -3866,6 +4051,9 @@ impl TimeIndex {
                 entry_stride,
                 index_data_size,
             )?;
+            if let Some(latest) = published_latest {
+                self.ensure_noncontinuous_append_forward(entry, latest)?;
+            }
             if has_room {
                 let mut latest = write_index_segment(&handle)?;
                 match Self::append_with_expansion(&mut latest, entry, index_data) {
@@ -4616,6 +4804,44 @@ impl IndexForwardWriter {
         index_data: Option<&[u8]>,
         archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
     ) -> Result<()> {
+        self.publish_prevalidated_impl(
+            previous_committed,
+            entry,
+            index_data,
+            archived_range_sink,
+            true,
+        )
+    }
+
+    /// Publish one prevalidated entry from the serialized Dataset forward
+    /// pipeline. Its caller holds the index writer lock and supplies the
+    /// captured committed watermark; the shared implementation validates
+    /// ordering against it before sparse mode skips the whole-directory
+    /// maximum scan. Continuous mode is unchanged.
+    pub(crate) fn publish_dataset_forward(
+        &mut self,
+        previous_committed: Option<i64>,
+        entry: IndexEntry,
+        index_data: Option<&[u8]>,
+        archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
+    ) -> Result<()> {
+        self.publish_prevalidated_impl(
+            previous_committed,
+            entry,
+            index_data,
+            archived_range_sink,
+            false,
+        )
+    }
+
+    fn publish_prevalidated_impl(
+        &mut self,
+        previous_committed: Option<i64>,
+        entry: IndexEntry,
+        index_data: Option<&[u8]>,
+        archived_range_sink: Option<&mut dyn ArchivedIndexTimestampRangeSink>,
+        check_sparse_latest: bool,
+    ) -> Result<()> {
         let index = &mut self.index;
         index.index_segments.ensure_not_retired()?;
 
@@ -4662,12 +4888,14 @@ impl IndexForwardWriter {
                 archived_range_sink,
             )
         } else {
-            if let Some(latest) = index.latest_materialized_timestamp() {
-                if entry.timestamp <= latest {
-                    return Err(TmslError::InvalidData(format!(
-                        "non-continuous index append timestamp {} must be greater than latest {}",
-                        entry.timestamp, latest
-                    )));
+            if check_sparse_latest {
+                if let Some(latest) = index.latest_materialized_timestamp() {
+                    if entry.timestamp <= latest {
+                        return Err(TmslError::InvalidData(format!(
+                            "non-continuous index append timestamp {} must be greater than latest {}",
+                            entry.timestamp, latest
+                        )));
+                    }
                 }
             }
             let normalized =
@@ -6821,9 +7049,8 @@ mod tests {
         idx.idle_close_all().unwrap();
 
         // Closed metadata understates the real last timestamp (120 vs 150). The
-        // single global maximum must be taken after the candidate reopens and
-        // exposes its actual range, so 140 stays an in-segment insert instead of
-        // being appended behind 150.
+        // reopened candidate must expose its actual tail so 140 stays an
+        // in-segment insert instead of being appended behind 150.
         let meta = match idx.index_segments.remove(&100).unwrap() {
             IndexSegmentEntryState::Closed(meta) => meta,
             _ => panic!("expected closed segment"),
@@ -6849,10 +7076,58 @@ mod tests {
         assert_eq!(idx.upsert_sparse_entry(140, 1_400, 0, None).unwrap(), None);
         assert_eq!(
             super::test_hooks::latest_max_scans(),
-            1,
-            "reopened candidate actual range must feed the single global maximum scan"
+            0,
+            "reopened candidate actual tail 150 proves 140 is historical"
         );
         assert_eq!(visible_timestamps(&mut idx, 100, 150), vec![100, 140, 150]);
+    }
+
+    #[test]
+    fn test_sparse_upsert_multisegment_interior_insert_skips_global_max_scan() {
+        let sub = fresh_subdir("sparse_upsert_multisegment_interior");
+        let size = segment_capacity_size(2);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [100, 150, 200, 250] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+        assert_eq!(idx.total_len(), 2);
+
+        super::test_hooks::reset_latest_max_scans();
+        super::test_hooks::reset_latest_max_snapshots();
+        assert_eq!(idx.upsert_sparse_entry(140, 1_400, 0, None).unwrap(), None);
+        assert_eq!(
+            super::test_hooks::latest_max_scans(),
+            0,
+            "candidate tail 150 > 140 proves historical insertion without a global scan"
+        );
+        assert_eq!(super::test_hooks::latest_max_snapshots(), 0);
+        assert_eq!(
+            visible_timestamps(&mut idx, 100, 250),
+            vec![100, 140, 150, 200, 250]
+        );
+    }
+
+    #[test]
+    fn test_sparse_upsert_candidate_tail_smaller_falls_back_to_global_max_scan() {
+        let sub = fresh_subdir("sparse_upsert_candidate_tail_fallback");
+        let size = segment_capacity_size(2);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [100, 150, 200, 250] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+        assert_eq!(idx.total_len(), 2);
+
+        super::test_hooks::reset_latest_max_scans();
+        assert_eq!(idx.upsert_sparse_entry(180, 1_800, 0, None).unwrap(), None);
+        assert_eq!(
+            super::test_hooks::latest_max_scans(),
+            1,
+            "candidate tail 150 < 180 cannot prove historical insertion; later segment requires global max"
+        );
+        assert_eq!(
+            visible_timestamps(&mut idx, 100, 250),
+            vec![100, 150, 180, 200, 250]
+        );
     }
 
     #[test]
@@ -11990,5 +12265,311 @@ mod tests {
             )
             .unwrap()
             .is_none());
+    }
+
+    // ─── Filler-fast lazy cursor decoding ────────────────────────────────
+
+    fn filler_dense_sparse_index(name: &str) -> TimeIndex {
+        let sub = fresh_subdir(name);
+        let size = index_data_segment_capacity_size(16, 1);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
+        for timestamp in 100..=110 {
+            add_u8_index_data_entry(
+                &mut idx,
+                timestamp,
+                if timestamp == 100 || timestamp == 110 {
+                    1
+                } else {
+                    0
+                },
+            );
+        }
+        for timestamp in 101..=109 {
+            idx.find_and_delete_entry(timestamp).unwrap();
+        }
+        assert_eq!(segment_wrote_count(&idx, 100), 11);
+        idx
+    }
+
+    fn collect_reverse_single_step(
+        reader: &IndexReader,
+        start: i64,
+        end: i64,
+        spec: IndexCursorSpec<'_>,
+    ) -> Vec<(i64, bool, IndexEntryPosition, u64)> {
+        let mut output = Vec::new();
+        let mut cursor = None;
+        let mut scan_end = end;
+        while scan_end >= start {
+            let Some(found) = reader
+                .next_entry_at_or_before(start, scan_end, cursor.as_ref(), spec)
+                .unwrap()
+            else {
+                break;
+            };
+            let timestamp = found.entry.timestamp;
+            output.push((
+                timestamp,
+                found.entry.is_filler(),
+                found.position.clone(),
+                found.entry.block_offset,
+            ));
+            cursor = Some(found.position);
+            match timestamp.checked_sub(1) {
+                Some(previous) if previous >= start => scan_end = previous,
+                _ => break,
+            }
+        }
+        output
+    }
+
+    fn corrupt_filler_slot_bytes(
+        idx: &mut TimeIndex,
+        segment_start: i64,
+        entry_index: usize,
+        mutate: impl FnOnce(&mut [u8]),
+    ) {
+        match idx.index_segments.get(&segment_start).unwrap() {
+            IndexSegmentEntryState::Open(seg) => {
+                let mut seg = seg.write().unwrap();
+                let stride = seg.entry_stride;
+                let pos = seg.header_size as usize + entry_index * stride;
+                let mmap = seg.mmap.as_mut().expect("index segment must be open");
+                mutate(&mut mmap[pos..pos + stride]);
+            }
+            IndexSegmentEntryState::Closed(_) => panic!("index segment must be open"),
+        }
+    }
+
+    #[test]
+    fn lazy_cursor_filler_fast_path_skips_full_decodes_forward_and_reverse() {
+        let idx = filler_dense_sparse_index("lazy_cursor_filler_decode_counts");
+        let reader = idx.reader();
+        let filter = compiled_u8_eq(1);
+        let specs = [
+            IndexCursorSpec::visible(),
+            IndexCursorSpec::filtered(&filter),
+        ];
+        for spec in specs {
+            super::segment::reset_index_slot_decodes();
+            let forward = collect_forward_single_step(&reader, 100, 110, spec);
+            assert_eq!(
+                forward
+                    .iter()
+                    .map(|(timestamp, _, _, _)| *timestamp)
+                    .collect::<Vec<_>>(),
+                vec![100, 110]
+            );
+            assert_eq!(
+                super::segment::index_slot_decodes(),
+                3,
+                "forward should decode only the first filler per seek"
+            );
+
+            super::segment::reset_index_slot_decodes();
+            let reverse = collect_reverse_single_step(&reader, 100, 110, spec);
+            assert_eq!(
+                reverse
+                    .iter()
+                    .map(|(timestamp, _, _, _)| *timestamp)
+                    .collect::<Vec<_>>(),
+                vec![110, 100]
+            );
+            assert_eq!(
+                super::segment::index_slot_decodes(),
+                3,
+                "reverse should decode only the first filler per seek"
+            );
+        }
+    }
+
+    #[test]
+    fn lazy_cursor_filler_fast_path_preserves_bounds_without_decode() {
+        let idx = filler_dense_sparse_index("lazy_cursor_filler_bounds");
+        let reader = idx.reader();
+        let filter = compiled_u8_eq(1);
+        let specs = [
+            IndexCursorSpec::visible(),
+            IndexCursorSpec::filtered(&filter),
+        ];
+        for spec in specs {
+            for (start, end) in [(102, 105), (101, 101)] {
+                super::segment::reset_index_slot_decodes();
+                assert!(collect_forward_single_step(&reader, start, end, spec).is_empty());
+                assert_eq!(
+                    super::segment::index_slot_decodes(),
+                    1,
+                    "forward filler-only range {start}..={end} should decode only the first filler"
+                );
+
+                super::segment::reset_index_slot_decodes();
+                assert!(collect_reverse_single_step(&reader, start, end, spec).is_empty());
+                assert_eq!(
+                    super::segment::index_slot_decodes(),
+                    1,
+                    "reverse filler-only range {start}..={end} should decode only the first filler"
+                );
+            }
+        }
+    }
+
+    fn filler_surrounded_target_index(name: &str) -> TimeIndex {
+        let sub = fresh_subdir(name);
+        let size = index_data_segment_capacity_size(8, 1);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
+        for timestamp in 100..=103 {
+            add_u8_index_data_entry(&mut idx, timestamp, 0);
+        }
+        for timestamp in 101..=103 {
+            idx.find_and_delete_entry(timestamp).unwrap();
+        }
+        idx
+    }
+
+    #[test]
+    fn lazy_cursor_filler_fast_path_falls_back_for_corrupt_padding() {
+        let mut idx = filler_surrounded_target_index("lazy_cursor_filler_corrupt_padding");
+        corrupt_slot(&mut idx, 100, 2);
+        let reader = idx.reader();
+        let filter = compiled_u8_eq(9);
+        let specs = [
+            IndexCursorSpec::visible(),
+            IndexCursorSpec::filtered(&filter),
+        ];
+        for spec in specs {
+            super::segment::reset_index_slot_decodes();
+            let err = match reader.next_entry_at_or_after(101, 103, None, spec) {
+                Err(err) => err,
+                Ok(_) => panic!("corrupt filler padding must fail forward"),
+            };
+            assert!(format!("{err}").contains("padding"), "err: {err}");
+            assert_eq!(super::segment::index_slot_decodes(), 2);
+
+            super::segment::reset_index_slot_decodes();
+            let err = match reader.next_entry_at_or_before(101, 103, None, spec) {
+                Err(err) => err,
+                Ok(_) => panic!("corrupt filler padding must fail reverse"),
+            };
+            assert!(format!("{err}").contains("padding"), "err: {err}");
+            assert_eq!(super::segment::index_slot_decodes(), 2);
+        }
+    }
+
+    #[test]
+    fn lazy_cursor_filler_fast_path_falls_back_for_corrupt_sentinels() {
+        for (label, units_zero, expected) in [
+            ("delta_unpaired", true, "unpaired filler delta"),
+            ("units_unpaired", false, "unpaired filler in-block offset"),
+        ] {
+            let mut idx =
+                filler_surrounded_target_index(&format!("lazy_cursor_filler_sentinel_{label}"));
+            corrupt_filler_slot_bytes(&mut idx, 100, 2, |slot| {
+                if units_zero {
+                    slot[14..16].copy_from_slice(&0u16.to_le_bytes());
+                } else {
+                    slot[8..14].fill(0);
+                }
+            });
+            let reader = idx.reader();
+            let filter = compiled_u8_eq(9);
+            let specs = [
+                IndexCursorSpec::visible(),
+                IndexCursorSpec::filtered(&filter),
+            ];
+            for spec in specs {
+                super::segment::reset_index_slot_decodes();
+                let err = match reader.next_entry_at_or_after(101, 103, None, spec) {
+                    Err(err) => err,
+                    Ok(_) => panic!("corrupt filler sentinel must fail forward"),
+                };
+                assert!(format!("{err}").contains(expected), "err: {err}");
+                assert_eq!(
+                    super::segment::index_slot_decodes(),
+                    2,
+                    "malformed filler must fall back to the decoder forward {label}"
+                );
+
+                super::segment::reset_index_slot_decodes();
+                let err = match reader.next_entry_at_or_before(101, 103, None, spec) {
+                    Err(err) => err,
+                    Ok(_) => panic!("corrupt filler sentinel must fail reverse"),
+                };
+                assert!(format!("{err}").contains(expected), "err: {err}");
+                assert_eq!(
+                    super::segment::index_slot_decodes(),
+                    2,
+                    "malformed filler must fall back to the decoder reverse {label}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_cursor_filler_fast_path_accepts_nonzero_custom_bytes() {
+        let mut idx = filler_surrounded_target_index("lazy_cursor_filler_custom_bytes");
+        corrupt_filler_slot_bytes(&mut idx, 100, 2, |slot| slot[16] = 1);
+        let reader = idx.reader();
+        let filter = compiled_u8_eq(1);
+        let specs = [
+            IndexCursorSpec::visible(),
+            IndexCursorSpec::filtered(&filter),
+        ];
+        for spec in specs {
+            super::segment::reset_index_slot_decodes();
+            assert!(collect_forward_single_step(&reader, 101, 103, spec).is_empty());
+            assert_eq!(super::segment::index_slot_decodes(), 1);
+
+            super::segment::reset_index_slot_decodes();
+            assert!(collect_reverse_single_step(&reader, 101, 103, spec).is_empty());
+            assert_eq!(super::segment::index_slot_decodes(), 1);
+        }
+    }
+
+    #[test]
+    fn lazy_cursor_filler_fast_path_preserves_closed_mapping_error() {
+        for reverse in [false, true] {
+            let name = format!("lazy_cursor_filler_closed_mapping_{reverse}");
+            let sub = fresh_subdir(&name);
+            let size = index_data_segment_capacity_size(16, 1);
+            let mut idx = TimeIndex::new(&sub, size, size, false, 1).unwrap();
+            for timestamp in 100..=110 {
+                add_u8_index_data_entry(&mut idx, timestamp, 0);
+            }
+            for timestamp in 101..=109 {
+                idx.find_and_delete_entry(timestamp).unwrap();
+            }
+            let reader = idx.reader();
+
+            super::test_hooks::arm_pin_after_open_pause(100);
+            let result = std::thread::scope(|scope| {
+                let call = scope.spawn(|| {
+                    if reverse {
+                        reader.next_entry_at_or_before(100, 110, None, IndexCursorSpec::visible())
+                    } else {
+                        reader.next_entry_at_or_after(100, 110, None, IndexCursorSpec::visible())
+                    }
+                });
+                super::test_hooks::wait_pin_after_open_pause_reached();
+                let close_result = idx.idle_close_all();
+                let open_after_close = idx.open_len();
+                super::test_hooks::release_pin_after_open_pause();
+                let cursor_result = call.join().unwrap();
+                close_result.unwrap();
+                assert_eq!(open_after_close, 0);
+                cursor_result
+            });
+            super::test_hooks::clear_pin_after_open_pause();
+
+            let err = match result {
+                Err(err) => err,
+                Ok(_) => panic!("closed mapping must fail without reopening"),
+            };
+            assert!(
+                matches!(err, TmslError::MmapError(ref msg) if msg == "index segment closed"),
+                "err: {err}"
+            );
+            assert_eq!(idx.open_len(), 0);
+            assert_eq!(idx.closed_len(), 1);
+        }
     }
 }

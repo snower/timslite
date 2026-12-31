@@ -7,6 +7,33 @@ use std::time::{Duration, Instant};
 use crate::error::{Result, TmslError};
 use crate::util::{read_i64_le, read_u32_le};
 
+const STATS_STRIPE_COUNT: usize = 16;
+
+/// One cacheline-padded hit/miss counter slot owned by a subset of threads.
+/// Separate stripes avoid false sharing on the hot `get` path while `stats()`
+/// still sums exact aggregates across all stripes.
+#[repr(align(128))]
+struct StatsStripe {
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl StatsStripe {
+    fn new() -> Self {
+        Self {
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+}
+
+static NEXT_STATS_STRIPE: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static STATS_STRIPE_INDEX: usize =
+        NEXT_STATS_STRIPE.fetch_add(1, Ordering::Relaxed) % STATS_STRIPE_COUNT;
+}
+
 #[cfg(test)]
 pub(crate) mod test_hooks {
     use super::{AtomicUsize, Ordering};
@@ -94,8 +121,7 @@ pub struct BlockCache {
     max_memory: usize,
     used_memory: AtomicUsize,
     entries: RwLock<HashMap<CacheKey, CacheEntry>>,
-    cache_hit_count: AtomicU64,
-    cache_miss_count: AtomicU64,
+    stats_stripes: [StatsStripe; STATS_STRIPE_COUNT],
     /// Monotonic reference point for access ticks.
     clock_epoch: Instant,
     /// Global sequence used to order accesses that share a tick.
@@ -108,11 +134,16 @@ impl BlockCache {
             max_memory,
             used_memory: AtomicUsize::new(0),
             entries: RwLock::new(HashMap::new()),
-            cache_hit_count: AtomicU64::new(0),
-            cache_miss_count: AtomicU64::new(0),
+            stats_stripes: std::array::from_fn(|_| StatsStripe::new()),
             clock_epoch: Instant::now(),
             access_seq: AtomicU64::new(1),
         }
+    }
+
+    #[inline]
+    fn stats_stripe(&self) -> &StatsStripe {
+        let index = STATS_STRIPE_INDEX.with(|index| *index);
+        &self.stats_stripes[index]
     }
     pub fn is_enabled(&self) -> bool {
         self.max_memory > 0
@@ -143,11 +174,11 @@ impl BlockCache {
                 entry
                     .last_access_seq
                     .fetch_max(self.next_access_seq(), Ordering::Relaxed);
-                self.cache_hit_count.fetch_add(1, Ordering::Relaxed);
+                self.stats_stripe().hits.fetch_add(1, Ordering::Relaxed);
                 Some(Arc::clone(&entry.data))
             }
             None => {
-                self.cache_miss_count.fetch_add(1, Ordering::Relaxed);
+                self.stats_stripe().misses.fetch_add(1, Ordering::Relaxed);
                 None
             }
         }
@@ -305,11 +336,17 @@ impl BlockCache {
 
     pub fn stats(&self) -> CacheStats {
         let guard = self.entries.read().unwrap();
+        let mut hit_count = 0u64;
+        let mut miss_count = 0u64;
+        for stripe in &self.stats_stripes {
+            hit_count = hit_count.wrapping_add(stripe.hits.load(Ordering::Relaxed));
+            miss_count = miss_count.wrapping_add(stripe.misses.load(Ordering::Relaxed));
+        }
         CacheStats {
             entry_count: guard.len(),
             used_memory: self.used_memory.load(Ordering::Relaxed),
-            hit_count: self.cache_hit_count.load(Ordering::Relaxed),
-            miss_count: self.cache_miss_count.load(Ordering::Relaxed),
+            hit_count,
+            miss_count,
         }
     }
 }
@@ -653,6 +690,61 @@ mod tests {
         assert_eq!(stats.miss_count, 0);
         assert_eq!(stats.entry_count, 1);
         assert_eq!(stats.used_memory, entry_footprint(100));
+    }
+
+    #[test]
+    fn test_concurrent_mixed_stats_are_exact_across_stripes() {
+        let c = Arc::new(BlockCache::new(1024));
+        let hit_key = CacheKey::new(1, 0, 0);
+        c.put(hit_key.clone(), vec![5u8; 100]);
+
+        // More threads than stripes, so some threads share a stripe.
+        let workers: Vec<_> = (0..24)
+            .map(|i| {
+                let c = Arc::clone(&c);
+                let hit_key = hit_key.clone();
+                thread::spawn(move || {
+                    for n in 0..50 {
+                        assert!(c.get(&hit_key).is_some());
+                        let miss_key = CacheKey::new(2, i as u64, n);
+                        assert!(c.get(&miss_key).is_none());
+                    }
+                    for _ in 0..25 {
+                        let miss_key = CacheKey::new(3, i as u64, 0);
+                        assert!(c.get(&miss_key).is_none());
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+
+        let stats = c.stats();
+        assert_eq!(stats.hit_count, 24 * 50);
+        assert_eq!(stats.miss_count, 24 * 75);
+        assert_eq!(stats.entry_count, 1);
+
+        // clear() drops entries and memory but preserves aggregate counters.
+        c.clear();
+        let stats = c.stats();
+        assert_eq!(stats.entry_count, 0);
+        assert_eq!(stats.used_memory, 0);
+        assert_eq!(stats.hit_count, 24 * 50);
+        assert_eq!(stats.miss_count, 24 * 75);
+    }
+
+    #[test]
+    fn test_stats_aggregate_wraps_across_stripes() {
+        let c = BlockCache::new(1024);
+        c.stats_stripes[0].hits.store(u64::MAX, Ordering::Relaxed);
+        c.stats_stripes[1].hits.store(2, Ordering::Relaxed);
+        c.stats_stripes[0].misses.store(u64::MAX, Ordering::Relaxed);
+        c.stats_stripes[2].misses.store(3, Ordering::Relaxed);
+
+        let stats = c.stats();
+        assert_eq!(stats.hit_count, 1);
+        assert_eq!(stats.miss_count, 2);
     }
 
     #[test]

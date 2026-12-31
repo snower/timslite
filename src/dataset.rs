@@ -19,7 +19,7 @@ use crate::dataset_state::{DatasetStateFile, DatasetStateSnapshot};
 use crate::dictionary::{validate_dictionary_name, DatasetDictionary};
 use crate::error::{Result, TmslError};
 use crate::header::{TIMESTAMP_MAX_SENTINEL, TIMESTAMP_MIN_SENTINEL};
-use crate::index::segment::{last_entry_timestamp, IndexEntry, BLOCK_OFFSET_FILLER};
+use crate::index::segment::{IndexEntry, BLOCK_OFFSET_FILLER};
 use crate::index::{
     ArchivedIndexTimestampRangeSink, IndexCursorEntry, IndexCursorSpec, IndexEntryPosition,
     IndexEntryReadGuard, IndexForwardWriter, IndexReader, PreparedIndexDataUpdate, TimeIndex,
@@ -1146,7 +1146,7 @@ impl DataSet {
             data,
             index_data,
             |writer, previous, prepared| {
-                writer.publish_prevalidated(
+                writer.publish_dataset_forward(
                     previous,
                     prepared.entry,
                     index_data,
@@ -4018,25 +4018,12 @@ impl DataSetInner {
         Ok(())
     }
 
-    /// Recover the highest written timestamp from the newest materialized index
-    /// position. Deleted/filler entries still define the written timestamp.
+    /// Recover the highest written timestamp from the index bounds already
+    /// validated by `TimeIndex::load_existing*` (strict per-segment inspection
+    /// plus cross-segment layout validation). Deleted/filler entries still
+    /// define the written timestamp; no tail file is rescanned here.
     fn recover_latest_timestamp(time_index: &TimeIndex) -> Option<i64> {
-        let latest_closed = time_index
-            .closed_index_segment_metas()
-            .filter(|meta| meta.wrote_count > 0)
-            .max_by_key(|meta| meta.start_timestamp)
-            .and_then(|meta| last_entry_timestamp(&meta.path).ok().flatten());
-
-        let latest_open = time_index
-            .open_index_segments()
-            .filter_map(|handle| {
-                let seg = handle.read().expect("index segment lock poisoned");
-                (seg.wrote_count > 0).then(|| (seg.start_timestamp, seg.last_timestamp_cached()))
-            })
-            .max_by_key(|(start_timestamp, _)| *start_timestamp)
-            .and_then(|(_, last_timestamp)| last_timestamp);
-
-        latest_closed.into_iter().chain(latest_open).max()
+        time_index.latest_materialized_timestamp()
     }
 
     /// Get the base directory.
@@ -4637,6 +4624,194 @@ mod tests {
         );
         dataset.delete(11).unwrap();
         assert_eq!(dataset.read(11).unwrap(), None);
+    }
+
+    #[test]
+    fn sparse_open_recovery_uses_validated_index_bounds() {
+        let dir = temp_dir("sparse_recovery_validated_bounds_index");
+        let mut index = TimeIndex::new(&dir, 4096, 4096, false, 0).unwrap();
+        index.add_entry(100, 1_000, 0).unwrap();
+        index.add_entry(500, 5_000, 0).unwrap();
+        index.sync_all().unwrap();
+        index.idle_close_all().unwrap();
+        let path = index
+            .closed_index_segment_metas()
+            .next()
+            .expect("closed segment")
+            .path;
+        assert_eq!(DataSetInner::recover_latest_timestamp(&index), Some(500));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            DataSetInner::recover_latest_timestamp(&index),
+            Some(500),
+            "recovery must use validated metadata bounds instead of rescanning the tail file"
+        );
+    }
+
+    #[test]
+    fn public_sparse_dataset_multisegment_forward_write_and_append_skip_latest_max_scan() {
+        let dir = unique_temp_dir("timslite_sparse_forward_multisegment_");
+        let mut store = unique_store(&dir);
+        let config = crate::config::DataSetConfigBuilder::from_store(store.config())
+            .data_segment_size(64 * 1024 * 1024)
+            .index_segment_size(256)
+            .initial_data_segment_size(64 * 1024)
+            .initial_index_segment_size(256)
+            .compress_level(6)
+            .index_continuous(0)
+            .retention_window(0)
+            .index_reserved_size(0);
+        let dataset = store
+            .create_dataset_with_config("forward", "sparse", Some(config))
+            .unwrap();
+
+        crate::index::test_hooks::reset_latest_max_scans();
+        crate::index::test_hooks::reset_latest_max_snapshots();
+        for timestamp in 100..=108 {
+            dataset.write(timestamp, b"payload").unwrap();
+        }
+        assert!(
+            dataset.lock_inner().unwrap().time_index.total_len() >= 2,
+            "forward writes must rotate into multiple sparse index segments"
+        );
+        dataset.append(109, b"appended").unwrap();
+        dataset.append(110, b"appended").unwrap();
+        assert_eq!(
+            crate::index::test_hooks::latest_max_scans(),
+            0,
+            "serialized Dataset sparse forward write/append must not scan global max"
+        );
+        assert_eq!(crate::index::test_hooks::latest_max_snapshots(), 0);
+        assert!(
+            dataset.lock_inner().unwrap().time_index.total_len() >= 2,
+            "append must stay multi-segment"
+        );
+        assert_eq!(dataset.latest_written_timestamp(), Some(110));
+        assert_eq!(
+            dataset.read_latest().unwrap(),
+            Some((110, b"appended".to_vec()))
+        );
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn public_sparse_dataset_reopen_delete_and_min_preserve_committed_watermark() {
+        let dir = unique_temp_dir("timslite_sparse_recovery_bounds_");
+        let mut store = unique_store(&dir);
+        let dataset = store
+            .create_dataset("recover", "sparse", 64 * 1024 * 1024, 64 * 1024, 6, 0, 0)
+            .unwrap();
+        dataset.write(100, b"hundred").unwrap();
+        dataset.write(200, b"two-hundred").unwrap();
+        dataset.delete(200).unwrap();
+        dataset.flush().unwrap();
+        drop(dataset);
+        store.close().unwrap();
+
+        let mut store = unique_store(&dir);
+        let dataset = store.open_dataset("recover", "sparse").unwrap();
+        assert_eq!(dataset.latest_written_timestamp(), Some(200));
+        assert_eq!(dataset.read_latest().unwrap(), None);
+        assert_eq!(dataset.read(100).unwrap(), Some((100, b"hundred".to_vec())));
+
+        crate::index::test_hooks::reset_latest_max_scans();
+        crate::index::test_hooks::reset_latest_max_snapshots();
+        dataset.write(300, b"three-hundred").unwrap();
+        assert_eq!(crate::index::test_hooks::latest_max_scans(), 0);
+        assert_eq!(crate::index::test_hooks::latest_max_snapshots(), 0);
+        dataset.flush().unwrap();
+        drop(dataset);
+        store.close().unwrap();
+
+        let min_dir = unique_temp_dir("timslite_sparse_min_recovery_");
+        let mut store = unique_store(&min_dir);
+        let dataset = store
+            .create_dataset("minimum", "sparse", 64 * 1024 * 1024, 64 * 1024, 6, 0, 0)
+            .unwrap();
+        dataset.write(i64::MIN, b"minimum").unwrap();
+        dataset.flush().unwrap();
+        drop(dataset);
+        store.close().unwrap();
+
+        let mut store = unique_store(&min_dir);
+        let dataset = store.open_dataset("minimum", "sparse").unwrap();
+        assert_eq!(dataset.latest_written_timestamp(), Some(i64::MIN));
+        assert_eq!(
+            dataset.read_latest().unwrap(),
+            Some((i64::MIN, b"minimum".to_vec()))
+        );
+        dataset.delete(i64::MIN).unwrap();
+        dataset.flush().unwrap();
+        drop(dataset);
+        store.close().unwrap();
+
+        let mut store = unique_store(&min_dir);
+        let dataset = store.open_dataset("minimum", "sparse").unwrap();
+        assert_eq!(dataset.latest_written_timestamp(), Some(i64::MIN));
+        assert_eq!(dataset.read_latest().unwrap(), None);
+        assert!(dataset.append(i64::MIN, b"appended").is_err());
+        dataset.write(i64::MIN + 1, b"next").unwrap();
+        assert_eq!(dataset.latest_written_timestamp(), Some(i64::MIN + 1));
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn retained_sparse_dataset_owner_rejects_timestamp_below_foreign_materialized_max() {
+        for refresh_read in [false, true] {
+            let dir = unique_temp_dir("timslite_sparse_orphan_owner_");
+            let mut store = unique_store(&dir);
+            let dataset = store
+                .create_dataset("owner", "sparse", 64 * 1024 * 1024, 64 * 1024, 6, 0, 0)
+                .unwrap();
+            dataset.write(100, b"hundred").unwrap();
+            dataset.flush().unwrap();
+            drop(dataset);
+            store.close().unwrap();
+
+            let mut store = unique_store(&dir);
+            let retained = store.open_dataset("owner", "sparse").unwrap();
+            // Drop the Store while the retained writable handle stays usable.
+            drop(store);
+            assert_eq!(retained.latest_written_timestamp(), Some(100));
+
+            let mut other_store = unique_store(&dir);
+            let other = other_store.open_dataset("owner", "sparse").unwrap();
+            other.write(200, b"two-hundred").unwrap();
+            other.flush().unwrap();
+            drop(other);
+            other_store.close().unwrap();
+
+            if refresh_read {
+                assert_eq!(
+                    retained.read(200).unwrap(),
+                    Some((200, b"two-hundred".to_vec()))
+                );
+                // The read cold-opens the Closed segment with wrote_count 2
+                // while the retained committed watermark stays at 100.
+                assert_eq!(retained.latest_written_timestamp(), Some(100));
+            } else {
+                assert_eq!(retained.latest_written_timestamp(), Some(100));
+            }
+
+            let err = retained.write(150, b"stale").unwrap_err();
+            assert!(
+                format!("{err}").contains("greater than latest 200"),
+                "refresh_read={refresh_read}, err: {err}"
+            );
+            assert_eq!(retained.read(150).unwrap(), None);
+            drop(retained);
+
+            let mut reopen = unique_store(&dir);
+            let owner = reopen.open_dataset("owner", "sparse").unwrap();
+            assert_eq!(owner.latest_written_timestamp(), Some(200));
+            assert_eq!(owner.read(100).unwrap(), Some((100, b"hundred".to_vec())));
+            assert_eq!(
+                owner.read(200).unwrap(),
+                Some((200, b"two-hundred".to_vec()))
+            );
+            assert_eq!(owner.read(150).unwrap(), None);
+            reopen.close().unwrap();
+        }
     }
 
     #[test]

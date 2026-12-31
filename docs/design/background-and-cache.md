@@ -392,8 +392,7 @@ pub struct BlockCache {
     max_memory: usize,
     used_memory: AtomicUsize,
     entries: RwLock<HashMap<CacheKey, CacheEntry>>,
-    cache_hit_count: AtomicU64,
-    cache_miss_count: AtomicU64,
+stats_stripes: [StatsStripe; 16],
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -427,6 +426,8 @@ pub fn get(&self, key: &CacheKey) -> Option<Arc<Vec<u8>>>;
 `invalidate` 用于纠正写入、删除、乱序覆盖索引等会改变 record 可见位置的路径。即使目标 block 当前不在缓存中也必须允许调用, 返回值仅表示是否实际删除了缓存项。
 
 缓存命中持 map 读锁，以原子访问元数据更新近似访问顺序。tick 基于 cache 内部 monotonic epoch，不使用 wall clock；idle 仍按 Duration 判断。插入和删除在 map 写锁内维护容量计数，插入不扫描全部 entry 求和；单条 footprint 超过容量时不缓存，也不驱逐其他条目。
+
+命中/未命中统计按线程分散到 16 个独立对齐的计数槽（每个缓存约 2 KiB 固定统计开销），查询 `stats()` 时汇总；`clear()` 保留累计计数。这只减少统计写入的竞争，不改变 map 锁、全局访问序号、LRU/idle 规则或可缓存条目的内存预算。
 
 ### 18.4 LRU 淘汰策略
 
