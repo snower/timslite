@@ -5,10 +5,10 @@ use rand::Rng;
 use std::time::Instant;
 use timslite::{Store, StoreConfig};
 
-const WRITE_COUNT: u64 = 400_000;
-const READ_SEQUENTIAL_COUNT: u64 = 300_000;
-const READ_RANDOM_COUNT: u64 = 200_000;
-const QUERY_TOTAL_RECORDS: u64 = 1_000_000;
+const WRITE_COUNT: u64 = 800_000;
+const READ_SEQUENTIAL_COUNT: u64 = 30_000_000;
+const READ_RANDOM_COUNT: u64 = 20_000_000;
+const QUERY_TOTAL_RECORDS: u64 = 50_000_000;
 
 fn main() {
     let log_data = LogData::load();
@@ -42,8 +42,9 @@ fn main() {
     metrics.write_ops = WRITE_COUNT;
 
     let start = Instant::now();
-    for i in 1..=READ_SEQUENTIAL_COUNT {
-        if let Some((_, data)) = dataset.read(i as i64).unwrap() {
+    for i in 0..READ_SEQUENTIAL_COUNT {
+        let ts = ((i % WRITE_COUNT) + 1) as i64;
+        if let Some((_, data)) = dataset.read(ts).unwrap() {
             metrics.read_sequential_bytes += data.len() as u64;
         }
     }

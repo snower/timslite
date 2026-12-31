@@ -8,10 +8,10 @@ use std::thread;
 use std::time::Instant;
 use timslite::{Store, StoreConfig};
 
-const WRITE_COUNT: u64 = 400_000;
-const READ_SEQUENTIAL_COUNT: u64 = 300_000;
-const READ_RANDOM_COUNT: u64 = 200_000;
-const QUERY_TOTAL_RECORDS: u64 = 1_000_000;
+const WRITE_COUNT: u64 = 800_000;
+const READ_SEQUENTIAL_COUNT: u64 = 30_000_000;
+const READ_RANDOM_COUNT: u64 = 20_000_000;
+const QUERY_TOTAL_RECORDS: u64 = 50_000_000;
 const WRITE_THREADS: usize = 4;
 const READ_THREADS: usize = 4;
 
@@ -78,11 +78,12 @@ fn main() {
     for i in 0..READ_THREADS {
         let dataset = dataset.clone();
         let reads_per_thread = READ_SEQUENTIAL_COUNT / READ_THREADS as u64;
-        let start_ts = (i as i64 * reads_per_thread as i64) + 1;
+        let start_index = i as u64 * reads_per_thread;
 
         let jh = thread::spawn(move || {
             let mut bytes_read = 0u64;
-            for ts in start_ts..start_ts + reads_per_thread as i64 {
+            for j in 0..reads_per_thread {
+                let ts = ((start_index + j) % WRITE_COUNT + 1) as i64;
                 if let Some((_, data)) = dataset.read(ts).unwrap() {
                     bytes_read += data.len() as u64;
                 }
