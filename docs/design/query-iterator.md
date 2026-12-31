@@ -15,13 +15,13 @@
 
 ## 二、当前流程
 
-Vec 查询和惰性迭代都不持有 dataset 写者锁，不提供整个范围的快照。游标保留当前索引段句柄和槽位提示，不保存 mmap 借用或跨调用的读锁。选条与投影不在同一个读锁作用域内；过滤在选条时评估一次，之后的数据/长度投影直接使用已选条目，不再复核游标、索引条目或过滤条件。已选条目随后被替换、删除或过滤变化不会触发读取冲突或重试；可能返回旧引用或选条时捕获的索引元数据，与较新的完整原地 payload 配对；旧数据映射不可用返回实际错误，已知 retention 过期仍按未命中处理。查询遵循有效 retention 边界。`query_length` 返回每条可见 record 的长度，不等同于索引条数统计。
+Vec 查询和惰性迭代都不持有 dataset 写者锁，不提供数据快照。批量查询在入口、惰性迭代在创建时按当时的 retention 下界裁剪一次起点；后续批次、推进、跳过和投影不再重算。游标保留当前索引段句柄和槽位提示，不保存 mmap 借用或跨调用的读锁。过滤只在选条时评估，投影直接使用已选条目，可能将选条时捕获的索引元数据与较新的完整原地 payload 配对。并发回收仍可能使段不可访问；访问失败时返回实际错误，不重新判断过期来跳过。`query_length` 返回每条可见 record 的长度，不等同于索引条数统计。
 
 前台查询 API（包括创建惰性迭代器）在确认 handle 可用后刷新一次 `DataSet.last_used_at`；空结果、未命中和执行中报错也计入。查询执行过程及迭代器推进不刷新 Dataset 计时。实际访问的索引段和数据段独立计时；命中解压热块且未访问数据映射时不刷新数据段。
 
 索引游标在初次选段和跨段时查目录并刷新段级空闲计时。同一段内直接使用现有句柄，不查目录、不续期。持有的段已被关闭时，下一次访问该句柄返回 `MmapError`；新查询可开启新的段句柄。此规则适用于正向、反向和带过滤的游标。
 
-惰性记录和长度迭代器与批量记录扫描，在热块旁保存最近定位的拥有型数据段句柄。索引选条和过期检查完成后，本地不可变热块命中直接解码并核对时间戳，不查数据目录、不加数据段锁，也不刷新段活动时间；数据 mmap 已空闲关闭不影响命中。未命中才访问数据段：首次访问或切换段查目录并在取得有效读锁后刷新，同段复用不刷新。局部解压缓冲仍走段读锁；需要数据映射时，旧句柄不会自动重新打开。
+惰性记录和长度迭代器与批量记录扫描，在热块旁保存最近定位的拥有型数据段句柄。索引选条后，本地不可变热块命中直接解码并核对时间戳，不查数据目录、不加数据段锁，也不刷新段活动时间；数据 mmap 已空闲关闭不影响命中。未命中才访问数据段：首次访问或切换段查目录并在取得有效读锁后刷新，同段复用不刷新。局部解压缓冲仍走段读锁；需要数据映射时，旧句柄不会自动重新打开。
 
 `query_exist` 逐段扫描索引并直接设置位图，不物化中间索引条目列表。它保留原扫描的行为：打开索引段失败时返回错误，无法解码的槽位与 filler 不设置位；retention 只移动扫描起点，不改变位图的起始时间戳。带索引过滤的位图查询仍走过滤游标。
 
@@ -35,10 +35,9 @@ DataSet::query_iter(start_ts, end_ts)
     -> QueryIterator::new(dataset Arc, start_ts, end_ts)
 
 QueryIterator::next_entry()
-    -> check dataset open
-    -> advance using the open index handle (look up directory on first access or segment change)
-    -> skip filler/expired entries; evaluate filter once at selection; reuse or locate the data handle
-    -> use selected entry, lock its data segment and verify mapping, then project from cache or mmap
+    -> advance within the clamped range (check retirement and mapping on index resource access)
+    -> skip filler entries; evaluate filter once during selection
+    -> project from the local hot block, or resolve and lock the data segment on a miss
     -> return (timestamp, Vec<u8>)
 ```
 
@@ -72,7 +71,7 @@ dataset.query_iter(start_ts, end_ts)?
 
 ## 五、边界声明
 
-- Rust public iterator 生命周期受 dataset 管理; dataset 关闭后 iterator 继续读取会返回 dataset closed 类错误。
+- 创建 Rust public iterator 时检查 Dataset 是否关闭；已创建的 iterator 推进不再检查 Dataset 标记。关闭后，空范围或未命中可以正常结束，需要访问已退休索引段时由段访问返回错误。
 - iterator 持有当前索引段和数据段的打开句柄，但不跨调用持锁或借用 mmap。正在使用的旧映射失效时，返回读取错误而非换代重试。
 - 后续 delete/out-of-order/correction 或索引数据/过滤变化可能影响 iterator 之后的读取结果; 已选条目不会二次复核，可能返回旧引用或选条时捕获的索引元数据与较新的完整原地 payload; iterator 不提供创建时 index snapshot 语义。
 - FFI iterator 仍以 wrapper 侧 public API 结果为边界, 不暴露 `IndexEntry`、`QueryIterator` 或 `HotBlockCache` 内部类型。

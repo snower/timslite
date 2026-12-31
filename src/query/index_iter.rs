@@ -82,7 +82,6 @@ impl IndexQueryIterator {
         &mut self,
         mut read: impl FnMut(&DataSet, &IndexEntry) -> Result<Option<T>>,
     ) -> Result<Option<T>> {
-        self.dataset.check_iter_open()?;
         if self.pending_skip_low > 0 || self.pending_skip_high > 0 {
             self.apply_pending_skips()?;
         }
@@ -529,7 +528,7 @@ mod tests {
     }
 
     #[test]
-    fn index_query_iterator_checks_closed_even_when_empty_or_done() {
+    fn index_query_iterator_after_close_returns_none_for_empty_or_miss() {
         let dir = temp_dir();
         let config = StoreConfig::builder().enable_journal(false).build();
         let mut store = Store::open(&dir, config).unwrap();
@@ -541,18 +540,29 @@ mod tests {
 
         let mut empty = IndexQueryIterator::new(ds.clone(), 20, 10);
         let mut done = IndexQueryIterator::new(ds.clone(), 10, 10);
+        let mut miss = IndexQueryIterator::new(ds.clone(), -10, 5);
         assert_eq!(done.next_entry().unwrap().unwrap().timestamp, 10);
         assert!(done.next_entry().unwrap().is_none());
         assert!(empty.next_entry().unwrap().is_none());
+        assert!(miss.next_entry().unwrap().is_none());
 
         ds.close().unwrap();
+        assert!(empty.next_entry().unwrap().is_none());
+        assert!(done.next_entry().unwrap().is_none());
+        assert!(miss.next_entry().unwrap().is_none());
+    }
+
+    #[test]
+    fn index_query_iterator_held_cursor_after_close_returns_retired_error() {
+        let (_store, ds) = multi_segment_dataset("held_retired");
+        let mut iter = IndexQueryIterator::new(ds.clone(), 100, 105);
+        assert_eq!(iter.next_entry().unwrap().unwrap().timestamp, 100);
+
+        ds.close().unwrap();
+        let err = iter.next_entry().unwrap_err();
         assert!(
-            empty.next_entry().is_err(),
-            "empty iterator must check closed"
-        );
-        assert!(
-            done.next_entry().is_err(),
-            "done iterator must check closed"
+            matches!(err, crate::TmslError::InvalidData(ref msg) if msg.contains("retired")),
+            "err: {err}"
         );
     }
 }

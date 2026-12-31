@@ -333,7 +333,7 @@ fn test_public_query_length_iter_reads_from_source_cursor() {
         .expect("source iterator should attempt a read")
         .unwrap_err();
     assert!(
-        err.to_string().contains("is closed"),
+        matches!(&err, timslite::TmslError::InvalidData(message) if message.contains("retired")),
         "unexpected error: {err}"
     );
 }

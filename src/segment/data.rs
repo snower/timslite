@@ -1709,6 +1709,8 @@ impl DataSegment {
         hot_block: &mut HotBlockCache,
         mut probe: HotReadProbe<'_>,
     ) -> Result<(i64, Vec<u8>)> {
+        #[cfg(test)]
+        test_hooks::run_read_at_index_hook();
         let mmap = self
             .mmap
             .as_ref()
@@ -1881,6 +1883,8 @@ impl DataSegment {
         hot_block: &mut HotBlockCache,
         mut probe: HotReadProbe<'_>,
     ) -> Result<u32> {
+        #[cfg(test)]
+        test_hooks::run_read_at_index_hook();
         let mmap = self
             .mmap
             .as_ref()

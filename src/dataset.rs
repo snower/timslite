@@ -826,6 +826,7 @@ impl DataSet {
     ) -> Result<Option<IndexEntry>> {
         self.shared_state.ensure_open()?;
         let committed = self.committed_timestamp.load();
+        let start_ts = self.clamp_read_start(start_ts)?;
         Ok(self
             .seek_index(
                 start_ts,
@@ -835,10 +836,6 @@ impl DataSet {
                 IndexCursorSpec::visible(),
             )?
             .map(|row| row.entry))
-    }
-
-    pub(crate) fn check_iter_open(&self) -> Result<()> {
-        self.shared_state.ensure_open()
     }
 
     pub(crate) fn seek_query_index_entry(
@@ -866,7 +863,6 @@ impl DataSet {
         reverse: bool,
         spec: IndexCursorSpec<'_>,
     ) -> Result<Option<IndexCursorEntry>> {
-        let start = self.clamp_read_start(start)?;
         if reverse {
             self.index_reader
                 .next_entry_at_or_before(start, end, position, spec)
@@ -884,7 +880,6 @@ impl DataSet {
         reverse: bool,
         filter: Option<&CompiledIndexFilter>,
     ) -> Result<Option<i64>> {
-        let start = self.clamp_read_start(start)?;
         self.index_reader
             .skip_visible(start, end, count, reverse, filter)
     }
@@ -908,7 +903,7 @@ impl DataSet {
             hot,
             mut scratch,
         } = state;
-        if entry.is_filler() || self.shared_state.is_expired(entry.timestamp)? {
+        if entry.is_filler() {
             return Ok(None);
         }
         let key = self
@@ -930,13 +925,7 @@ impl DataSet {
             .as_ref()
             .is_some_and(|segment| segment.contains_offset(entry.block_offset));
         let segment: &OpenDataSegmentReader = if switched {
-            match self.data_reader.open_read_segment(entry.block_offset) {
-                Ok(segment) => last.insert(segment),
-                Err(TmslError::NotFound(_)) if self.shared_state.is_expired(entry.timestamp)? => {
-                    return Ok(None);
-                }
-                Err(error) => return Err(error),
-            }
+            last.insert(self.data_reader.open_read_segment(entry.block_offset)?)
         } else {
             last.as_ref().expect("current scan data segment")
         };
@@ -1649,6 +1638,7 @@ impl DataSet {
         if let Some(filter) = filter {
             filter.validate_size(self.index_data_size)?;
         }
+        let start = self.clamp_read_start(start)?;
         let spec = filter.map_or_else(IndexCursorSpec::visible, IndexCursorSpec::filtered);
         let mut output = Vec::new();
         let mut last = None;
@@ -1680,7 +1670,6 @@ impl DataSet {
         const BATCH_SIZE: usize = 256;
         let mut position = None;
         while start <= end {
-            start = self.clamp_read_start(start)?;
             let batch = self.index_reader.next_entry_batch_at_or_after(
                 start,
                 end,
@@ -5129,7 +5118,7 @@ mod tests {
     }
 
     #[test]
-    fn reclaim_between_index_lookup_and_data_pin_returns_an_expired_miss() {
+    fn reclaim_between_index_lookup_and_data_pin_propagates_storage_error() {
         let dir = temp_dir("retention_during_detached_read");
         let key = DataSetKey {
             name: "test".into(),
@@ -5151,10 +5140,45 @@ mod tests {
         });
         assert_eq!(dataset.read(10).unwrap(), None);
         assert!(!dir.join("data/00000000000000000000").exists());
-        assert_eq!(
-            cursor.collect_all().unwrap(),
-            [(20, vec![0xBB; 32]), (30, vec![0xCC; 32])]
+        let err = cursor.collect_all().unwrap_err();
+        assert!(
+            matches!(err, TmslError::NotFound(ref msg) if msg.contains("no segment")),
+            "err: {err}"
         );
+    }
+
+    fn assert_batch_scan_clamps_once(name: &str, length_scan: bool) {
+        let dir = unique_temp_dir(name);
+        let mut store = unique_store(&dir);
+        let ds = store
+            .create_dataset("batch", "data", 4096, 1024 * 1024, 6, 0, 300)
+            .unwrap();
+        let payload = vec![0x5Au8; 64];
+        for ts in 0..=257 {
+            ds.write(ts, &payload).unwrap();
+        }
+        assert!(ds.inspect().unwrap().state.data_segments >= 2);
+
+        let writer = ds.clone();
+        crate::segment::data::test_hooks::arm_read_at_index_hook(move || {
+            writer.write(5000, &[0xEE; 64]).unwrap();
+        });
+        if length_scan {
+            let result = ds.query_length(0, 257).unwrap();
+            assert_eq!(result.len(), 258);
+            assert_eq!(result.last(), Some(&(257, 64)));
+        } else {
+            let result = ds.query(0, 257).unwrap();
+            assert_eq!(result.len(), 258);
+            assert_eq!(result.last(), Some(&(257, payload)));
+        }
+        crate::segment::data::test_hooks::clear_read_at_index_hook();
+    }
+
+    #[test]
+    fn query_and_query_length_clamp_retention_once_for_more_than_one_batch() {
+        assert_batch_scan_clamps_once("timslite_batch_clamp_records_", false);
+        assert_batch_scan_clamps_once("timslite_batch_clamp_lengths_", true);
     }
 
     #[test]

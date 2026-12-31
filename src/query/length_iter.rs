@@ -356,7 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn length_iterator_checks_closed_even_when_empty_or_done() {
+    fn length_iterator_after_close_returns_none_for_empty_or_miss() {
         let (_store, ds) =
             open_iter_dataset("closed_length_iter", 64 * 1024 * 1024, 4 * 1024 * 1024);
         ds.write(10, b"a").unwrap();
@@ -366,11 +366,27 @@ mod tests {
         assert!(done.next_entry().unwrap().is_none());
         let mut empty = ds.query_length_iter(20, 10).unwrap();
         assert!(empty.next_entry().unwrap().is_none());
+        let mut miss = ds.query_length_iter(-10, 5).unwrap();
+        assert!(miss.next_entry().unwrap().is_none());
 
         ds.close().unwrap();
-        let err = done.next_entry().unwrap_err();
-        assert!(err.to_string().contains("is closed"), "err: {err}");
-        let err = empty.next_entry().unwrap_err();
-        assert!(err.to_string().contains("is closed"), "err: {err}");
+        assert!(done.next_entry().unwrap().is_none());
+        assert!(empty.next_entry().unwrap().is_none());
+        assert!(miss.next_entry().unwrap().is_none());
+    }
+
+    #[test]
+    fn length_iterator_held_cursor_after_close_returns_retired_error() {
+        let (_store, ds) =
+            open_iter_dataset("closed_held_length_iter", 64 * 1024 * 1024, 4 * 1024 * 1024);
+        ds.write(10, b"a").unwrap();
+        ds.write(20, b"b").unwrap();
+
+        let mut iter = ds.query_length_iter(10, 20).unwrap();
+        assert_eq!(iter.next_entry().unwrap(), Some((10, 1)));
+
+        ds.close().unwrap();
+        let err = iter.next_entry().unwrap_err();
+        assert!(err.to_string().contains("retired"), "err: {err}");
     }
 }

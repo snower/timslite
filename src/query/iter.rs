@@ -636,7 +636,7 @@ mod tests {
     }
 
     #[test]
-    fn iterator_checks_closed_even_when_empty_or_done() {
+    fn iterator_after_close_returns_none_for_empty_or_miss() {
         let (_store, ds) = open_iter_dataset("closed_iter", 64 * 1024 * 1024, 4 * 1024 * 1024);
         ds.write(10, b"a").unwrap();
 
@@ -645,11 +645,81 @@ mod tests {
         assert!(done.next_entry().unwrap().is_none());
         let mut empty = ds.query_iter(20, 10).unwrap();
         assert!(empty.next_entry().unwrap().is_none());
+        let mut miss = ds.query_iter(-10, 5).unwrap();
+        assert!(miss.next_entry().unwrap().is_none());
 
         ds.close().unwrap();
-        let err = done.next_entry().unwrap_err();
-        assert!(err.to_string().contains("is closed"), "err: {err}");
-        let err = empty.next_entry().unwrap_err();
-        assert!(err.to_string().contains("is closed"), "err: {err}");
+        assert!(done.next_entry().unwrap().is_none());
+        assert!(empty.next_entry().unwrap().is_none());
+        assert!(miss.next_entry().unwrap().is_none());
+    }
+
+    #[test]
+    fn iterator_held_cursor_after_close_returns_retired_error() {
+        let (_store, ds) = open_iter_dataset("closed_held_iter", 64 * 1024 * 1024, 4 * 1024 * 1024);
+        ds.write(10, b"a").unwrap();
+        ds.write(20, b"b").unwrap();
+
+        let mut iter = ds.query_iter(10, 20).unwrap();
+        assert_eq!(iter.next_entry().unwrap().unwrap().0, 10);
+
+        ds.close().unwrap();
+        let err = iter.next_entry().unwrap_err();
+        assert!(err.to_string().contains("retired"), "err: {err}");
+    }
+
+    #[test]
+    fn iterator_uses_retention_bound_from_creation_across_watermark_advance() {
+        let dir = tempfile::Builder::new()
+            .prefix("timslite_iter_retention_bound_")
+            .tempdir()
+            .unwrap();
+        let config = StoreConfig::builder()
+            .enable_journal(false)
+            .enable_background_thread(false)
+            .build();
+        let mut store = Store::open(dir.path(), config).unwrap();
+        let ds = store
+            .create_dataset(
+                "iter_retention",
+                "data",
+                64 * 1024 * 1024,
+                4 * 1024 * 1024,
+                6,
+                0,
+                50,
+            )
+            .unwrap();
+        ds.write(100, b"a").unwrap();
+        ds.write(160, b"b").unwrap();
+        ds.write(200, b"c").unwrap();
+
+        // Threshold at creation is 200 - 50 = 150, so 160 and 200 are visible.
+        let forward = ds.query_iter(0, 200).unwrap();
+        let reverse = ds.query_iter(0, 200).unwrap().reverse();
+        let skipped = ds.query_iter(0, 200).unwrap().skip(1);
+        let reverse_skipped = ds.query_iter(0, 200).unwrap().reverse().skip(1);
+        let lengths = ds.query_length_iter(0, 200).unwrap();
+
+        // Advancing the watermark must not re-clamp existing iterators.
+        ds.write(1000, b"d").unwrap();
+
+        assert_eq!(
+            forward.collect_all().unwrap(),
+            vec![(160, b"b".to_vec()), (200, b"c".to_vec())]
+        );
+        assert_eq!(
+            reverse.collect_all().unwrap(),
+            vec![(200, b"c".to_vec()), (160, b"b".to_vec())]
+        );
+        assert_eq!(skipped.collect_all().unwrap(), vec![(200, b"c".to_vec())]);
+        assert_eq!(
+            reverse_skipped.collect_all().unwrap(),
+            vec![(160, b"b".to_vec())]
+        );
+        assert_eq!(
+            lengths.collect_all().unwrap(),
+            vec![(160, 1u32), (200, 1u32)]
+        );
     }
 }
