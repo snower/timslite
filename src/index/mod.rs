@@ -42,6 +42,7 @@ pub(crate) mod test_hooks {
         static INTERMEDIATE_INDEX_COLLECTIONS: Cell<usize> = const { Cell::new(0) };
         static LATEST_MAX_SCANS: Cell<usize> = const { Cell::new(0) };
         static LATEST_MAX_SNAPSHOTS: Cell<usize> = const { Cell::new(0) };
+        static ARCHIVED_RANGE_REFRESHES: Cell<usize> = const { Cell::new(0) };
         static INDEX_SEGMENT_ACCESSES: Cell<usize> = const { Cell::new(0) };
         static INDEX_SEGMENT_READS: Cell<usize> = const { Cell::new(0) };
     }
@@ -128,6 +129,18 @@ pub(crate) mod test_hooks {
 
     pub(super) fn record_latest_max_snapshot() {
         LATEST_MAX_SNAPSHOTS.set(LATEST_MAX_SNAPSHOTS.get() + 1);
+    }
+
+    pub(crate) fn reset_archived_range_refreshes() {
+        ARCHIVED_RANGE_REFRESHES.set(0);
+    }
+
+    pub(crate) fn archived_range_refreshes() -> usize {
+        ARCHIVED_RANGE_REFRESHES.get()
+    }
+
+    pub(super) fn record_archived_range_refresh() {
+        ARCHIVED_RANGE_REFRESHES.set(ARCHIVED_RANGE_REFRESHES.get() + 1);
     }
 
     struct ColdOpenPause {
@@ -779,6 +792,24 @@ impl IndexDirectory {
             ))
             .next()
             .map(|(key, _)| *key)
+    }
+
+    /// Clone the first directory entry whose segment key is greater than
+    /// `timestamp`. The directory guard is released before the caller inspects
+    /// the entry (which may lock an open segment).
+    fn first_entry_after(&self, timestamp: i64) -> Option<IndexSegmentEntryState> {
+        let state = self
+            .inner
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state
+            .segments
+            .range((
+                std::ops::Bound::Excluded(timestamp),
+                std::ops::Bound::Unbounded,
+            ))
+            .next()
+            .map(|(_, entry)| entry.clone())
     }
 
     fn previous_key_before(&self, segment_start_timestamp: i64) -> Option<i64> {
@@ -3593,6 +3624,16 @@ impl TimeIndex {
                 .last_timestamp_cached()
                 .is_some_and(|tail| tail > timestamp);
         }
+        if !proven_historical {
+            // The first later segment proves historical insertion only when its
+            // validated materialized range exceeds `timestamp`; empty or
+            // ambiguous metadata falls back to the exact global maximum.
+            proven_historical = self
+                .index_segments
+                .first_entry_after(timestamp)
+                .and_then(|entry| Self::segment_timestamp_range(&entry))
+                .is_some_and(|(_, max)| max > timestamp);
+        }
 
         let forward = !proven_historical
             && (self.index_segments.is_empty()
@@ -3754,6 +3795,8 @@ impl TimeIndex {
         let Some(sink) = archived_range_sink else {
             return;
         };
+        #[cfg(test)]
+        test_hooks::record_archived_range_refresh();
         if let Err(error) =
             sink.set_archived_index_timestamp_range(self.archived_timestamp_range_snapshot())
         {
@@ -7108,8 +7151,8 @@ mod tests {
     }
 
     #[test]
-    fn test_sparse_upsert_candidate_tail_smaller_falls_back_to_global_max_scan() {
-        let sub = fresh_subdir("sparse_upsert_candidate_tail_fallback");
+    fn test_sparse_upsert_gap_between_segments_uses_materialized_successor() {
+        let sub = fresh_subdir("sparse_upsert_gap_successor");
         let size = segment_capacity_size(2);
         let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
         for ts in [100, 150, 200, 250] {
@@ -7118,15 +7161,163 @@ mod tests {
         assert_eq!(idx.total_len(), 2);
 
         super::test_hooks::reset_latest_max_scans();
+        super::test_hooks::reset_latest_max_snapshots();
+        assert_eq!(idx.upsert_sparse_entry(180, 1_800, 0, None).unwrap(), None);
+        assert_eq!(
+            super::test_hooks::latest_max_scans(),
+            0,
+            "materialized successor range 200..250 proves 180 is historical"
+        );
+        assert_eq!(super::test_hooks::latest_max_snapshots(), 0);
+        assert_eq!(
+            visible_timestamps(&mut idx, 100, 250),
+            vec![100, 150, 180, 200, 250]
+        );
+    }
+
+    #[test]
+    fn test_sparse_upsert_closed_materialized_successor_proves_history() {
+        let sub = fresh_subdir("sparse_upsert_closed_successor");
+        let size = segment_capacity_size(2);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [100, 150, 200, 250] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+        idx.sync_all().unwrap();
+        idx.idle_close_all().unwrap();
+        assert_eq!(idx.total_len(), 2);
+
+        super::test_hooks::reset_latest_max_scans();
+        super::test_hooks::reset_latest_max_snapshots();
+        assert_eq!(idx.upsert_sparse_entry(180, 1_800, 0, None).unwrap(), None);
+        assert_eq!(
+            super::test_hooks::latest_max_scans(),
+            0,
+            "closed materialized successor metadata range proves historical insertion"
+        );
+        assert_eq!(super::test_hooks::latest_max_snapshots(), 0);
+        assert_eq!(
+            visible_timestamps(&mut idx, 100, 250),
+            vec![100, 150, 180, 200, 250]
+        );
+    }
+
+    #[test]
+    fn test_sparse_upsert_candidate_tail_smaller_falls_back_to_global_max_scan() {
+        let sub = fresh_subdir("sparse_upsert_candidate_tail_fallback");
+        let size = segment_capacity_size(2);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [100, 150, 300, 350] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+        // Empty successor right after the gap cannot prove history even though
+        // its key is larger than 180; the later segment still holds the maximum.
+        idx.index_segments
+            .insert(
+                200,
+                IndexSegmentEntryState::Closed(IndexSegmentMeta::new(
+                    sub.join("empty_successor_200"),
+                    200,
+                    2,
+                    0,
+                    INDEX_HEADER_SIZE,
+                    0,
+                    0,
+                )),
+            )
+            .unwrap();
+        assert_eq!(idx.total_len(), 3);
+
+        super::test_hooks::reset_latest_max_scans();
         assert_eq!(idx.upsert_sparse_entry(180, 1_800, 0, None).unwrap(), None);
         assert_eq!(
             super::test_hooks::latest_max_scans(),
             1,
-            "candidate tail 150 < 180 cannot prove historical insertion; later segment requires global max"
+            "empty successor cannot prove historical insertion; global max must be scanned"
         );
+        assert_eq!(visible_timestamps(&mut idx, 100, 180), vec![100, 150, 180]);
+        assert_eq!(idx.find_entry(300).unwrap().unwrap().timestamp, 300);
+        assert_eq!(idx.find_entry(350).unwrap().unwrap().timestamp, 350);
+    }
+
+    #[test]
+    fn test_sparse_upsert_unproven_closed_successor_falls_back_to_global_max_scan() {
+        let sub = fresh_subdir("sparse_upsert_unproven_closed_successor");
+        let size = segment_capacity_size(2);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [100, 150, 300, 350] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+        // Materialized count without validated timestamp bounds is ambiguous.
+        idx.index_segments
+            .insert(
+                200,
+                IndexSegmentEntryState::Closed(IndexSegmentMeta::new(
+                    sub.join("unproven_successor_200"),
+                    200,
+                    2,
+                    2,
+                    INDEX_HEADER_SIZE,
+                    0,
+                    0,
+                )),
+            )
+            .unwrap();
+
+        super::test_hooks::reset_latest_max_scans();
+        assert_eq!(idx.upsert_sparse_entry(180, 1_800, 0, None).unwrap(), None);
         assert_eq!(
-            visible_timestamps(&mut idx, 100, 250),
-            vec![100, 150, 180, 200, 250]
+            super::test_hooks::latest_max_scans(),
+            1,
+            "closed successor without validated range bounds must fall back to global max"
+        );
+        assert_eq!(visible_timestamps(&mut idx, 100, 180), vec![100, 150, 180]);
+        assert_eq!(idx.find_entry(300).unwrap().unwrap().timestamp, 300);
+    }
+
+    #[test]
+    fn test_sparse_upsert_archived_range_refresh_count_boundary_and_interior() {
+        let sub = fresh_subdir("sparse_upsert_archived_refresh_count");
+        let size = segment_capacity_size(2);
+        let mut idx = TimeIndex::new(&sub, size, size, false, 0).unwrap();
+        for ts in [100, 110, 200, 210] {
+            idx.add_entry(ts, ts as u64 * 10, 0).unwrap();
+        }
+        assert_eq!(idx.total_len(), 2);
+
+        let mut sink = CaptureArchivedRangeSink::default();
+        super::test_hooks::reset_latest_max_scans();
+        super::test_hooks::reset_archived_range_refreshes();
+        assert_eq!(
+            idx.upsert_sparse_entry(150, 1_500, 0, Some(&mut sink))
+                .unwrap(),
+            None
+        );
+        assert_eq!(super::test_hooks::latest_max_scans(), 0);
+        assert_eq!(
+            super::test_hooks::archived_range_refreshes(),
+            1,
+            "boundary insert into the non-active segment must refresh archived range once"
+        );
+        assert_eq!(sink.calls, vec![Some((100, 150))]);
+
+        super::test_hooks::reset_latest_max_scans();
+        super::test_hooks::reset_archived_range_refreshes();
+        assert_eq!(
+            idx.upsert_sparse_entry(105, 1_050, 0, Some(&mut sink))
+                .unwrap(),
+            None
+        );
+        assert_eq!(super::test_hooks::latest_max_scans(), 0);
+        assert_eq!(
+            super::test_hooks::archived_range_refreshes(),
+            0,
+            "interior insert into the non-active segment must not refresh archived range"
+        );
+        assert_eq!(sink.calls, vec![Some((100, 150))]);
+        assert_eq!(
+            visible_timestamps(&mut idx, 100, 210),
+            vec![100, 105, 110, 150, 200, 210]
         );
     }
 
