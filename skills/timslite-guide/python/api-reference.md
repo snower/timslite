@@ -287,6 +287,8 @@ Returns `DataSetInspectResult` with dataset metadata and runtime statistics.
 | `read_length_with_index_filter(timestamp, index_filter)` | `Optional[int]` |
 | `count(start_ts, end_ts)` | `int` |
 | `count_with_index_filter(start_ts, end_ts, index_filter)` | `int` |
+| `count_by_period(start_ts, end_ts, period)` | `list[tuple[int, int]]` |
+| `count_by_period_with_index_filter(start_ts, end_ts, period, index_filter)` | `list[tuple[int, int]]` |
 
 Pass a `CompiledIndexFilter`; timestamps are exact `int` values. Counts are inclusive and index-only; filtered latest does not fall back.
 

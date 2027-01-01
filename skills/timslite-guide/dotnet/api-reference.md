@@ -401,8 +401,12 @@ Returns a lazy iterator for query lengths.
 | `ReadLengthWithIndexFilter(long timestamp, CompiledIndexFilter indexFilter)` | `uint?` |
 | `Count(long startTs, long endTs)` | `ulong` |
 | `CountWithIndexFilter(long startTs, long endTs, CompiledIndexFilter indexFilter)` | `ulong` |
+| `CountByPeriod(long startTs, long endTs, long period)` | `IReadOnlyList<PeriodCount>` |
+| `CountByPeriodWithIndexFilter(long startTs, long endTs, long period, CompiledIndexFilter indexFilter)` | `IReadOnlyList<PeriodCount>` |
 
 Counts are inclusive and index-only. Filtered latest does not fall back.
+
+`PeriodCount` exposes `long PeriodStart` and `ulong Count`.
 
 `Dataset.CompileIndexFilter(IReadOnlyDictionary<string, object?> indexFilter) -> CompiledIndexFilter` accepts a dictionary with nested dictionaries, sequences, and numeric operands. The filter is `IDisposable`; use `using` or call `Dispose()`. See [syntax and examples](../index-filter-query.md).
 

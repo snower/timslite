@@ -271,6 +271,8 @@ Returns whether the dataset handle has been closed.
 | `readLengthWithIndexFilter(timestamp, indexFilter)` | `number \| null` |
 | `count(startTs, endTs)` | `number` |
 | `countWithIndexFilter(startTs, endTs, indexFilter)` | `number` |
+| `countByPeriod(startTs: bigint, endTs: bigint, period: bigint)` | `[bigint, number][]` |
+| `countByPeriodWithIndexFilter(startTs: bigint, endTs: bigint, period: bigint, indexFilter: CompiledIndexFilter)` | `[bigint, number][]` |
 
 Pass a `CompiledIndexFilter`. Prefer `bigint` timestamps to preserve the full signed 64-bit range. Counts are inclusive and index-only; they throw `TMSL_INVALID_DATA` above `Number.MAX_SAFE_INTEGER` instead of rounding. Filtered latest does not fall back.
 

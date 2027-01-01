@@ -256,6 +256,8 @@ Lazy iterator over `(timestamp, data_length)` pairs. Memory-efficient for large 
 
 The same compiled filter works with `read_with_index_filter`, `read_latest_with_index_filter`, `read_exist_with_index_filter`, `read_length_with_index_filter`, and `count_with_index_filter`. Use `count` for unfiltered totals. See the [Rust signatures](rust/api-reference.md#compiled-index-filters) and [point-read and count semantics](index-filter-query.md#point-reads-and-counts).
 
+Use `count_by_period` or `count_by_period_with_index_filter` for [counts grouped into nonempty periods](index-filter-query.md#counts-by-period). The same filter documents support [bitwise predicates](index-filter-query.md#bitwise-predicates) on unsigned fields.
+
 Compile once with `ds.compile_index_filter(&IndexFilter) -> Result<CompiledIndexFilter>`. Pass the compiled value by reference as the third argument to `query_with_index_filter`, `query_exist_with_index_filter`, `query_length_with_index_filter`, `query_iter_with_index_filter`, or `query_length_iter_with_index_filter`. Each keeps the return type of its unfiltered counterpart. See the [Rust signatures](rust/api-reference.md#compiled-index-filters) and the [filter syntax and examples](index-filter-query.md).
 
 ### 2.3 State & Info
@@ -656,8 +658,12 @@ For these point reads and counts, append `char* err_buf, size_t err_buf_len` aft
 | `tmsl_dataset_read_length_with_index_filter(dataset, timestamp, filter, out_len)` | `0` found, `1` miss, `-1` error |
 | `tmsl_dataset_count(dataset, start_ts, end_ts, out_count)` | `0` success, `-1` error |
 | `tmsl_dataset_count_with_index_filter(dataset, start_ts, end_ts, filter, out_count)` | `0` success, `-1` error |
+| `tmsl_dataset_count_by_period(dataset, start_ts, end_ts, period, out_array, out_array_len)` | `0` success, `-1` error |
+| `tmsl_dataset_count_by_period_with_index_filter(dataset, start_ts, end_ts, period, filter, out_array, out_array_len)` | `0` success, `-1` error |
 
-Use `int64_t* out_ts`, `unsigned char** out_data`, `size_t* out_data_len`, and `uint32_t* out_len`. Free a returned non-null data buffer with `tmsl_data_free`. Filtered latest never falls back. Counts use a required `size_t* out_count`, written only on success; zero matches is success with `*out_count == 0`.
+Use `int64_t* out_ts`, `unsigned char** out_data`, `size_t* out_data_len`, and `uint32_t* out_len`. Free a returned non-null data buffer with `tmsl_data_free`. Filtered latest never falls back. Totals use a required `size_t* out_count`, written only on success; zero matches is success with `*out_count == 0`.
+
+Period counts take a positive `int64_t period` and return `TmslPeriodCount` rows (`int64_t period_start`, `size_t count`). Pass aligned writable `TmslPeriodCount** out_array` and `size_t* out_array_len` slots disjoint from each other and the error buffer. Length is in elements. Free non-null arrays with `tmsl_data_free`; empty success writes `NULL` and `0`, and failure leaves both output slots unchanged.
 
 ### C ABI Dataset Dictionaries
 

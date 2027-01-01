@@ -325,8 +325,12 @@ Returns whether this dataset has been closed.
 | `readLengthWithIndexFilter(long timestamp, CompiledIndexFilter filter)` | `Integer` or `null` |
 | `count(long startTs, long endTs)` | `long` |
 | `countWithIndexFilter(long startTs, long endTs, CompiledIndexFilter filter)` | `long` |
+| `countByPeriod(long startTs, long endTs, long period)` | `List<PeriodCount>` |
+| `countByPeriodWithIndexFilter(long startTs, long endTs, long period, CompiledIndexFilter filter)` | `List<PeriodCount>` |
 
 Counts are inclusive and index-only and reject results above `Long.MAX_VALUE`. Filtered latest does not fall back. Check the boxed length for `null` before unboxing; `0` is a valid length.
+
+`PeriodCount` exposes `long getPeriodStart()` and `long getCount()`.
 
 `dataset.compileIndexFilter(Map<String, ?> indexFilter) -> CompiledIndexFilter` accepts a map with nested maps, collections or arrays, and numeric operands. The compiled filter is `AutoCloseable`; use try-with-resources or call `close()`. See [syntax and examples](../index-filter-query.md).
 

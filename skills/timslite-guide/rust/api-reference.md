@@ -407,6 +407,8 @@ Returns the highest written timestamp (`None` if empty). Not the latest valid re
 | `read_length_with_index_filter(timestamp: i64, filter: &CompiledIndexFilter)` | `Result<Option<u32>>` |
 | `count(start_ts: i64, end_ts: i64)` | `Result<usize>` |
 | `count_with_index_filter(start_ts: i64, end_ts: i64, filter: &CompiledIndexFilter)` | `Result<usize>` |
+| `count_by_period(start_ts: i64, end_ts: i64, period: i64)` | `Result<Vec<(i64, usize)>>` |
+| `count_by_period_with_index_filter(start_ts: i64, end_ts: i64, period: i64, filter: &CompiledIndexFilter)` | `Result<Vec<(i64, usize)>>` |
 
 Filtered latest does not search backward. Counts use inclusive bounds and only scan the index. See [point reads and counts](../index-filter-query.md#point-reads-and-counts).
 

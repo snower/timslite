@@ -8,7 +8,13 @@ Index filters select records in a timestamp range by numeric fields in their fix
 
 Reuse the compiled filter with `read_with_index_filter`, `read_latest_with_index_filter`, `read_exist_with_index_filter`, or `read_length_with_index_filter` (see the language references for naming). A point timestamp is exact: `-1` does not mean latest. Filtered latest checks only the latest written timestamp; it does not fall back when that record is deleted, expired, or does not match. A stored empty record can match: existence is true and length is zero. A filter compiled for a different index width is an error even if no candidate exists.
 
-Use `count(start, end)` or `count_with_index_filter(start, end, filter)` for a total, not `query(...).len()` or a bitmap. Counts scan visible index entries in the **inclusive** range, excluding missing, deleted, expired, or nonmatching records. Empty or reversed ranges return zero; invalid filter widths still error. Counts neither materialize results nor read, decompress, or validate the data segment. Node.js returns a `number` and rejects counts above `Number.MAX_SAFE_INTEGER`; timestamp precision is unchanged.
+Use `count(start, end)` or `count_with_index_filter(start, end, filter)` for a total, not `query(...).len()` or a bitmap. Counts scan visible index entries in the **inclusive** range, excluding missing, deleted, expired, or nonmatching records. Empty or reversed ranges return zero; invalid filter widths still error. Counts do not materialize records or read, decompress, or validate data segments. Node.js returns a `number` count and rejects counts above `Number.MAX_SAFE_INTEGER`.
+
+### Counts by period
+
+Use `count_by_period(start, end, period)` or `count_by_period_with_index_filter(start, end, period, filter)` for the same index-only scan grouped into `(period_start, count)` rows. Rows are sorted by period start and omit empty periods. The positive `period` uses the dataset's timestamp units. Buckets are aligned to zero, not to the query start: with period `10`, timestamp `-1` falls in the bucket starting at `-10`, even if the query starts at `-1`. Only records within the inclusive query range contribute to a bucket.
+
+An empty or reversed range returns no rows. A nonpositive period or mismatched filter width is still an error on an empty range. A matching timestamp whose bucket start falls outside signed 64-bit range is also an error. In Node.js, use `bigint` for both bounds and the period; rows are `[bigint, number]` pairs with the same safe-integer check on each count.
 
 ## Field keys
 
@@ -56,7 +62,7 @@ The root is an object whose keys are field keys or logical operators. Conditions
 | Query object | `$and`, `$or`, `$nor` with a nonempty array of query objects | All / any / none of the clauses match |
 | Query object | `$not` with one query object | Negate the entire subquery |
 
-A field-operator object cannot be empty. Multiple operators on one field are ANDed. This is a Mongo-style subset: there are no named payload fields, field paths, missing-field operators, or string, boolean, or null operands.
+A field-operator object cannot be empty. Multiple operators on one field are ANDed. See [Bitwise predicates](#bitwise-predicates) for unsigned fields. This is a Mongo-style subset: there are no named payload fields, field paths, missing-field operators, or string, boolean, or null operands.
 
 ```json
 {
@@ -70,13 +76,26 @@ A field-operator object cannot be empty. Multiple operators on one field are AND
 
 This matches IDs in `[1000, 2000)` that either have status 1 or 2, or have status 3 and a nonzero flag. The layout needs at least 11 bytes. JSON illustrates the document shape; only C takes JSON text. The other bindings take native objects, and Rust uses typed `IndexFilterValue` nodes.
 
+### Bitwise predicates
+
+Use these operators on unsigned `B`, `H`, `I` (or `L`), and `Q` fields only. Each operand is a nonnegative integer mask or an array of zero-based bit positions counted from the least significant bit. Bits refer to the decoded integer in the field's declared byte order. Masks and positions must fit the field width; signed, floating-point, and timestamp remainder (`T`) fields do not support these operators.
+
+| Operator | Matches when the mask selects… |
+|---|---|
+| `$bitsAllClear` | Only clear bits |
+| `$bitsAllSet` | Only set bits |
+| `$bitsAnyClear` | At least one clear bit |
+| `$bitsAnySet` | At least one set bit |
+
+For example, `{"<Q0":{"$bitsAllSet":[63,0]}}` requires both the top and bottom bits of a little-endian `Q` field to be set. A zero mask and an empty array are equivalent: the two `All` predicates match and the two `Any` predicates do not. Duplicate positions do not change the mask, but each element counts toward the shared array-operand limit.
+
 ### Numeric operands and validation
 
 - Integer fields require integer operands within the field's signed or unsigned range. They do not truncate, wrap, or convert floating-point operands. In JSON, use `42`, not `42.0` or `4.2e1`, for an integer field.
 - Floating-point fields accept finite floats and integers. Operands are rounded to field precision; overflow to infinity is rejected. Stored `-0.0` and `0.0` compare equal. A stored NaN fails `$eq`, ordered comparisons, and `$in`, but matches `$ne` and `$nin`. For NaN, `$not: {"$gt": 0}` is not equivalent to `$lte: 0`.
 - Preserve exact 64-bit integers: use Python `int`, Java `BigInteger` above `Long.MAX_VALUE`, .NET `ulong` for unsigned 64-bit values, and Node.js `bigint` outside the safe integer range of `number`. Node.js treats safe integral `number` values as integers. C callers can write the exact decimal integer into the UTF-8 JSON bytes.
 
-Compilation rejects invalid syntax, unknown operators, bad operand types or values, and out-of-bounds fields, even in dead branches. The core limits query nesting to 32 levels, expression nodes/conditions to 4096, and total membership operands to 65,536. Bindings can also reject invalid input before compiling.
+Compilation rejects invalid syntax, unknown operators, bad operand types or values, and out-of-bounds fields, even in dead branches. The core limits query nesting to 32 levels, expression nodes/conditions to 4096, and total membership and bit-position array elements to 65,536. Bindings can also reject invalid input before compiling.
 
 ## Example: write, compile, and reuse (Python)
 
@@ -109,6 +128,9 @@ with tempfile.TemporaryDirectory() as directory:
         assert ds.read_latest_with_index_filter(compiled) is None  # 101 does not match
         assert ds.count(100, 101) == 2
         assert ds.count_with_index_filter(100, 101, compiled) == 1
+        assert ds.count_by_period(100, 101, 10) == [(100, 2)]
+        high_bit = ds.compile_index_filter({"<Q0": {"$bitsAllSet": [63]}})
+        assert ds.count_by_period_with_index_filter(100, 101, 10, high_bit) == [(100, 1)]
     finally:
         store.close()
 ```
