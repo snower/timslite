@@ -146,6 +146,7 @@ wrapper/java/
 │   ├── IndexDataRecord.java
 │   ├── CompiledIndexFilter.java
 │   ├── LengthEntry.java
+│   ├── PeriodCount.java
 │   ├── InspectResult.java
 │   └── errors/
 │       └── *.java
@@ -283,6 +284,11 @@ public final class Dataset implements AutoCloseable {
     public QueryIterator queryIterWithIndexFilter(long startTs, long endTs, CompiledIndexFilter indexFilter);
     public QueryLengthIterator queryLengthIterWithIndexFilter(long startTs, long endTs, CompiledIndexFilter indexFilter);
 
+    public long count(long startTs, long endTs);
+    public long countWithIndexFilter(long startTs, long endTs, CompiledIndexFilter indexFilter);
+    public List<PeriodCount> countByPeriod(long startTs, long endTs, long period);
+    public List<PeriodCount> countByPeriodWithIndexFilter(long startTs, long endTs, long period, CompiledIndexFilter indexFilter);
+
     public void flush();
     public InspectResult inspect();
     public void close();
@@ -363,6 +369,19 @@ iterators; using it against a dataset with a different `indexDataSize` throws
 compiled filter at creation, so closing the filter handle after creating an
 iterator does not invalidate that iterator. Existing query signatures and
 result shapes are unchanged.
+
+The same filter document accepts `$bitsAllClear`, `$bitsAllSet`, `$bitsAnyClear`
+and `$bitsAnySet` on unsigned integer index fields, with a nonnegative integer
+mask or bit-position array operand. `BigInteger` carries bit 63 without
+precision loss; the native parser and core compiler remain authoritative for
+field width and operand validation.
+
+Period counts return a new ordered list of immutable `PeriodCount` values with
+`long getPeriodStart()` and `long getCount()`. The native UniFFI record converts
+counts from `usize` to checked `i64` and reports overflow as `InvalidData`. The
+range is inclusive, buckets are zero-aligned and ascending while omitting empty
+periods, and reversed or empty ranges return an empty list; non-positive periods
+and filter-width mismatches still throw `InvalidDataException`.
 
 ### 5.5 Query iterators
 

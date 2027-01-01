@@ -4495,3 +4495,483 @@ fn cffi_compiled_index_struct_rejects_overlapping_output_slots() {
     close_dataset(dataset, &mut err);
     assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
 }
+
+fn assert_period_rows(rows: *mut TmslPeriodCount, len: usize, expected: &[(i64, usize)]) {
+    if expected.is_empty() {
+        assert!(rows.is_null(), "empty period result must be NULL");
+        assert_eq!(len, 0, "empty period result length must be zero");
+        return;
+    }
+    assert!(!rows.is_null(), "non-empty period result must be non-NULL");
+    assert_eq!(
+        (rows as usize) % std::mem::align_of::<TmslPeriodCount>(),
+        0,
+        "period array must be aligned"
+    );
+    let actual = unsafe { std::slice::from_raw_parts(rows, len) };
+    assert_eq!(
+        actual
+            .iter()
+            .map(|row| (row.period_start, row.count))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    tmsl_data_free(rows.cast::<c_void>());
+}
+
+#[test]
+fn cffi_period_count_delegates_and_validates_outputs() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let config = index_filter_config(8);
+    let dataset = create_dataset(
+        store,
+        &kind,
+        "period-count",
+        &config,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+
+    write_indexed(dataset, -1, b"a", &(1u64 << 63).to_le_bytes(), &mut err);
+    write_indexed(dataset, 0, b"b", &0u64.to_le_bytes(), &mut err);
+    write_indexed(
+        dataset,
+        20,
+        b"c",
+        &((1u64 << 63) | 1).to_le_bytes(),
+        &mut err,
+    );
+
+    // Inclusive end, zero-aligned negative timestamps and omitted empty buckets.
+    let mut rows = 0xdead_beef as *mut TmslPeriodCount;
+    let mut rows_len = 77usize;
+    assert_eq!(
+        tmsl_dataset_count_by_period(
+            dataset,
+            -1,
+            20,
+            10,
+            &mut rows,
+            &mut rows_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "count_by_period failed: {}",
+        error_text(&err)
+    );
+    assert_period_rows(rows, rows_len, &[(-10, 1), (0, 1), (20, 1)]);
+
+    // Reversed and empty ranges are success and clear both outputs.
+    rows = 0xdead_beef as *mut TmslPeriodCount;
+    rows_len = 77;
+    assert_eq!(
+        tmsl_dataset_count_by_period(
+            dataset,
+            10,
+            -1,
+            10,
+            &mut rows,
+            &mut rows_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0
+    );
+    assert_period_rows(rows, rows_len, &[]);
+
+    rows = 0xdead_beef as *mut TmslPeriodCount;
+    rows_len = 77;
+    assert_eq!(
+        tmsl_dataset_count_by_period(
+            dataset,
+            100,
+            200,
+            10,
+            &mut rows,
+            &mut rows_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0
+    );
+    assert_period_rows(rows, rows_len, &[]);
+
+    // Invalid period fails and preserves both outputs, including reversed range.
+    for (start, end, period) in [(-1i64, 20i64, 0i64), (20, -1, -10)] {
+        rows = 0xdead_beef as *mut TmslPeriodCount;
+        rows_len = 77;
+        assert_eq!(
+            tmsl_dataset_count_by_period(
+                dataset,
+                start,
+                end,
+                period,
+                &mut rows,
+                &mut rows_len,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            -1
+        );
+        assert_eq!(rows, 0xdead_beef as *mut TmslPeriodCount);
+        assert_eq!(rows_len, 77);
+        assert!(error_text(&err).contains("period must be positive"));
+    }
+
+    // Required slots are validated before writing.
+    assert_eq!(
+        tmsl_dataset_count_by_period(
+            dataset,
+            -1,
+            20,
+            10,
+            ptr::null_mut(),
+            &mut rows_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert!(error_text(&err).contains("out_array is null"));
+    rows = 0xdead_beef as *mut TmslPeriodCount;
+    assert_eq!(
+        tmsl_dataset_count_by_period(
+            dataset,
+            -1,
+            20,
+            10,
+            &mut rows,
+            ptr::null_mut(),
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(rows, 0xdead_beef as *mut TmslPeriodCount);
+    assert!(error_text(&err).contains("out_array_len is null"));
+
+    let mut slots = AlignedStructBytes([0x5a; 128]);
+    let misaligned_array = unsafe { slots.0.as_mut_ptr().add(1) } as *mut *mut TmslPeriodCount;
+    let mut aligned_len = 77usize;
+    assert_eq!(
+        tmsl_dataset_count_by_period(
+            dataset,
+            -1,
+            20,
+            10,
+            misaligned_array,
+            &mut aligned_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert!(error_text(&err).contains("out_array is misaligned"));
+    let mut aligned_array = 0xdead_beef as *mut TmslPeriodCount;
+    let misaligned_len = unsafe { slots.0.as_mut_ptr().add(1) } as *mut usize;
+    assert_eq!(
+        tmsl_dataset_count_by_period(
+            dataset,
+            -1,
+            20,
+            10,
+            &mut aligned_array,
+            misaligned_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(aligned_array, 0xdead_beef as *mut TmslPeriodCount);
+    assert!(error_text(&err).contains("out_array_len is misaligned"));
+
+    // Overlapping slots are rejected before any write; adjacent slots work.
+    let mut overlap_storage = AlignedStructBytes([0x5a; 128]);
+    let before = overlap_storage.0;
+    let same = overlap_storage.0.as_mut_ptr();
+    assert_eq!(
+        tmsl_dataset_count_by_period(
+            dataset,
+            -1,
+            20,
+            10,
+            same as *mut *mut TmslPeriodCount,
+            same as *mut usize,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(overlap_storage.0, before);
+    assert!(error_text(&err).contains("overlap"));
+
+    let mut adjacent_storage = AlignedStructBytes([0x5a; 128]);
+    let base = adjacent_storage.0.as_mut_ptr();
+    let adjacent_array = base as *mut *mut TmslPeriodCount;
+    let adjacent_len = unsafe { base.add(8) } as *mut usize;
+    assert_eq!(
+        tmsl_dataset_count_by_period(
+            dataset,
+            -1,
+            20,
+            10,
+            adjacent_array,
+            adjacent_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "adjacent slots failed: {}",
+        error_text(&err)
+    );
+    let adjacent_rows = unsafe { *adjacent_array };
+    assert_eq!(unsafe { *adjacent_len }, 3);
+    tmsl_data_free(adjacent_rows.cast::<c_void>());
+
+    close_dataset(dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}
+
+#[test]
+fn cffi_period_count_bitwise_filters() {
+    let (_tmp, kind, store, mut err) = open_cffi_store();
+    let config = index_filter_config(8);
+    let dataset = create_dataset(
+        store,
+        &kind,
+        "period-count-bitwise",
+        &config,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(!dataset.is_null(), "create failed: {}", error_text(&err));
+
+    write_indexed(dataset, -1, b"a", &(1u64 << 63).to_le_bytes(), &mut err);
+    write_indexed(dataset, 0, b"b", &0u64.to_le_bytes(), &mut err);
+    write_indexed(
+        dataset,
+        20,
+        b"c",
+        &((1u64 << 63) | 1).to_le_bytes(),
+        &mut err,
+    );
+
+    // Exact high-bit u64 mask matches -1 and 20 and omits bucket 0.
+    let all_set = unsafe {
+        compile_json(
+            dataset,
+            br#"{"<Q0":{"$bitsAllSet":9223372036854775808}}"#,
+            &mut err,
+        )
+    };
+    assert!(!all_set.is_null(), "compile failed: {}", error_text(&err));
+    let mut rows = 0xdead_beef as *mut TmslPeriodCount;
+    let mut rows_len = 77usize;
+    assert_eq!(
+        tmsl_dataset_count_by_period_with_index_filter(
+            dataset,
+            -1,
+            20,
+            10,
+            all_set,
+            &mut rows,
+            &mut rows_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0,
+        "filtered count_by_period failed: {}",
+        error_text(&err)
+    );
+    assert_period_rows(rows, rows_len, &[(-10, 1), (20, 1)]);
+
+    // High bit expressed as a bit-position array with $bitsAnySet.
+    let any_set = unsafe { compile_json(dataset, br#"{"<Q0":{"$bitsAnySet":[63]}}"#, &mut err) };
+    assert!(!any_set.is_null(), "compile failed: {}", error_text(&err));
+    rows = 0xdead_beef as *mut TmslPeriodCount;
+    rows_len = 77;
+    assert_eq!(
+        tmsl_dataset_count_by_period_with_index_filter(
+            dataset,
+            -1,
+            20,
+            10,
+            any_set,
+            &mut rows,
+            &mut rows_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0
+    );
+    assert_period_rows(rows, rows_len, &[(-10, 1), (20, 1)]);
+
+    // $bitsAllClear on the high bit matches only the zero value.
+    let all_clear = unsafe {
+        compile_json(
+            dataset,
+            br#"{"<Q0":{"$bitsAllClear":9223372036854775808}}"#,
+            &mut err,
+        )
+    };
+    assert!(!all_clear.is_null(), "compile failed: {}", error_text(&err));
+    rows = 0xdead_beef as *mut TmslPeriodCount;
+    rows_len = 77;
+    assert_eq!(
+        tmsl_dataset_count_by_period_with_index_filter(
+            dataset,
+            -1,
+            20,
+            10,
+            all_clear,
+            &mut rows,
+            &mut rows_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0
+    );
+    assert_period_rows(rows, rows_len, &[(0, 1)]);
+
+    // $bitsAnyClear on high bit + bit 0 matches -1 and 0, omitting 20.
+    let any_clear = unsafe {
+        compile_json(
+            dataset,
+            br#"{"<Q0":{"$bitsAnyClear":9223372036854775809}}"#,
+            &mut err,
+        )
+    };
+    assert!(!any_clear.is_null(), "compile failed: {}", error_text(&err));
+    rows = 0xdead_beef as *mut TmslPeriodCount;
+    rows_len = 77;
+    assert_eq!(
+        tmsl_dataset_count_by_period_with_index_filter(
+            dataset,
+            -1,
+            20,
+            10,
+            any_clear,
+            &mut rows,
+            &mut rows_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0
+    );
+    assert_period_rows(rows, rows_len, &[(-10, 1), (0, 1)]);
+
+    // Non-matching filter yields empty success with NULL and zero outputs.
+    let none = unsafe { compile_json(dataset, br#"{"<Q0":{"$bitsAllSet":2}}"#, &mut err) };
+    assert!(!none.is_null(), "compile failed: {}", error_text(&err));
+    rows = 0xdead_beef as *mut TmslPeriodCount;
+    rows_len = 77;
+    assert_eq!(
+        tmsl_dataset_count_by_period_with_index_filter(
+            dataset,
+            100,
+            200,
+            10,
+            none,
+            &mut rows,
+            &mut rows_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        0
+    );
+    assert_period_rows(rows, rows_len, &[]);
+
+    // Invalid period preserves outputs even with a compiled filter and reversed range.
+    for (start, end, period) in [(-1i64, 20i64, 0i64), (20, -1, -10)] {
+        rows = 0xdead_beef as *mut TmslPeriodCount;
+        rows_len = 77;
+        assert_eq!(
+            tmsl_dataset_count_by_period_with_index_filter(
+                dataset,
+                start,
+                end,
+                period,
+                all_set,
+                &mut rows,
+                &mut rows_len,
+                err.as_mut_ptr(),
+                err.len(),
+            ),
+            -1
+        );
+        assert_eq!(rows, 0xdead_beef as *mut TmslPeriodCount);
+        assert_eq!(rows_len, 77);
+    }
+
+    // Null filter fails and preserves outputs.
+    rows = 0xdead_beef as *mut TmslPeriodCount;
+    rows_len = 77;
+    assert_eq!(
+        tmsl_dataset_count_by_period_with_index_filter(
+            dataset,
+            -1,
+            20,
+            10,
+            ptr::null_mut(),
+            &mut rows,
+            &mut rows_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(rows, 0xdead_beef as *mut TmslPeriodCount);
+    assert_eq!(rows_len, 77);
+    assert!(error_text(&err).contains("compiled index filter is null"));
+
+    // Wrong-width filters fail even for reversed ranges and preserve outputs.
+    let narrow_config = index_filter_config(4);
+    let narrow = create_dataset(
+        store,
+        &kind,
+        "period-count-bitwise-narrow",
+        &narrow_config,
+        CreatePath::Config,
+        &mut err,
+    );
+    assert!(!narrow.is_null(), "create failed: {}", error_text(&err));
+    rows = 0xdead_beef as *mut TmslPeriodCount;
+    rows_len = 77;
+    assert_eq!(
+        tmsl_dataset_count_by_period_with_index_filter(
+            narrow,
+            20,
+            -1,
+            10,
+            all_set,
+            &mut rows,
+            &mut rows_len,
+            err.as_mut_ptr(),
+            err.len(),
+        ),
+        -1
+    );
+    assert_eq!(rows, 0xdead_beef as *mut TmslPeriodCount);
+    assert_eq!(rows_len, 77);
+    assert!(error_text(&err).contains("does not match"));
+
+    // The shared JSON parser forwards bitwise errors to the core compiler.
+    let invalid_position =
+        unsafe { compile_json(dataset, br#"{"B0":{"$bitsAnySet":[8]}}"#, &mut err) };
+    assert!(invalid_position.is_null(), "invalid bit position must fail");
+    assert!(error_text(&err).contains("bitsAnySet"));
+    let invalid_signed = unsafe { compile_json(dataset, br#"{"b0":{"$bitsAllSet":1}}"#, &mut err) };
+    assert!(invalid_signed.is_null(), "signed bitwise field must fail");
+    assert!(error_text(&err).contains("unsigned integer field"));
+
+    tmsl_compiled_index_filter_free(all_set);
+    tmsl_compiled_index_filter_free(any_set);
+    tmsl_compiled_index_filter_free(all_clear);
+    tmsl_compiled_index_filter_free(any_clear);
+    tmsl_compiled_index_filter_free(none);
+    close_dataset(narrow, &mut err);
+    close_dataset(dataset, &mut err);
+    assert_eq!(tmsl_store_close(store, err.as_mut_ptr(), err.len()), 0);
+}

@@ -37,6 +37,12 @@ pub struct LengthEntry {
 }
 
 #[derive(Debug, Clone)]
+pub struct PeriodCount {
+    pub period_start: i64,
+    pub count: u64,
+}
+
+#[derive(Debug, Clone)]
 pub struct QueueConsumerInfo {
     pub group_name: String,
     pub running_expired_seconds: u64,
@@ -1022,6 +1028,51 @@ impl DatasetBridge {
         u64::try_from(count).map_err(|_| TmslError::InvalidData {
             message: "count exceeds u64 range".to_string(),
         })
+    }
+
+    pub fn count_by_period(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        period: i64,
+    ) -> Result<Vec<PeriodCount>, TmslError> {
+        let counts = self.inner.count_by_period(start_ts, end_ts, period)?;
+        counts
+            .into_iter()
+            .map(|(period_start, count)| {
+                let count = u64::try_from(count).map_err(|_| TmslError::InvalidData {
+                    message: "period count exceeds u64 range".to_string(),
+                })?;
+                Ok(PeriodCount {
+                    period_start,
+                    count,
+                })
+            })
+            .collect()
+    }
+
+    pub fn count_by_period_with_index_filter(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        period: i64,
+        index_filter: Arc<CompiledIndexFilterBridge>,
+    ) -> Result<Vec<PeriodCount>, TmslError> {
+        let counts = self
+            .inner
+            .count_by_period_with_index_filter(start_ts, end_ts, period, index_filter.filter())?;
+        counts
+            .into_iter()
+            .map(|(period_start, count)| {
+                let count = u64::try_from(count).map_err(|_| TmslError::InvalidData {
+                    message: "period count exceeds u64 range".to_string(),
+                })?;
+                Ok(PeriodCount {
+                    period_start,
+                    count,
+                })
+            })
+            .collect()
     }
 
     pub fn query(

@@ -23,6 +23,7 @@
 | JAVA-11 | Index filter 查询 | ✅ 完成 | `compileIndexFilter` + 5 filtered queries, 123 tests |
 | JAVA-12 | Index struct codec | ✅ 完成 | `compileIndexStruct` + detached `CompiledIndexStruct`, `IndexStructTest` |
 | JAVA-13 | Index data partial I/O | ✅ 完成 | `readIndexData` / `readLatestIndexData` / `writeIndexData`, `IndexDataRecord` |
+| JAVA-14 | 周期计数与位过滤 | ✅ 完成 | `countByPeriod*`, `PeriodCount`, 位操作符 Java 输入测试 |
 
 当前所有阶段已完成。`IndexStructTest` 覆盖 boxed/BigInteger 映射、字节序、生命周期与错误路径；`IndexDataTest` 覆盖只读索引读取、部分覆盖、零宽索引与错误路径；完整测试集由发布流程统一运行。
 
@@ -614,6 +615,37 @@ wrapper/java/
 
 - 三个索引专用 API 的 Java 测试通过。
 - 旧公开签名保持不变。
+
+---
+
+## Phase JAVA-14: 周期计数与位过滤
+
+文件:
+
+- Create: `src/main/java/io/github/snower/timslite/PeriodCount.java`
+- Modify: `src/main/java/io/github/snower/timslite/Dataset.java`
+- Modify: `native/src/timslite.udl`
+- Modify: `native/src/bridge.rs`
+- Modify: `native/src/lib.rs`
+- Regenerate: `generated/uniffi/io/github/snower/timslite/uniffi/timslite.kt`
+- Create: `src/test/java/io/github/snower/timslite/PeriodCountTest.java`
+- Create: `src/test/java/io/github/snower/timslite/BitwiseFilterTest.java`
+- Modify: `design.md`, `plan.md`, `README.md`
+
+任务:
+
+- [x] 先写失败测试: `countByPeriod` / `countByPeriodWithIndexFilter` 的 `-1`、`0`、`20` 周期 `10` 场景、空/反向/无效周期、过滤桶省略、filter 宽度不匹配和 retention。
+- [x] UDL/bridge 暴露 `PeriodCount` 和两个周期计数方法，native 侧将 count checked 转换为 signed `i64`。
+- [x] Java facade 返回 `List<PeriodCount>`，提供 `getPeriodStart()` / `getCount()`，保留现有标量 `count` 和错误映射。
+- [x] 通过 Java filter 文档验证 `$bitsAllClear`、`$bitsAllSet`、`$bitsAnyClear`、`$bitsAnySet`，覆盖 `Q` 字段 bit 63 / `BigInteger` 掩码与位位置数组。
+- [x] 使用仓库 Maven/bindgen 构建路径重新生成 tracked Kotlin bindings，并清理生成文件尾随空白（不改变 token）。
+- [x] 运行 focused Maven tests 与 `cargo check --manifest-path wrapper/java/native/Cargo.toml`。
+
+验收标准:
+
+- `BitwiseFilterTest` 与 `PeriodCountTest` 全部通过，旧公开 API 不变。
+- `timslite.kt` 仅包含新增签名/类型对应的 token 变化。
+- 未修改其他 wrapper 或 root crate。
 
 ---
 

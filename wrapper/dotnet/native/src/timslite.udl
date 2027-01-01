@@ -147,6 +147,11 @@ dictionary LengthEntry {
     u32 length;
 };
 
+dictionary PeriodCount {
+    i64 period_start;
+    u64 count;
+};
+
 dictionary JournalIndexInfo {
     i64 timestamp;
     u64 block_offset;
@@ -283,6 +288,10 @@ interface DatasetBridge {
     u64 count(i64 start_ts, i64 end_ts);
     [Throws=TmslError]
     u64 count_with_index_filter(i64 start_ts, i64 end_ts, CompiledIndexFilterBridge index_filter);
+    [Throws=TmslError]
+    sequence<PeriodCount> count_by_period(i64 start_ts, i64 end_ts, i64 period);
+    [Throws=TmslError]
+    sequence<PeriodCount> count_by_period_with_index_filter(i64 start_ts, i64 end_ts, i64 period, CompiledIndexFilterBridge index_filter);
     [Throws=TmslError]
     sequence<Record> query(i64 start_ts, i64 end_ts);
     [Throws=TmslError]

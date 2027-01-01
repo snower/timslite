@@ -347,6 +347,283 @@ public class IndexFilterTests : IDisposable
         Assert.Equal(-1, _dataset.ReadWithIndexFilter(-1, filter)!.Timestamp);
     }
 
+    [Fact]
+    public void PeriodCounts_HandleNegativeTimestampsGapsInclusiveEndAndFilters()
+    {
+        for (byte continuous = 0; continuous <= 1; continuous++)
+        {
+            string name = $"period_{continuous}";
+            _store.CreateDataset(
+                name,
+                "filter",
+                new CreateDatasetOptions
+                {
+                    Config = new DatasetConfig
+                    {
+                        IndexDataSize = 8,
+                        IndexContinuous = continuous,
+                    },
+                }
+            );
+            using var ds = _store.OpenDataset(name, "filter");
+            ds.WriteWithIndexData(-1, Encoding.UTF8.GetBytes("neg"), U64(1));
+            ds.WriteWithIndexData(0, Encoding.UTF8.GetBytes("zero"), U64(0));
+            ds.WriteWithIndexData(20, Encoding.UTF8.GetBytes("twenty"), U64(1));
+
+            var rows = ds.CountByPeriod(-1, 20, 10);
+            Assert.Equal(new (long, ulong)[] { (-10, 1), (0, 1), (20, 1) }, PeriodPairs(rows));
+            Assert.Equal(new (long, ulong)[] { (20, 1) }, PeriodPairs(ds.CountByPeriod(20, 20, 10)));
+            Assert.Empty(ds.CountByPeriod(1, 19, 10)); // gap omitted
+            Assert.Empty(ds.CountByPeriod(20, -1, 10)); // reversed range
+            Assert.Empty(ds.CountByPeriod(21, 100, 10)); // no records
+
+            using var filter = ds.CompileIndexFilter(
+                FieldBitsFilter("<Q0", "$bitsAnySet", new object[] { 0 })
+            );
+            Assert.Equal(
+                new (long, ulong)[] { (-10, 1), (20, 1) },
+                PeriodPairs(ds.CountByPeriodWithIndexFilter(-1, 20, 10, filter))
+            );
+            Assert.Empty(ds.CountByPeriodWithIndexFilter(1, 19, 10, filter));
+            Assert.Empty(ds.CountByPeriodWithIndexFilter(20, -1, 10, filter));
+        }
+    }
+
+    [Fact]
+    public void PeriodCounts_RejectInvalidPeriodEvenForReversedAndEmptyRanges()
+    {
+        using var filter = _dataset.CompileIndexFilter(U64Filter(1));
+        foreach (long period in new[] { 0L, -1L, long.MinValue })
+        {
+            Assert.Equal(
+                TmslErrorCode.InvalidData,
+                Assert.Throws<TmslException>(() => _dataset.CountByPeriod(20, -1, period)).Code
+            );
+            Assert.Equal(
+                TmslErrorCode.InvalidData,
+                Assert.Throws<TmslException>(() => _dataset.CountByPeriod(0, 0, period)).Code
+            );
+            Assert.Equal(
+                TmslErrorCode.InvalidData,
+                Assert.Throws<TmslException>(() =>
+                    _dataset.CountByPeriodWithIndexFilter(20, -1, period, filter)
+                ).Code
+            );
+            Assert.Equal(
+                TmslErrorCode.InvalidData,
+                Assert.Throws<TmslException>(() =>
+                    _dataset.CountByPeriodWithIndexFilter(0, 0, period, filter)
+                ).Code
+            );
+        }
+    }
+
+    [Fact]
+    public void PeriodCounts_FilterWidthMismatchErrorsForReversedAndEmptyRanges()
+    {
+        using var filter = _dataset.CompileIndexFilter(
+            FieldBitsFilter("<Q0", "$bitsAllSet", 1UL << 63)
+        );
+        _store.CreateDataset(
+            "narrow",
+            "filter",
+            new CreateDatasetOptions { Config = new DatasetConfig { IndexDataSize = 4 } }
+        );
+        using var narrow = _store.OpenDataset("narrow", "filter");
+
+        Assert.Equal(
+            TmslErrorCode.InvalidData,
+            Assert.Throws<TmslException>(() =>
+                narrow.CountByPeriodWithIndexFilter(1, 1, 10, filter)
+            ).Code
+        );
+        Assert.Equal(
+            TmslErrorCode.InvalidData,
+            Assert.Throws<TmslException>(() =>
+                narrow.CountByPeriodWithIndexFilter(20, -1, 10, filter)
+            ).Code
+        );
+    }
+
+    [Fact]
+    public void PeriodCounts_NullDisposedFilterAndClosedDatasetFollowCountConventions()
+    {
+        Assert.Throws<ArgumentNullException>(() =>
+            _dataset.CountByPeriodWithIndexFilter(0, 0, 10, null!)
+        );
+
+        var filter = _dataset.CompileIndexFilter(U64Filter(1));
+        filter.Dispose();
+        Assert.Throws<ObjectDisposedException>(() =>
+            _dataset.CountByPeriodWithIndexFilter(0, 0, 10, filter)
+        );
+
+        using var liveFilter = _dataset.CompileIndexFilter(U64Filter(1));
+        _store.CreateDataset(
+            "period_closed",
+            "filter",
+            new CreateDatasetOptions { Config = new DatasetConfig { IndexDataSize = 8 } }
+        );
+        var closed = _store.OpenDataset("period_closed", "filter");
+        closed.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => closed.CountByPeriod(0, 0, 10));
+        Assert.Throws<ObjectDisposedException>(() =>
+            closed.CountByPeriodWithIndexFilter(0, 0, 10, liveFilter)
+        );
+    }
+
+    [Fact]
+    public void BitwiseFilters_AllFourOperatorsViaDocumentsMatchCoreSemantics()
+    {
+        _store.CreateDataset(
+            "flags",
+            "filter",
+            new CreateDatasetOptions { Config = new DatasetConfig { IndexDataSize = 1 } }
+        );
+        using var flags = _store.OpenDataset("flags", "filter");
+        foreach (var (ts, value) in new (long, byte)[] { (10, 0), (11, 1), (12, 9) })
+        {
+            flags.WriteWithIndexData(ts, Encoding.UTF8.GetBytes("x"), new[] { value });
+        }
+
+        var expected = new (string Operator, long[] Timestamps)[]
+        {
+            ("$bitsAllClear", new long[] { 10 }),
+            ("$bitsAllSet", new long[] { 12 }),
+            ("$bitsAnyClear", new long[] { 10, 11 }),
+            ("$bitsAnySet", new long[] { 11, 12 }),
+        };
+        foreach (var (opName, timestamps) in expected)
+        {
+            foreach (object operand in new object[] { 9, new object[] { 0, 3, 0 } })
+            {
+                using var filter = flags.CompileIndexFilter(
+                    FieldBitsFilter("B0", opName, operand)
+                );
+                var periodRows = new (long, ulong)[timestamps.Length];
+                for (int i = 0; i < timestamps.Length; i++)
+                {
+                    periodRows[i] = (timestamps[i], 1);
+                }
+                Assert.Equal(
+                    (ulong)timestamps.Length,
+                    flags.CountWithIndexFilter(10, 12, filter)
+                );
+                Assert.Equal(
+                    periodRows,
+                    PeriodPairs(flags.CountByPeriodWithIndexFilter(10, 12, 1, filter))
+                );
+                Assert.Equal(
+                    timestamps,
+                    Timestamps(flags.QueryWithIndexFilter(10, 12, filter))
+                );
+            }
+        }
+    }
+
+    [Fact]
+    public void BitwiseFilters_PreserveHighU64BitAndRejectInvalidDocuments()
+    {
+        ulong high = 1UL << 63;
+        _dataset.WriteWithIndexData(-1, Encoding.UTF8.GetBytes("a"), U64(high));
+        _dataset.WriteWithIndexData(0, Encoding.UTF8.GetBytes("b"), U64(1));
+        _dataset.WriteWithIndexData(20, Encoding.UTF8.GetBytes("c"), U64(high | 1));
+
+        Assert.Equal(
+            new (long, ulong)[] { (-10, 1), (0, 1), (20, 1) },
+            PeriodPairs(_dataset.CountByPeriod(-1, 20, 10))
+        );
+
+        foreach (object operand in new object[] { high, new object[] { 63 } })
+        {
+            using var allSet = _dataset.CompileIndexFilter(
+                FieldBitsFilter("<Q0", "$bitsAllSet", operand)
+            );
+            using var anySet = _dataset.CompileIndexFilter(
+                FieldBitsFilter("<Q0", "$bitsAnySet", operand)
+            );
+            using var allClear = _dataset.CompileIndexFilter(
+                FieldBitsFilter("<Q0", "$bitsAllClear", operand)
+            );
+            using var anyClear = _dataset.CompileIndexFilter(
+                FieldBitsFilter("<Q0", "$bitsAnyClear", operand)
+            );
+
+            foreach (var filter in new[] { allSet, anySet })
+            {
+                Assert.Equal(2UL, _dataset.CountWithIndexFilter(-1, 20, filter));
+                Assert.Equal(
+                    new (long, ulong)[] { (-10, 1), (20, 1) },
+                    PeriodPairs(_dataset.CountByPeriodWithIndexFilter(-1, 20, 10, filter))
+                );
+                Assert.Equal(new long[] { -1, 20 }, Timestamps(_dataset.QueryWithIndexFilter(-1, 20, filter)));
+            }
+            foreach (var filter in new[] { allClear, anyClear })
+            {
+                Assert.Equal(1UL, _dataset.CountWithIndexFilter(-1, 20, filter));
+                Assert.Equal(
+                    new (long, ulong)[] { (0, 1) },
+                    PeriodPairs(_dataset.CountByPeriodWithIndexFilter(-1, 20, 10, filter))
+                );
+                Assert.Equal(new long[] { 0 }, Timestamps(_dataset.QueryWithIndexFilter(-1, 20, filter)));
+            }
+        }
+
+        using var empty = _dataset.CompileIndexFilter(
+            FieldBitsFilter("<Q0", "$bitsAllSet", 1UL << 62)
+        );
+        Assert.Empty(_dataset.QueryWithIndexFilter(-1, 20, empty));
+        Assert.Equal(0UL, _dataset.CountWithIndexFilter(-1, 20, empty));
+        Assert.Empty(_dataset.CountByPeriodWithIndexFilter(-1, 20, 10, empty));
+
+        Assert.Equal(
+            TmslErrorCode.InvalidData,
+            Assert.Throws<TmslException>(() =>
+                _dataset.CompileIndexFilter(FieldBitsFilter("B0", "$bitsAnySet", -1L))
+            ).Code
+        );
+        Assert.Equal(
+            TmslErrorCode.InvalidData,
+            Assert.Throws<TmslException>(() =>
+                _dataset.CompileIndexFilter(FieldBitsFilter("B0", "$bitsAllSet", 256))
+            ).Code
+        );
+        Assert.Equal(
+            TmslErrorCode.InvalidData,
+            Assert.Throws<TmslException>(() =>
+                _dataset.CompileIndexFilter(FieldBitsFilter("<q0", "$bitsAllSet", 1))
+            ).Code
+        );
+        Assert.Equal(
+            TmslErrorCode.InvalidData,
+            Assert.Throws<TmslException>(() =>
+                _dataset.CompileIndexFilter(FieldBitsFilter("B0", "$bitsAllSet", 1.0))
+            ).Code
+        );
+    }
+
+    private static Dictionary<string, object?> FieldBitsFilter(
+        string field,
+        string opName,
+        object operand
+    )
+    {
+        return new Dictionary<string, object?>
+        {
+            [field] = new Dictionary<string, object?> { [opName] = operand },
+        };
+    }
+
+    private static (long PeriodStart, ulong Count)[] PeriodPairs(IReadOnlyList<PeriodCount> rows)
+    {
+        var pairs = new (long, ulong)[rows.Count];
+        for (int i = 0; i < rows.Count; i++)
+        {
+            pairs[i] = (rows[i].PeriodStart, rows[i].Count);
+        }
+        return pairs;
+    }
+
     private static long[] Timestamps(IReadOnlyList<Record> records)
     {
         var timestamps = new long[records.Count];

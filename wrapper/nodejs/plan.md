@@ -570,6 +570,37 @@ wrapper/nodejs/
 
 ---
 
+## Phase NODE-14: 按周期计数与位操作符过滤
+
+文件:
+
+- Modify: `wrapper/nodejs/src/dataset.rs`
+- Modify: `wrapper/nodejs/index.d.ts`
+- Modify: `wrapper/nodejs/tests/index-filter.test.ts`
+- Modify: `wrapper/nodejs/README.md`
+- Modify: `wrapper/nodejs/design.md`
+- Regenerate (untracked): `wrapper/nodejs/auto-generated.d.ts`
+
+任务:
+
+- [x] 实现 `Dataset.countByPeriod(startTs, endTs, period)` 与 `countByPeriodWithIndexFilter(...)`。
+  - 三个时间戳参数要求 `bigint`, 直接转发 Rust `count_by_period*`。
+  - 返回 `[bigint, number][]`, count 复用 `Number.MAX_SAFE_INTEGER` 校验。
+- [x] 复用现有 index filter 转换支持 `$bitsAllClear`、`$bitsAllSet`、`$bitsAnyClear`、`$bitsAnySet`。
+- [x] 添加测试:
+  - 负时间戳零对齐、包含结束时间、空周期省略及反向区间为空。
+  - 高位 bit 过滤 (bigint 与 bit-position 数组)、四个位操作符。
+  - 无效 period 与跨数据宽度 filter 均报 `TMSL_INVALID_DATA`。
+- [x] 验证:
+  - `npx napi build --platform --no-js --dts auto-generated.d.ts`
+  - `node --import tsx --test tests/index-filter.test.ts`
+
+验收标准:
+
+- Node 用户可直接按周期统计可见记录并复用现有编译过滤句柄, 保持 64 位整数精度与现有错误约定。
+
+---
+
 ## 回归验证清单
 
 实现完成前不得声称完成, 除非以下验证已跑通或明确记录无法运行原因:

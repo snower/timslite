@@ -484,6 +484,91 @@ public sealed class Dataset : IDisposable
         }
     }
 
+    /// <summary>
+    /// Count visible records grouped into fixed-width periods across the inclusive range
+    /// without reading data segments.
+    /// </summary>
+    /// <remarks>
+    /// Rows are ascending by period start and omit empty periods. The period uses the
+    /// dataset timestamp units and buckets align at zero; negative timestamps align
+    /// downward, so <c>-1</c> with period <c>10</c> starts at <c>-10</c>.
+    /// </remarks>
+    /// <exception cref="ObjectDisposedException">This dataset is closed.</exception>
+    /// <exception cref="TmslException">
+    /// <see cref="TmslErrorCode.InvalidData"/> when the period is not positive or a period
+    /// start exceeds the timestamp range.
+    /// </exception>
+    public IReadOnlyList<PeriodCount> CountByPeriod(long startTs, long endTs, long period)
+    {
+        CheckNotClosed();
+        try
+        {
+            var results = _bridge!.CountByPeriod(startTs, endTs, period);
+            var counts = new PeriodCount[results.Length];
+            for (int i = 0; i < results.Length; i++)
+            {
+                var r = results[i];
+                counts[i] = new PeriodCount(r.PeriodStart, r.Count);
+            }
+            return counts;
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
+    /// <summary>
+    /// Count visible records whose index data matches a compiled filter, grouped into
+    /// fixed-width periods across the inclusive range without reading data segments.
+    /// </summary>
+    /// <remarks>
+    /// Rows are ascending by period start and omit empty periods. The filter width must
+    /// match this dataset's index-data width, and validation still applies to reversed
+    /// and empty ranges.
+    /// </remarks>
+    /// <exception cref="ArgumentNullException"><paramref name="indexFilter"/> is null.</exception>
+    /// <exception cref="ObjectDisposedException">
+    /// This dataset is closed or <paramref name="indexFilter"/> is released.
+    /// </exception>
+    /// <exception cref="TmslException">
+    /// <see cref="TmslErrorCode.InvalidData"/> when the period is not positive, the filter
+    /// width does not match, or a period start exceeds the timestamp range.
+    /// </exception>
+    public IReadOnlyList<PeriodCount> CountByPeriodWithIndexFilter(
+        long startTs,
+        long endTs,
+        long period,
+        CompiledIndexFilter indexFilter
+    )
+    {
+        CheckNotClosed();
+        if (indexFilter is null)
+        {
+            throw new ArgumentNullException(nameof(indexFilter));
+        }
+        try
+        {
+            var results = _bridge!.CountByPeriodWithIndexFilter(
+                startTs,
+                endTs,
+                period,
+                indexFilter.Bridge
+            );
+            var counts = new PeriodCount[results.Length];
+            for (int i = 0; i < results.Length; i++)
+            {
+                var r = results[i];
+                counts[i] = new PeriodCount(r.PeriodStart, r.Count);
+            }
+            return counts;
+        }
+        catch (uniffi.timslite.TmslException e)
+        {
+            throw TmslException.FromUniFFI(e);
+        }
+    }
+
     public IReadOnlyList<Record> Query(long startTs, long endTs)
     {
         CheckNotClosed();

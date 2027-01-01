@@ -367,10 +367,13 @@ cargo test --manifest-path wrapper/cffi/Cargo.toml -- --test-threads=1
 - Store lifecycle: `tmsl_store_open`, `tmsl_store_open_with_config`, `tmsl_store_close`。
 - Dataset lifecycle: `tmsl_dataset_create`, `tmsl_dataset_create_with_config`, `tmsl_dataset_open`, `tmsl_dataset_close`, `tmsl_dataset_drop`。
 - Data operations: `tmsl_dataset_write`, `tmsl_dataset_append`, `tmsl_dataset_delete`, `tmsl_dataset_read`, `tmsl_dataset_query`。
+- Period counts: `tmsl_dataset_count_by_period`, `tmsl_dataset_count_by_period_with_index_filter`。只返回非空周期；用 `tmsl_data_free` 释放返回数组。
 - Queue operations: `tmsl_queue_open`, `tmsl_queue_consumer_open`, `tmsl_queue_poll`, `tmsl_queue_ack`。
 - Background helpers: `tmsl_store_tick_background_tasks`, `tmsl_store_next_background_delay`。
 
 read/query/queue API 返回的 buffer 必须使用头文件中声明的 timslite free 函数释放。
+
+C、Python、Node.js、Java 和 .NET 均支持[周期计数和四个位过滤操作符](docs/superpowers/specs/2027-01-01-wrapper-period-count-bitwise-design.md)，不会为计数去读取记录正文。
 
 ## Python Wrapper
 

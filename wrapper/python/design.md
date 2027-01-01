@@ -387,10 +387,12 @@ class Dataset:
         """Compile a reusable filter against this dataset's index width.
 
         ``index_filter`` is a nested ``dict``/``list`` document using the core
-        query/field operator grammar. Integers map to exact ``i64``/``u64``
-        values, floats to finite ``f64`` values; booleans, invalid types,
-        cycles, non-finite floats and over-deep documents raise
-        ``TmslInvalidDataError`` with a document path.
+        query/field operator grammar. Unsigned integer fields also accept
+        ``$bitsAllClear``, ``$bitsAllSet``, ``$bitsAnyClear`` and
+        ``$bitsAnySet`` with an integer mask or a bit-position list. Integers
+        map to exact ``i64``/``u64`` values, floats to finite ``f64`` values;
+        booleans, invalid types, cycles, non-finite floats and over-deep
+        documents raise ``TmslInvalidDataError`` with a document path.
         """
 
     def query_with_index_filter(
@@ -417,6 +419,25 @@ class Dataset:
         self, start_ts: int, end_ts: int, index_filter: CompiledIndexFilter
     ) -> list[tuple[int, int]]:
         """Filtered counterpart of ``query_length_all``; collects all results."""
+
+    def count_by_period(
+        self, start_ts: int, end_ts: int, period: int
+    ) -> list[tuple[int, int]]:
+        """Count visible records per zero-aligned period without reading data.
+
+        Returns ascending nonempty ``(period_start, count)`` rows. ``period``
+        must be positive; negative timestamps align downward (for example -1
+        with period 10 belongs to period start -10).
+        """
+
+    def count_by_period_with_index_filter(
+        self,
+        start_ts: int,
+        end_ts: int,
+        period: int,
+        index_filter: CompiledIndexFilter,
+    ) -> list[tuple[int, int]]:
+        """Filtered counterpart of ``count_by_period``."""
 
     def open_dictionary(self, dictionary_name: str) -> DatasetDictionary:
         """Open or reuse a named dictionary owned by this dataset."""

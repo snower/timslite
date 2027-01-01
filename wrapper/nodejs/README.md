@@ -87,11 +87,18 @@ const lengths = indexed.queryLengthAllWithIndexFilter(0n, 100n, filter);
 const iter = indexed.queryWithIndexFilter(0n, 100n, filter);
 const record = indexed.readWithIndexFilter(1n, filter);
 const matched = indexed.countWithIndexFilter(0n, 100n, filter);
+
+const periods = indexed.countByPeriod(0n, 100n, 10n);
+const filteredPeriods = indexed.countByPeriodWithIndexFilter(0n, 100n, 10n, filter);
 ```
 
 Filtered point reads also include `readLatestWithIndexFilter`, `readExistWithIndexFilter`, and `readLengthWithIndexFilter`. The latest read does not fall back to an earlier match. `count` and `countWithIndexFilter` cover inclusive ranges without reading record data and return a `number`; values above `Number.MAX_SAFE_INTEGER` throw instead of rounding. Timestamps remain `bigint`.
 
+`countByPeriod` and `countByPeriodWithIndexFilter` take `bigint` timestamps and a signed `bigint` period, and return ascending nonempty `[periodStart, count]` rows (`periodStart` is `bigint`, `count` is a `number` with the same safe-integer check as `count`). Periods are aligned to zero, so period `10n` maps `-1n` to `-10n`; reversed ranges and no matches return `[]`, while a nonpositive period or cross-width filter throws `TMSL_INVALID_DATA`.
+
 Filters use a plain object/array document. Integral `number`s must stay within `Number.MAX_SAFE_INTEGER`; use `bigint` for the full `i64`/`u64` range. Fractional finite numbers are treated as floats. Invalid values, array holes, cycles, and cross-width reuse throw `TMSL_INVALID_DATA`.
+
+Unsigned `B`/`H`/`I`/`L`/`Q` fields support `$bitsAllClear`, `$bitsAllSet`, `$bitsAnyClear`, and `$bitsAnySet` with a nonnegative integer mask or an array of bit positions. Use `bigint` or a bit-position array (for example `{ "<Q0": { $bitsAllSet: [63] } }`) to select upper bits without JavaScript number rounding; signed fields, out-of-width masks or positions, and other invalid operands throw `TMSL_INVALID_DATA`.
 
 Sparse datasets accept out-of-order `write()` calls and backfill the missing index entry, so historical points appear in later data and length queries. `createDataset(..., { indexReservedSize })` tunes the sparse index tail reservation in bytes; omit it for the core default (1024 sparse, 0 continuous), or pass an explicit `0` to disable reservation. Continuous index mode rejects a nonzero reservation.
 

@@ -229,6 +229,33 @@ bound to the index width; reusing it on a dataset with a different
 
 The compiled filter also works with `readWithIndexFilter`, `readLatestWithIndexFilter`, `readExistWithIndexFilter`, and `readLengthWithIndexFilter`; the latest read does not fall back to an earlier match. `count` and `countWithIndexFilter` return a `long` for an inclusive range without reading record data.
 
+The existing filter document also accepts the bitwise operators `$bitsAllClear`, `$bitsAllSet`, `$bitsAnyClear` and `$bitsAnySet` on unsigned integer fields. Operands may be a nonnegative integer mask or an array of bit positions; use `BigInteger` (or a bit-position array) for bit 63 of a `Q` field to preserve full 64-bit precision.
+
+```java
+Map<String, Object> bitOperator = new HashMap<>();
+bitOperator.put("$bitsAllSet", BigInteger.ONE.shiftLeft(63));
+Map<String, Object> document = new HashMap<>();
+document.put("<Q0", bitOperator);
+```
+
+### Counting by Period
+
+Use `countByPeriod` or `countByPeriodWithIndexFilter` to count visible records in an inclusive range grouped into zero-aligned periods without reading record data:
+
+```java
+List<PeriodCount> counts = ds.countByPeriod(-1L, 20L, 10L);
+for (PeriodCount count : counts) {
+    long periodStart = count.getPeriodStart(); // -10, 0, 20 for matching records
+    long records = count.getCount();
+}
+
+try (CompiledIndexFilter filter = ds.compileIndexFilter(document)) {
+    List<PeriodCount> filtered = ds.countByPeriodWithIndexFilter(-1L, 20L, 10L, filter);
+}
+```
+
+Buckets are returned in ascending period-start order and omit empty periods. Negative timestamps align toward negative infinity, the range end is inclusive, retention still applies, and empty or reversed ranges return an empty list. A non-positive period or a filter width mismatch throws `InvalidDataException` even for reversed or empty ranges. A matching record whose period start does not fit in `long` also throws `InvalidDataException`.
+
 ### Encoding and Decoding Index Data Structs
 
 A compiled index struct binds an optional byte-order prefix plus fixed-width

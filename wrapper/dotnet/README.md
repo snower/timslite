@@ -176,7 +176,24 @@ the native limit are rejected before compilation. A `CompiledIndexFilter` is
 bound to its dataset's `IndexDataSize`; reusing it against a dataset with a
 different width fails with `InvalidData`.
 
+Bitwise predicates use the same field objects for unsigned `B`/`H`/`I`/`Q`
+fields (`L` is an `I` alias): `$bitsAllClear`, `$bitsAllSet`, `$bitsAnyClear`
+and `$bitsAnySet`. Each takes either an integer mask or an array of bit
+positions, numbered from the least significant bit `0`. Unsigned values keep
+the full `ulong` range, so a high-bit mask such as `1UL << 63` crosses the
+boundary without rounding. Signed or floating fields, out-of-range masks and
+invalid operands are rejected by the native compiler with `InvalidData`.
+
 The compiled filter also works with `ReadWithIndexFilter`, `ReadLatestWithIndexFilter`, `ReadExistWithIndexFilter`, and `ReadLengthWithIndexFilter`; the latest read does not fall back to an earlier match. `Count` and `CountWithIndexFilter` return a `ulong` for an inclusive range without reading record data.
+
+`CountByPeriod` and `CountByPeriodWithIndexFilter` group visible records into
+fixed-width periods over the inclusive range without reading record data. They
+return `IReadOnlyList<PeriodCount>` in ascending period order with empty periods
+omitted; `PeriodCount` exposes `long PeriodStart` and `ulong Count`. Periods use
+dataset timestamp units and align at zero, including negative timestamps (for
+example timestamp `-1` with period `10` starts at `-10`). Invalid periods
+(`period <= 0`) and filter-width mismatches fail with `InvalidData`, even for
+reversed or empty ranges.
 
 ## Index Struct Codec
 

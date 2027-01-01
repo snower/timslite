@@ -941,6 +941,10 @@ static class _UniFFILib {
 
 
 
+
+
+
+
     static _UniFFILib() {
         _UniFFILib.uniffiCheckContractApiVersion();
         _UniFFILib.uniffiCheckApiChecksums();
@@ -1110,6 +1114,28 @@ static class _UniFFILib {
     public static extern
 #endif
      ulong uniffi_timslite_dotnet_fn_method_datasetbridge_count(ulong @ptr,long @startTs,long @endTs,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     RustBuffer uniffi_timslite_dotnet_fn_method_datasetbridge_count_by_period(ulong @ptr,long @startTs,long @endTs,long @period,ref UniffiRustCallStatus _uniffi_out_err
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     RustBuffer uniffi_timslite_dotnet_fn_method_datasetbridge_count_by_period_with_index_filter(ulong @ptr,long @startTs,long @endTs,long @period,ulong @indexFilter,ref UniffiRustCallStatus _uniffi_out_err
     );
 
     #if NET8_0_OR_GREATER
@@ -2858,6 +2884,28 @@ static class _UniFFILib {
     [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
     public static extern
 #endif
+     ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_count_by_period(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
+     ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_count_by_period_with_index_filter(
+    );
+
+    #if NET8_0_OR_GREATER
+    [LibraryImport("timslite_dotnet")]
+    [UnmanagedCallConv(CallConvs = new[] { typeof(CallConvCdecl) })]
+    public static partial
+#else
+    [DllImport("timslite_dotnet", CallingConvention = CallingConvention.Cdecl)]
+    public static extern
+#endif
      ushort uniffi_timslite_dotnet_checksum_method_datasetbridge_count_with_index_filter(
     );
 
@@ -3797,6 +3845,18 @@ static class _UniFFILib {
             var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_count();
             if (checksum != 56153) {
                 throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_count` checksum `56153`, library returned `{checksum}`");
+            }
+        }
+        {
+            var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_count_by_period();
+            if (checksum != 2083) {
+                throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_count_by_period` checksum `2083`, library returned `{checksum}`");
+            }
+        }
+        {
+            var checksum = _UniFFILib.uniffi_timslite_dotnet_checksum_method_datasetbridge_count_by_period_with_index_filter();
+            if (checksum != 13825) {
+                throw new UniffiContractChecksumException($"uniffi.timslite: uniffi bindings expected function `uniffi_timslite_dotnet_checksum_method_datasetbridge_count_by_period_with_index_filter` checksum `13825`, library returned `{checksum}`");
             }
         }
         {
@@ -4844,6 +4904,10 @@ internal interface IDatasetBridge {
     /// <exception cref="TmslException"></exception>
     ulong Count(long @startTs, long @endTs);
     /// <exception cref="TmslException"></exception>
+    PeriodCount[] CountByPeriod(long @startTs, long @endTs, long @period);
+    /// <exception cref="TmslException"></exception>
+    PeriodCount[] CountByPeriodWithIndexFilter(long @startTs, long @endTs, long @period, CompiledIndexFilterBridge @indexFilter);
+    /// <exception cref="TmslException"></exception>
     ulong CountWithIndexFilter(long @startTs, long @endTs, CompiledIndexFilterBridge @indexFilter);
     /// <exception cref="TmslException"></exception>
     void Delete(long @timestamp);
@@ -5060,6 +5124,24 @@ internal class DatasetBridge : IDatasetBridge, IDisposable {
         return CallWithPointer(thisPtr => FfiConverterUInt64.INSTANCE.Lift(
     _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
     _UniFFILib.uniffi_timslite_dotnet_fn_method_datasetbridge_count(thisPtr, FfiConverterInt64.INSTANCE.Lower(@startTs), FfiConverterInt64.INSTANCE.Lower(@endTs), ref _status)
+)));
+    }
+
+
+    /// <exception cref="TmslException"></exception>
+    public PeriodCount[] CountByPeriod(long @startTs, long @endTs, long @period) {
+        return CallWithPointer(thisPtr => FfiConverterSequenceTypePeriodCount.INSTANCE.Lift(
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_timslite_dotnet_fn_method_datasetbridge_count_by_period(thisPtr, FfiConverterInt64.INSTANCE.Lower(@startTs), FfiConverterInt64.INSTANCE.Lower(@endTs), FfiConverterInt64.INSTANCE.Lower(@period), ref _status)
+)));
+    }
+
+
+    /// <exception cref="TmslException"></exception>
+    public PeriodCount[] CountByPeriodWithIndexFilter(long @startTs, long @endTs, long @period, CompiledIndexFilterBridge @indexFilter) {
+        return CallWithPointer(thisPtr => FfiConverterSequenceTypePeriodCount.INSTANCE.Lift(
+    _UniffiHelpers.RustCallWithError(FfiConverterTypeTmslError.INSTANCE, (ref UniffiRustCallStatus _status) =>
+    _UniFFILib.uniffi_timslite_dotnet_fn_method_datasetbridge_count_by_period_with_index_filter(thisPtr, FfiConverterInt64.INSTANCE.Lower(@startTs), FfiConverterInt64.INSTANCE.Lower(@endTs), FfiConverterInt64.INSTANCE.Lower(@period), FfiConverterTypeCompiledIndexFilterBridge.INSTANCE.Lower(@indexFilter), ref _status)
 )));
     }
 
@@ -7311,6 +7393,36 @@ class FfiConverterTypeLengthEntry: FfiConverterRustBuffer<LengthEntry> {
 
 
 
+internal record PeriodCount (
+    long PeriodStart,
+    ulong Count
+) {
+}
+
+class FfiConverterTypePeriodCount: FfiConverterRustBuffer<PeriodCount> {
+    public static FfiConverterTypePeriodCount INSTANCE = new FfiConverterTypePeriodCount();
+
+    public override PeriodCount Read(BigEndianStream stream) {
+        return new PeriodCount(
+            PeriodStart: FfiConverterInt64.INSTANCE.Read(stream),
+            Count: FfiConverterUInt64.INSTANCE.Read(stream)
+        );
+    }
+
+    public override int AllocationSize(PeriodCount value) {
+        return 0
+            + FfiConverterInt64.INSTANCE.AllocationSize(value.PeriodStart)
+            + FfiConverterUInt64.INSTANCE.AllocationSize(value.Count);
+    }
+
+    public override void Write(PeriodCount value, BigEndianStream stream) {
+            FfiConverterInt64.INSTANCE.Write(value.PeriodStart, stream);
+            FfiConverterUInt64.INSTANCE.Write(value.Count, stream);
+    }
+}
+
+
+
 internal record QueueConsumerConfig (
     ulong? RunningExpiredSeconds, 
     ushort? MaxRetryCount
@@ -8639,6 +8751,52 @@ class FfiConverterSequenceTypeLengthEntry: FfiConverterRustBuffer<LengthEntry[]>
 
         stream.WriteInt(value.Length);
         var writerFn = FfiConverterTypeLengthEntry.INSTANCE.Write;
+        value.ForEach(item => writerFn(item, stream));
+    }
+}
+
+
+
+
+class FfiConverterSequenceTypePeriodCount: FfiConverterRustBuffer<PeriodCount[]> {
+    public static FfiConverterSequenceTypePeriodCount INSTANCE = new FfiConverterSequenceTypePeriodCount();
+
+    public override PeriodCount[]  Read(BigEndianStream stream) {
+        var length = stream.ReadInt();
+        if (length == 0) {
+            return [];
+        }
+
+        var result = new PeriodCount[length];
+        var readFn = FfiConverterTypePeriodCount.INSTANCE.Read;
+        for (int i = 0; i < length; i++) {
+            result[i] = readFn(stream);
+        }
+        return result;
+    }
+
+    public override int AllocationSize(PeriodCount[]  value) {
+        var sizeForLength = 4;
+
+        // details/1-empty-list-as-default-method-parameter.md
+        if (value == null) {
+            return sizeForLength;
+        }
+
+        var allocationSizeFn = FfiConverterTypePeriodCount.INSTANCE.AllocationSize;
+        var sizeForItems = value.Sum(item => allocationSizeFn(item));
+        return sizeForLength + sizeForItems;
+    }
+
+    public override void Write(PeriodCount[] value, BigEndianStream stream) {
+        // details/1-empty-list-as-default-method-parameter.md
+        if (value == null) {
+            stream.WriteInt(0);
+            return;
+        }
+
+        stream.WriteInt(value.Length);
+        var writerFn = FfiConverterTypePeriodCount.INSTANCE.Write;
         value.ForEach(item => writerFn(item, stream));
     }
 }

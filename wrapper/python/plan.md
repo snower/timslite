@@ -21,6 +21,7 @@
 | PY-9 | Queue 模块 Python 包装 | ✅ 完成 | `src/queue.rs` — DatasetQueue + Consumer |
 | PY-10 | Queue poll callback 包装 | ✅ 完成 | `DatasetQueueConsumer.poll_callback`, `JournalQueueConsumer.poll_callback` |
 | PY-11 | Index-only index data I/O | ✅ 完成 | `read_index_data`, `read_latest_index_data`, `write_index_data` |
+| PY-12 | Period counts + bitwise filters | ✅ 完成 | `count_by_period`, `count_by_period_with_index_filter`; bitwise operators via existing filter conversion |
 
 **验证结果**:
 - ✅ `cargo clippy -- -D warnings` — wrapper crate 无警告

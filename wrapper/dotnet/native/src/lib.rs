@@ -10,9 +10,9 @@ pub use bridge::{
     CompiledIndexFilterBridge, CompiledIndexStructBridge, DatasetBridge, DatasetDictionaryBridge,
     DataSetInfo, DataSetInspectResult, DataSetState, IndexDataRecord, IndexStructValue,
     JournalIndexInfo,
-    JournalQueueBridge, JournalQueueConsumerBridge, JournalRecord, LengthEntry, QueueBridge,
-    QueueConsumerInfo, QueueConsumerInspectResult, QueueConsumerPendingEntry, QueueConsumerState,
-    Record, RecordWithIndexData, StoreBridge, TickResult,
+    JournalQueueBridge, JournalQueueConsumerBridge, JournalRecord, LengthEntry, PeriodCount,
+    QueueBridge, QueueConsumerInfo, QueueConsumerInspectResult, QueueConsumerPendingEntry,
+    QueueConsumerState, Record, RecordWithIndexData, StoreBridge, TickResult,
 };
 pub use config::{CreateDatasetOptions, DatasetConfig, QueueConsumerConfig, QueueConsumerOptions, StoreConfig};
 pub use errors::TmslError;

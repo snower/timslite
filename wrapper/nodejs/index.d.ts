@@ -182,6 +182,8 @@ export class Dataset {
   readLengthWithIndexFilter(timestamp: number | bigint, indexFilter: CompiledIndexFilter): number | null
   count(startTs: number | bigint, endTs: number | bigint): number
   countWithIndexFilter(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter): number
+  countByPeriod(startTs: bigint, endTs: bigint, period: bigint): Array<[bigint, number]>
+  countByPeriodWithIndexFilter(startTs: bigint, endTs: bigint, period: bigint, indexFilter: CompiledIndexFilter): Array<[bigint, number]>
   query(startTs: number | bigint, endTs: number | bigint): QueryIterator
   queryAll(startTs: number | bigint, endTs: number | bigint): Array<[bigint, Buffer]>
   queryExist(startTs: number | bigint, endTs: number | bigint): Buffer

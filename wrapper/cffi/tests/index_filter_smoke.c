@@ -30,6 +30,33 @@ static void check(int ok, const char* what) {
     }
 }
 
+static void check_period_filter(void* dataset, const char* json, int64_t start, int64_t end,
+                                int64_t period, size_t expected_len,
+                                const int64_t* expected_starts, const size_t* expected_counts) {
+    void* filter =
+        tmsl_dataset_compile_index_filter(dataset, json, strlen(json), err, sizeof err);
+    check(filter != NULL, "compile bitwise period filter");
+
+    TmslPeriodCount* rows = (TmslPeriodCount*)(uintptr_t)0x1;
+    size_t len = 77;
+    check(tmsl_dataset_count_by_period_with_index_filter(dataset, start, end, period, filter,
+                                                         &rows, &len, err, sizeof err) == 0,
+          "filtered count_by_period");
+    check(len == expected_len, "filtered period count length");
+    if (expected_len == 0) {
+        check(rows == NULL, "empty filtered period pointer");
+        check(len == 0, "empty filtered period length");
+    } else {
+        check(rows != NULL, "filtered period pointer");
+        for (size_t i = 0; i < expected_len; i++) {
+            check(rows[i].period_start == expected_starts[i] && rows[i].count == expected_counts[i],
+                  "filtered period row");
+        }
+        tmsl_data_free(rows);
+    }
+    tmsl_compiled_index_filter_free(filter);
+}
+
 int main(void) {
     char dir_template[] = "/tmp/tmsl_index_filter_smoke_XXXXXX";
     char* dir = mkdtemp(dir_template);
@@ -252,6 +279,152 @@ int main(void) {
           "filtered latest null length rejected");
     check(point_ts == -7 && point_data == NULL, "filtered latest null length preserves outputs");
     tmsl_compiled_index_filter_free(filter);
+
+    /* Period counts: -1/0/20 with period 10 gives (-10,1), (0,1), (20,1). */
+    void* period_dataset =
+        tmsl_dataset_create_with_config(store, "period-count", "kind", &config, err, sizeof err);
+    check(period_dataset != NULL, "create period dataset");
+
+    unsigned char zero_index[8] = {0};
+    unsigned char high_bit_index[8] = {0, 0, 0, 0, 0, 0, 0, 0x80};
+    unsigned char high_bit_one_index[8] = {1, 0, 0, 0, 0, 0, 0, 0x80};
+    check(tmsl_dataset_write_with_index_data(period_dataset, -1, (const unsigned char*)"a", 1,
+                                             high_bit_index, sizeof high_bit_index, err,
+                                             sizeof err) == 0,
+          "write period ts -1");
+    check(tmsl_dataset_write_with_index_data(period_dataset, 0, (const unsigned char*)"b", 1,
+                                             zero_index, sizeof zero_index, err, sizeof err) == 0,
+          "write period ts 0");
+    check(tmsl_dataset_write_with_index_data(period_dataset, 20, (const unsigned char*)"c", 1,
+                                             high_bit_one_index, sizeof high_bit_one_index, err,
+                                             sizeof err) == 0,
+          "write period ts 20");
+
+    TmslPeriodCount* periods = (TmslPeriodCount*)(uintptr_t)0x1;
+    size_t periods_len = 77;
+    check(tmsl_dataset_count_by_period(period_dataset, -1, 20, 10, &periods, &periods_len, err,
+                                       sizeof err) == 0,
+          "tmsl_dataset_count_by_period");
+    check(periods != NULL && periods_len == 3, "period count shape");
+    check(periods[0].period_start == -10 && periods[0].count == 1, "period row 0");
+    check(periods[1].period_start == 0 && periods[1].count == 1, "period row 1");
+    check(periods[2].period_start == 20 && periods[2].count == 1, "period row 2");
+    tmsl_data_free(periods);
+
+    /* Empty and reversed ranges succeed with NULL and zero outputs. */
+    periods = (TmslPeriodCount*)(uintptr_t)0x1;
+    periods_len = 77;
+    check(tmsl_dataset_count_by_period(period_dataset, 100, 200, 10, &periods, &periods_len, err,
+                                       sizeof err) == 0,
+          "empty period count");
+    check(periods == NULL && periods_len == 0, "empty period outputs");
+    periods = (TmslPeriodCount*)(uintptr_t)0x1;
+    periods_len = 77;
+    check(tmsl_dataset_count_by_period(period_dataset, 10, -1, 10, &periods, &periods_len, err,
+                                       sizeof err) == 0,
+          "reversed period count");
+    check(periods == NULL && periods_len == 0, "reversed period outputs");
+
+    /* Invalid periods fail without modifying either output. */
+    periods = (TmslPeriodCount*)(uintptr_t)0x1;
+    periods_len = 77;
+    check(tmsl_dataset_count_by_period(period_dataset, -1, 20, 0, &periods, &periods_len, err,
+                                       sizeof err) == -1,
+          "invalid period rejected");
+    check(periods == (TmslPeriodCount*)(uintptr_t)0x1 && periods_len == 77,
+          "invalid period preserves outputs");
+    check(tmsl_dataset_count_by_period(period_dataset, 20, -1, -10, &periods, &periods_len, err,
+                                       sizeof err) == -1,
+          "reversed invalid period rejected");
+
+    /* Both required output slots are checked before writing. */
+    size_t len_sentinel = 77;
+    check(tmsl_dataset_count_by_period(period_dataset, -1, 20, 10, NULL, &len_sentinel, err,
+                                       sizeof err) == -1,
+          "null out_array rejected");
+    check(len_sentinel == 77, "null out_array preserves length");
+    periods = (TmslPeriodCount*)(uintptr_t)0x1;
+    check(tmsl_dataset_count_by_period(period_dataset, -1, 20, 10, &periods, NULL, err,
+                                       sizeof err) == -1,
+          "null out_array_len rejected");
+    check(periods == (TmslPeriodCount*)(uintptr_t)0x1, "null out_array_len preserves array");
+
+    union {
+        TmslPeriodCount* array;
+        size_t len;
+    } overlap_storage;
+    overlap_storage.array = (TmslPeriodCount*)(uintptr_t)0x1;
+    check(tmsl_dataset_count_by_period(period_dataset, -1, 20, 10, &overlap_storage.array,
+                                       &overlap_storage.len, err, sizeof err) == -1,
+          "overlapping period outputs rejected");
+    check(overlap_storage.array == (TmslPeriodCount*)(uintptr_t)0x1 &&
+              strstr(err, "overlap") != NULL,
+          "overlapping period outputs preserved");
+
+    /* All four bitwise operators, including a 64-bit high mask. */
+    static const int64_t starts_minus10_20[] = {-10, 20};
+    static const int64_t starts_0[] = {0};
+    static const int64_t starts_minus10_0[] = {-10, 0};
+    static const size_t counts_1[] = {1};
+    static const size_t counts_1_1[] = {1, 1};
+    check_period_filter(period_dataset,
+                        "{\"<Q0\":{\"$bitsAllSet\":9223372036854775808}}", -1, 20, 10, 2,
+                        starts_minus10_20, counts_1_1);
+    check_period_filter(period_dataset, "{\"<Q0\":{\"$bitsAnySet\":[63]}}", -1, 20, 10, 2,
+                        starts_minus10_20, counts_1_1);
+    check_period_filter(period_dataset,
+                        "{\"<Q0\":{\"$bitsAllClear\":9223372036854775808}}", -1, 20, 10, 1,
+                        starts_0, counts_1);
+    check_period_filter(period_dataset,
+                        "{\"<Q0\":{\"$bitsAnyClear\":9223372036854775809}}", -1, 20, 10, 2,
+                        starts_minus10_0, counts_1_1);
+    check_period_filter(period_dataset, "{\"<Q0\":{\"$bitsAllSet\":2}}", 100, 200, 10, 0, NULL,
+                        NULL);
+
+    const char* bit_filter_json = "{\"<Q0\":{\"$bitsAllSet\":9223372036854775808}}";
+    void* bit_filter = tmsl_dataset_compile_index_filter(
+        period_dataset, bit_filter_json, strlen(bit_filter_json), err, sizeof err);
+    check(bit_filter != NULL, "compile period bit filter");
+    periods = (TmslPeriodCount*)(uintptr_t)0x1;
+    periods_len = 77;
+    check(tmsl_dataset_count_by_period_with_index_filter(period_dataset, -1, 20, 0, bit_filter,
+                                                         &periods, &periods_len, err,
+                                                         sizeof err) == -1,
+          "filtered invalid period rejected");
+    check(periods == (TmslPeriodCount*)(uintptr_t)0x1 && periods_len == 77,
+          "filtered invalid period preserves outputs");
+
+    periods = (TmslPeriodCount*)(uintptr_t)0x1;
+    periods_len = 77;
+    check(tmsl_dataset_count_by_period_with_index_filter(period_dataset, -1, 20, 10, NULL,
+                                                         &periods, &periods_len, err,
+                                                         sizeof err) == -1,
+          "null filter rejected");
+    check(periods == (TmslPeriodCount*)(uintptr_t)0x1 && periods_len == 77,
+          "null filter preserves outputs");
+
+    TmslDatasetConfigFFI period_narrow_config = config;
+    period_narrow_config.index_data_size = 4;
+    void* period_narrow = tmsl_dataset_create_with_config(
+        store, "period-count-narrow", "kind", &period_narrow_config, err, sizeof err);
+    check(period_narrow != NULL, "create period narrow dataset");
+    periods = (TmslPeriodCount*)(uintptr_t)0x1;
+    periods_len = 77;
+    check(tmsl_dataset_count_by_period_with_index_filter(period_narrow, 20, -1, 10, bit_filter,
+                                                         &periods, &periods_len, err,
+                                                         sizeof err) == -1,
+          "filter width mismatch on reversed range rejected");
+    check(periods == (TmslPeriodCount*)(uintptr_t)0x1 && periods_len == 77,
+          "filter width mismatch preserves outputs");
+
+    check(tmsl_dataset_compile_index_filter(period_dataset, "{\"B0\":{\"$bitsAnySet\":[8]}}",
+                                            strlen("{\"B0\":{\"$bitsAnySet\":[8]}}"), err,
+                                            sizeof err) == NULL,
+          "invalid bit position rejected");
+
+    tmsl_compiled_index_filter_free(bit_filter);
+    check(tmsl_dataset_close(period_narrow, err, sizeof err) == 0, "close period narrow");
+    check(tmsl_dataset_close(period_dataset, err, sizeof err) == 0, "close period dataset");
 
     check(tmsl_dataset_close(dataset, err, sizeof err) == 0, "tmsl_dataset_close");
     check(tmsl_store_close(store, err, sizeof err) == 0, "tmsl_store_close");

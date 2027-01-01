@@ -110,6 +110,17 @@ pub struct TmslLengthEntry {
     pub data_len: u32,
 }
 
+/// One non-empty period bucket returned by the period count APIs.
+///
+/// `period_start` is aligned to zero (negative timestamps round down), and
+/// rows are ordered by ascending `period_start`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TmslPeriodCount {
+    pub period_start: i64,
+    pub count: usize,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct TmslDataEntry {
@@ -706,6 +717,43 @@ fn write_length_entries(
     unsafe {
         *out_array = array;
         *out_array_len = bytes / entry_size;
+    }
+    Ok(())
+}
+
+/// Publish a caller-owned period count array. Empty results publish NULL and
+/// zero; non-empty results allocate before either output is written.
+fn write_period_counts(
+    rows: Vec<(i64, usize)>,
+    out_array: *mut *mut TmslPeriodCount,
+    out_array_len: *mut usize,
+) -> timslite::Result<()> {
+    if rows.is_empty() {
+        unsafe {
+            *out_array = ptr::null_mut();
+            *out_array_len = 0;
+        }
+        return Ok(());
+    }
+    let count = rows.len();
+    let bytes = count
+        .checked_mul(std::mem::size_of::<TmslPeriodCount>())
+        .ok_or_else(|| invalid_data("period count array size overflow"))?;
+    let array = unsafe { malloc(bytes) }.cast::<TmslPeriodCount>();
+    if array.is_null() {
+        return Err(invalid_data("malloc failed"));
+    }
+    for (idx, (period_start, row_count)) in rows.into_iter().enumerate() {
+        unsafe {
+            *array.add(idx) = TmslPeriodCount {
+                period_start,
+                count: row_count,
+            };
+        }
+    }
+    unsafe {
+        *out_array = array;
+        *out_array_len = count;
     }
     Ok(())
 }
@@ -2586,6 +2634,60 @@ pub extern "C" fn tmsl_dataset_count_with_index_filter(
                 unsafe {
                     *out_count = count;
                 }
+                Ok(0)
+            })
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_count_by_period(
+    dataset: *mut c_void,
+    start_ts: c_longlong,
+    end_ts: c_longlong,
+    period: c_longlong,
+    out_array: *mut *mut TmslPeriodCount,
+    out_array_len: *mut usize,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> c_int {
+    run_int(err_buf, err_buf_len, || {
+        validate_output_slot(out_array, "out_array")?;
+        validate_output_slot(out_array_len, "out_array_len")?;
+        validate_output_slot_pair(out_array, "out_array", out_array_len, "out_array_len")?;
+        with_dataset(dataset, |dataset| {
+            let rows = dataset.count_by_period(start_ts, end_ts, period)?;
+            write_period_counts(rows, out_array, out_array_len)?;
+            Ok(0)
+        })
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn tmsl_dataset_count_by_period_with_index_filter(
+    dataset: *mut c_void,
+    start_ts: c_longlong,
+    end_ts: c_longlong,
+    period: c_longlong,
+    index_filter: *mut c_void,
+    out_array: *mut *mut TmslPeriodCount,
+    out_array_len: *mut usize,
+    err_buf: *mut c_char,
+    err_buf_len: usize,
+) -> c_int {
+    run_int(err_buf, err_buf_len, || {
+        validate_output_slot(out_array, "out_array")?;
+        validate_output_slot(out_array_len, "out_array_len")?;
+        validate_output_slot_pair(out_array, "out_array", out_array_len, "out_array_len")?;
+        with_compiled_index_filter(index_filter, |index_filter| {
+            with_dataset(dataset, |dataset| {
+                let rows = dataset.count_by_period_with_index_filter(
+                    start_ts,
+                    end_ts,
+                    period,
+                    index_filter,
+                )?;
+                write_period_counts(rows, out_array, out_array_len)?;
                 Ok(0)
             })
         })

@@ -601,6 +601,73 @@ public final class Dataset implements AutoCloseable {
     }
 
     /**
+     * Counts visible records per fixed period in the inclusive timestamp range
+     * without reading data segments.
+     *
+     * <p>Periods are zero-aligned and use the same units as timestamps. The
+     * result contains only nonempty periods in ascending period-start order.
+     * Reversed or empty ranges return an empty list.</p>
+     *
+     * @param startTs start of range (inclusive)
+     * @param endTs   end of range (inclusive)
+     * @param period  positive period length in timestamp units
+     * @return ordered period counts
+     * @throws io.github.snower.timslite.errors.InvalidDataException if the
+     *         period is not positive or a period start exceeds the signed
+     *         64-bit range
+     * @throws TmslException if the count fails
+     */
+    public List<PeriodCount> countByPeriod(long startTs, long endTs, long period) {
+        checkNotClosed();
+        try {
+            List<io.github.snower.timslite.uniffi.PeriodCount> kotlinCounts =
+                    bridge.countByPeriod(startTs, endTs, period);
+            List<PeriodCount> result = new ArrayList<>(kotlinCounts.size());
+            for (io.github.snower.timslite.uniffi.PeriodCount kotlinCount : kotlinCounts) {
+                result.add(new PeriodCount(kotlinCount));
+            }
+            return result;
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
+     * Counts visible records per fixed period whose index data matches a
+     * compiled index filter, without reading data segments.
+     *
+     * <p>Periods are zero-aligned and use the same units as timestamps. The
+     * result contains only nonempty buckets in ascending period-start order.
+     * Reversed or empty ranges return an empty list; the filter width still
+     * has to match this dataset's index width.</p>
+     *
+     * @param startTs     start of range (inclusive)
+     * @param endTs       end of range (inclusive)
+     * @param period      positive period length in timestamp units
+     * @param indexFilter compiled filter bound to this dataset's index width
+     * @return ordered period counts
+     * @throws io.github.snower.timslite.errors.InvalidDataException if the
+     *         period is not positive or the filter width differs
+     * @throws TmslException if the count fails
+     */
+    public List<PeriodCount> countByPeriodWithIndexFilter(
+            long startTs, long endTs, long period, CompiledIndexFilter indexFilter) {
+        checkNotClosed();
+        requireFilter(indexFilter);
+        try {
+            List<io.github.snower.timslite.uniffi.PeriodCount> kotlinCounts =
+                    bridge.countByPeriodWithIndexFilter(startTs, endTs, period, indexFilter.bridge());
+            List<PeriodCount> result = new ArrayList<>(kotlinCounts.size());
+            for (io.github.snower.timslite.uniffi.PeriodCount kotlinCount : kotlinCounts) {
+                result.add(new PeriodCount(kotlinCount));
+            }
+            return result;
+        } catch (io.github.snower.timslite.uniffi.TmslException e) {
+            throw TmslException.fromUniFFI(e);
+        }
+    }
+
+    /**
      * Returns a bitmap indicating which timestamps in the range have records.
      *
      * @param startTs start of range (inclusive)

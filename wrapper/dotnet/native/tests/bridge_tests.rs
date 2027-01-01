@@ -560,6 +560,67 @@ fn sparse_backfill_live_iterators_resume_without_duplicates() {
 }
 
 #[test]
+fn count_by_period_bridge_forwards_rows_and_bitwise_filter() {
+    let dir = temp_dir("period_count");
+    let store = StoreBridge::open(dir, StoreConfig::default()).unwrap();
+    store
+        .create_dataset(
+            "period".into(),
+            "filter".into(),
+            CreateDatasetOptions {
+                config: Some(DatasetConfig {
+                    index_data_size: Some(8),
+                    ..Default::default()
+                }),
+            },
+        )
+        .unwrap();
+    let ds = store
+        .open_dataset("period".into(), "filter".into())
+        .unwrap();
+
+    let u64_le = |value: u64| value.to_le_bytes().to_vec();
+    ds.write_with_index_data(-1, b"neg".to_vec(), u64_le(1))
+        .unwrap();
+    ds.write_with_index_data(0, b"zero".to_vec(), u64_le(0))
+        .unwrap();
+    ds.write_with_index_data(20, b"twenty".to_vec(), u64_le(1))
+        .unwrap();
+
+    let rows = ds.count_by_period(-1, 20, 10).unwrap();
+    let pairs: Vec<(i64, u64)> = rows
+        .iter()
+        .map(|row| (row.period_start, row.count))
+        .collect();
+    assert_eq!(pairs, vec![(-10, 1), (0, 1), (20, 1)]);
+    assert!(ds.count_by_period(20, -1, 10).unwrap().is_empty());
+    assert!(matches!(
+        ds.count_by_period(0, 0, 0),
+        Err(TmslError::InvalidData { .. })
+    ));
+
+    let filter = ds
+        .compile_index_filter(r#"{"<Q0":{"$bitsAnySet":[0]}}"#.to_string())
+        .unwrap();
+    let rows = ds
+        .count_by_period_with_index_filter(-1, 20, 10, filter.clone())
+        .unwrap();
+    let pairs: Vec<(i64, u64)> = rows
+        .iter()
+        .map(|row| (row.period_start, row.count))
+        .collect();
+    assert_eq!(pairs, vec![(-10, 1), (20, 1)]);
+    assert!(ds
+        .count_by_period_with_index_filter(20, -1, 10, filter.clone())
+        .unwrap()
+        .is_empty());
+    assert!(matches!(
+        ds.count_by_period_with_index_filter(20, -1, 0, filter),
+        Err(TmslError::InvalidData { .. })
+    ));
+}
+
+#[test]
 fn index_only_data_bridge_patch_and_reads() {
     let dir = temp_dir("index_only_data");
     let store = StoreBridge::open(dir, StoreConfig::default()).unwrap();

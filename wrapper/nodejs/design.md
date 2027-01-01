@@ -271,6 +271,11 @@ class Dataset {
   queryLengthWithIndexFilter(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter): QueryLengthIterator;
   queryLengthAllWithIndexFilter(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter): Array<[bigint, number]>;
 
+  count(startTs: number | bigint, endTs: number | bigint): number;
+  countWithIndexFilter(startTs: number | bigint, endTs: number | bigint, indexFilter: CompiledIndexFilter): number;
+  countByPeriod(startTs: bigint, endTs: bigint, period: bigint): Array<[bigint, number]>;
+  countByPeriodWithIndexFilter(startTs: bigint, endTs: bigint, period: bigint, indexFilter: CompiledIndexFilter): Array<[bigint, number]>;
+
   flush(): void;
   close(): void;
   inspect(): DataSetInspectResult;
@@ -303,7 +308,9 @@ Value conversion preserves 64-bit integers exactly:
 - `bigint` is required for integers outside `Number.MAX_SAFE_INTEGER`, and is range-checked against `i64`/`u64`;
 - `null`, `undefined`, booleans, strings, symbols, functions, `Date`/class instances, non-finite numbers, array holes, keys containing NUL bytes, collections beyond the core membership budget, cycles, excessive nesting, and malformed documents are rejected with `TMSL_INVALID_DATA`.
 
-The filtered counterparts keep the existing projections and timestamp types: `queryWithIndexFilter`/`queryLengthWithIndexFilter` return the same iterators as `query`/`queryLength`, while `queryAllWithIndexFilter`/`queryLengthAllWithIndexFilter` and `queryExistWithIndexFilter` return the same array/bitmap shapes as their unfiltered versions.
+The filtered counterparts keep the existing projections and timestamp types: `queryWithIndexFilter`/`queryLengthWithIndexFilter` return the same iterators as `query`/`queryLength`, while `queryAllWithIndexFilter`/`queryLengthAllWithIndexFilter` and `queryExistWithIndexFilter` return the same array/bitmap shapes as their unfiltered versions. `countByPeriod(startTs, endTs, period)` and `countByPeriodWithIndexFilter(startTs, endTs, period, indexFilter)` forward to the Rust period counters and return ascending nonempty `[periodStart, count]` rows. All three timestamp arguments (`startTs`, `endTs`, `period`) require `bigint`; `period` must be positive and counts use the same `Number.MAX_SAFE_INTEGER` validation as `count`. Period starts are zero-aligned, negative timestamps are supported (for example period `10n` maps `-1n` to `-10n`), and invalid periods or cross-width filters throw `TMSL_INVALID_DATA`.
+
+Field operator objects also accept the bitwise predicates `$bitsAllClear`, `$bitsAllSet`, `$bitsAnyClear`, and `$bitsAnySet` on unsigned `B`/`H`/`I`/`L`/`Q` fields. Operands are nonnegative integer masks or bit-position arrays and reuse the existing `number`/`bigint`/array conversion, so 64-bit masks should use `bigint` or a bit-position array such as `[63]`. Field type, width, negative, fractional, and bit-position validation remain in the Rust filter compiler and report `TMSL_INVALID_DATA`.
 
 ### 5.7 Query iterators
 

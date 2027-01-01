@@ -312,6 +312,11 @@ public sealed class Dataset : IDisposable
     public QueryLengthIterator QueryLength(long startTimestamp, long endTimestamp);
     public IReadOnlyList<LengthEntry> QueryLengthAll(long startTimestamp, long endTimestamp);
 
+    public ulong Count(long startTimestamp, long endTimestamp);
+    public ulong CountWithIndexFilter(long startTimestamp, long endTimestamp, CompiledIndexFilter indexFilter);
+    public IReadOnlyList<PeriodCount> CountByPeriod(long startTimestamp, long endTimestamp, long period);
+    public IReadOnlyList<PeriodCount> CountByPeriodWithIndexFilter(long startTimestamp, long endTimestamp, long period, CompiledIndexFilter indexFilter);
+
     public void Flush();
     public DatasetInspectResult Inspect();
     public void Close();
@@ -332,6 +337,7 @@ public sealed record Record(long Timestamp, byte[] Data);
 public sealed record RecordWithIndexData(long Timestamp, byte[] Data, byte[] IndexData);
 public sealed record IndexDataRecord(long Timestamp, byte[] IndexData);
 public sealed record LengthEntry(long Timestamp, uint Length);
+public sealed record PeriodCount(long PeriodStart, ulong Count);
 public sealed record JournalRecord(long Sequence, byte[] Data);
 ```
 

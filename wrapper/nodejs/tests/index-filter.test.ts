@@ -452,3 +452,142 @@ describe("index filter", () => {
     }
   });
 });
+
+describe("period counts and bitwise filters", () => {
+  it("counts by period with zero alignment, inclusive end, and gaps omitted", () => {
+    withStore((store) => {
+      store.createDataset("periods", "data");
+      const ds = store.openDataset("periods", "data");
+      ds.write(-1n, Buffer.from("minus-one"));
+      ds.write(0n, Buffer.from("zero"));
+      ds.write(20n, Buffer.from("twenty"));
+
+      const rows = ds.countByPeriod(-1n, 20n, 10n);
+      assert.deepEqual(rows, [
+        [-10n, 1],
+        [0n, 1],
+        [20n, 1],
+      ]);
+      assert.equal(typeof rows[0][0], "bigint");
+      assert.equal(typeof rows[0][1], "number");
+
+      assert.deepEqual(ds.countByPeriod(-1n, 0n, 10n), [
+        [-10n, 1],
+        [0n, 1],
+      ]);
+      assert.deepEqual(ds.countByPeriod(20n, -1n, 10n), []);
+      assert.deepEqual(ds.countByPeriod(100n, 200n, 10n), []);
+
+      assert.throws(
+        () => ds.countByPeriod(20n, -1n, 0n),
+        /TMSL_INVALID_DATA/,
+      );
+      assert.throws(
+        () => ds.countByPeriod(-1n, 20n, -10n),
+        /TMSL_INVALID_DATA/,
+      );
+      assert.throws(() => ds.countByPeriod(0 as any, 0n, 10n));
+      assert.throws(() => ds.countByPeriod(0n, 0 as any, 10n));
+      assert.throws(() => ds.countByPeriod(0n, 0n, 10 as any));
+
+      ds.close();
+    });
+  });
+
+  it("counts by period with a compiled high-bit bitwise filter", () => {
+    withStore((store) => {
+      store.createDataset("filtered-periods", "data", { indexDataSize: 8 });
+      const ds = store.openDataset("filtered-periods", "data");
+      const highBit = 1n << 63n;
+      ds.writeWithIndexData(-1n, Buffer.from("minus-one"), u64Le(highBit));
+      ds.writeWithIndexData(0n, Buffer.from("zero"), u64Le(1n));
+      ds.writeWithIndexData(20n, Buffer.from("twenty"), u64Le(highBit | 1n));
+
+      const filter = ds.compileIndexFilter({
+        "<Q0": { $bitsAllSet: highBit },
+      });
+      assert.deepEqual(
+        ds.queryAllWithIndexFilter(-1n, 20n, filter).map(([ts]) => ts),
+        [-1n, 20n],
+      );
+      assert.deepEqual(ds.countByPeriodWithIndexFilter(-1n, 20n, 10n, filter), [
+        [-10n, 1],
+        [20n, 1],
+      ]);
+
+      const none = ds.compileIndexFilter({
+        "<Q0": { $bitsAnySet: 1n << 62n },
+      });
+      assert.deepEqual(ds.countByPeriodWithIndexFilter(-1n, 20n, 10n, none), []);
+
+      assert.throws(
+        () => ds.countByPeriodWithIndexFilter(20n, -1n, 0n, filter),
+        /TMSL_INVALID_DATA/,
+      );
+
+      store.createDataset("filtered-periods-w4", "data", { indexDataSize: 4 });
+      const ds4 = store.openDataset("filtered-periods-w4", "data");
+      assert.throws(
+        () => ds4.countByPeriodWithIndexFilter(20n, -1n, 10n, filter),
+        /TMSL_INVALID_DATA/,
+      );
+      assert.throws(
+        () => ds4.countByPeriodWithIndexFilter(20n, 20n, 10n, filter),
+        /TMSL_INVALID_DATA/,
+      );
+
+      ds4.close();
+      ds.close();
+    });
+  });
+
+  it("supports all four bitwise operators with bigint masks and high-bit arrays", () => {
+    withStore((store) => {
+      store.createDataset("bitwise", "data", { indexDataSize: 8 });
+      const ds = store.openDataset("bitwise", "data");
+      const highBit = 1n << 63n;
+      ds.writeWithIndexData(1n, Buffer.from("both"), u64Le(highBit | 1n));
+      ds.writeWithIndexData(2n, Buffer.from("high"), u64Le(highBit));
+      ds.writeWithIndexData(3n, Buffer.from("low"), u64Le(1n));
+      ds.writeWithIndexData(4n, Buffer.from("none"), u64Le(0n));
+
+      const cases: Array<[string, bigint | number[], bigint[]]> = [
+        ["$bitsAllSet", highBit | 1n, [1n]],
+        ["$bitsAllClear", highBit | 1n, [4n]],
+        ["$bitsAnySet", highBit | 1n, [1n, 2n, 3n]],
+        ["$bitsAnyClear", highBit | 1n, [2n, 3n, 4n]],
+      ];
+
+      for (const [operator, mask, expected] of cases) {
+        const bigintFilter = ds.compileIndexFilter({
+          "<Q0": { [operator]: mask },
+        });
+        assert.deepEqual(
+          ds.queryAllWithIndexFilter(1n, 4n, bigintFilter).map(([ts]) => ts),
+          expected,
+          `${operator} bigint mask`,
+        );
+
+        const arrayFilter = ds.compileIndexFilter({
+          "<Q0": { [operator]: [63, 0] },
+        });
+        assert.deepEqual(
+          ds.queryAllWithIndexFilter(1n, 4n, arrayFilter).map(([ts]) => ts),
+          expected,
+          `${operator} bit-position array`,
+        );
+      }
+
+      assert.throws(
+        () => ds.compileIndexFilter({ "<Q0": { $bitsAllSet: [64] } }),
+        /TMSL_INVALID_DATA/,
+      );
+      assert.throws(
+        () => ds.compileIndexFilter({ "<Q0": { $bitsAnySet: 1n << 64n } }),
+        /TMSL_INVALID_DATA/,
+      );
+
+      ds.close();
+    });
+  });
+});

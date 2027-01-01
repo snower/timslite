@@ -302,6 +302,55 @@ impl PyDataset {
         )
     }
 
+    /// Count visible records per period in [start_ts, end_ts] without reading
+    /// data segments.
+    ///
+    /// Args:
+    ///     start_ts: Inclusive start timestamp.
+    ///     end_ts: Inclusive end timestamp.
+    ///     period: Positive period width in timestamp units.
+    ///
+    /// Returns:
+    ///     list[tuple[int, int]]: Ascending nonempty (period_start, count) rows.
+    ///         Periods are aligned to zero for negative timestamps.
+    ///
+    /// Raises:
+    ///     TmslInvalidDataError: period is not positive or a counted period start
+    ///         cannot be represented as an i64.
+    fn count_by_period(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        period: i64,
+    ) -> PyResult<Vec<(i64, usize)>> {
+        wrap(self.inner.count_by_period(start_ts, end_ts, period))
+    }
+
+    /// Count visible filtered records per period in [start_ts, end_ts] without
+    /// reading data segments.
+    ///
+    /// Returns:
+    ///     list[tuple[int, int]]: Ascending nonempty (period_start, count) rows.
+    ///
+    /// Raises:
+    ///     TmslInvalidDataError: period is not positive, a counted period start
+    ///         cannot be represented as an i64, or index filter width does not
+    ///         match the dataset.
+    fn count_by_period_with_index_filter(
+        &mut self,
+        start_ts: i64,
+        end_ts: i64,
+        period: i64,
+        index_filter: PyRef<'_, PyCompiledIndexFilter>,
+    ) -> PyResult<Vec<(i64, usize)>> {
+        wrap(self.inner.count_by_period_with_index_filter(
+            start_ts,
+            end_ts,
+            period,
+            &index_filter.inner,
+        ))
+    }
+
     /// Read a record and its fixed-length index data by timestamp.
     ///
     /// Returns:

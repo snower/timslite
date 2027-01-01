@@ -96,6 +96,19 @@ typedef struct TmslLengthEntry {
     uint32_t data_len;
 } TmslLengthEntry;
 
+/**
+ * One non-empty period bucket returned by the period count APIs.
+ *
+ * `period_start` is aligned to zero (negative timestamps round down, e.g. a
+ * timestamp of -1 with period 10 starts at -10). `count` is the number of
+ * visible matching records in that period. Rows use normal C struct layout and
+ * are ordered by ascending `period_start`; empty periods are omitted.
+ */
+typedef struct TmslPeriodCount {
+    int64_t period_start;
+    size_t count;
+} TmslPeriodCount;
+
 typedef struct TmslDataEntry {
     int64_t timestamp;
     unsigned char* data;
@@ -870,6 +883,9 @@ int tmsl_dataset_read_length_with_index_filter(void* dataset, int64_t timestamp,
  * index_data_size, so it can be reused across queries (and same-width datasets)
  * without reparsing. The filter does not borrow the dataset; the caller owns it
  * and must release it with tmsl_compiled_index_filter_free.
+ * Unsigned B/H/I/L/Q fields accept $bitsAllClear, $bitsAllSet, $bitsAnyClear,
+ * and $bitsAnySet with a nonnegative integer mask or an array of bit positions
+ * (for example, {"<Q0":{"$bitsAllSet":[63]}}).
  *
  * @param dataset      Opaque dataset pointer.
  * @param json         Pointer to UTF-8 JSON bytes; may be NULL only when json_len is 0.
@@ -1039,10 +1055,11 @@ int tmsl_iter_next(void* iter, int64_t* out_ts, unsigned char** out_data,
  * Free data returned by tmsl_dataset_read, tmsl_dataset_read_latest,
  * tmsl_dataset_read_with_index_data, tmsl_dataset_read_latest_with_index_data,
  * tmsl_dataset_read_index_data, tmsl_dataset_read_latest_index_data,
+ * tmsl_dataset_count_by_period, tmsl_dataset_count_by_period_with_index_filter,
  * tmsl_iter_next, tmsl_queue_poll, or tmsl_compiled_index_struct_encode.
  * Tagged value arrays from tmsl_compiled_index_struct_decode use
  * tmsl_index_struct_values_free instead.
- * @param data         Pointer returned by a timslite FFI read/query/queue/encode API.
+ * @param data         Pointer returned by a timslite FFI read/query/count/queue/encode API.
  */
 void tmsl_data_free(void* data);
 
@@ -1226,6 +1243,66 @@ int tmsl_dataset_count_with_index_filter(void* dataset, int64_t start_ts, int64_
                                          void* index_filter,
                                          size_t* out_count,
                                          char* err_buf, size_t err_buf_len);
+
+/**
+ * Count visible records by period in the inclusive timestamp range
+ * [start_ts, end_ts].
+ *
+ * Counts only visible index entries and does not read data segments. Returns a
+ * caller-owned array of TmslPeriodCount rows in ascending period_start order
+ * with empty periods omitted; period starts are aligned to zero so negative
+ * timestamps round down. The length is in elements, not bytes. Free a non-null
+ * array with tmsl_data_free.
+ *
+ * `period` must be positive; a non-positive period, an unrepresentable period
+ * start, or any other failure returns -1. An empty, reversed or
+ * out-of-retention range is success and writes `*out_array == NULL` and
+ * `*out_array_len == 0`. `out_array` and `out_array_len` are required,
+ * correctly aligned, writable slots, disjoint from each other and from the
+ * error buffer; on failure both are left unchanged.
+ *
+ * @param dataset        Opaque dataset pointer.
+ * @param start_ts       Start timestamp (inclusive); negative values are exact.
+ * @param end_ts         End timestamp (inclusive).
+ * @param period         Positive bucket width in timestamp units.
+ * @param out_array      Required output: malloc'd TmslPeriodCount array, or NULL when empty.
+ * @param out_array_len  Required output: element count.
+ * @param err_buf        Buffer for error message.
+ * @param err_buf_len    Length of error buffer.
+ * @return 0=success with outputs written, -1=error (outputs unchanged).
+ */
+int tmsl_dataset_count_by_period(void* dataset, int64_t start_ts, int64_t end_ts,
+                                 int64_t period,
+                                 TmslPeriodCount** out_array, size_t* out_array_len,
+                                 char* err_buf, size_t err_buf_len);
+
+/**
+ * Count visible records by period in [start_ts, end_ts] whose index data
+ * matches a compiled filter.
+ *
+ * Same result shape, ordering, zero alignment and ownership as
+ * tmsl_dataset_count_by_period. A filter compiled for a different
+ * index_data_size is an error, even for an empty or reversed range.
+ * `out_array` and `out_array_len` are required, correctly aligned, writable
+ * slots, disjoint from each other and from the error buffer. On failure both
+ * are left unchanged. An empty success
+ * writes `*out_array == NULL` and `*out_array_len == 0`.
+ *
+ * @param dataset        Opaque dataset pointer.
+ * @param start_ts       Start timestamp (inclusive); negative values are exact.
+ * @param end_ts         End timestamp (inclusive).
+ * @param period         Positive bucket width in timestamp units.
+ * @param index_filter   Opaque compiled filter from tmsl_dataset_compile_index_filter.
+ * @param out_array      Required output: malloc'd TmslPeriodCount array, or NULL when empty.
+ * @param out_array_len  Required output: element count.
+ * @param err_buf        Buffer for error message.
+ * @param err_buf_len    Length of error buffer.
+ * @return 0=success with outputs written, -1=error (outputs unchanged).
+ */
+int tmsl_dataset_count_by_period_with_index_filter(
+    void* dataset, int64_t start_ts, int64_t end_ts, int64_t period,
+    void* index_filter, TmslPeriodCount** out_array, size_t* out_array_len,
+    char* err_buf, size_t err_buf_len);
 
 /**
  * Query data lengths for timestamps in [start_ts, end_ts].

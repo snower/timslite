@@ -140,11 +140,25 @@ assert ds.count_with_index_filter(100, 101, compiled) == 1
 
 The other filtered point reads are `read_latest_with_index_filter`, `read_exist_with_index_filter`, and `read_length_with_index_filter`. The latest read checks only the latest written timestamp. Both `count` and `count_with_index_filter` return an `int` for an inclusive range without reading record data.
 
+`count_by_period(start_ts, end_ts, period)` returns ascending nonempty
+`(period_start, count)` buckets as `list[tuple[int, int]]`, and
+`count_by_period_with_index_filter` applies a compiled filter. Periods must be
+positive, bucket starts align to zero (negative timestamps round down), and
+empty periods are omitted:
+
+```python
+assert ds.count_by_period(100, 101, 10) == [(100, 2)]
+assert ds.count_by_period_with_index_filter(100, 101, 10, compiled) == [(100, 1)]
+```
+
 Filters use native Python `dict`/`list` documents. Integers keep their exact
 `i64`/`u64` value (including `2**64 - 1`, which cannot be represented as a
 float); floats are finite `float` values. Booleans, other value types, cycles,
 non-finite floats and over-deep documents raise `TmslInvalidDataError` with a
-document path such as `$or[0]` or `<Q0`. A compiled filter is opaque and can be
+document path such as `$or[0]` or `<Q0`. Unsigned integer fields also accept
+`$bitsAllClear`, `$bitsAllSet`, `$bitsAnyClear`, and `$bitsAnySet` with an
+integer mask or a list of bit positions (for example
+`{"<Q0": {"$bitsAllSet": [63]}}`). A compiled filter is opaque and can be
 reused across queries; iterators keep their filter alive even if the Python
 object is released.
 

@@ -37,6 +37,27 @@ pub struct LengthEntry {
 }
 
 #[derive(Debug, Clone)]
+pub struct PeriodCount {
+    pub period_start: i64,
+    pub count: i64,
+}
+
+fn convert_period_counts(counts: Vec<(i64, usize)>) -> Result<Vec<PeriodCount>, TmslError> {
+    counts
+        .into_iter()
+        .map(|(period_start, count)| {
+            let count = i64::try_from(count).map_err(|_| TmslError::InvalidData {
+                message: format!("record count {count} exceeds i64 range"),
+            })?;
+            Ok(PeriodCount {
+                period_start,
+                count,
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone)]
 pub struct QueueConsumerInfo {
     pub group_name: String,
     pub running_expired_seconds: u64,
@@ -807,6 +828,30 @@ impl DatasetBridge {
         i64::try_from(count).map_err(|_| TmslError::InvalidData {
             message: format!("record count {count} exceeds i64 range"),
         })
+    }
+
+    pub fn count_by_period(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        period: i64,
+    ) -> Result<Vec<PeriodCount>, TmslError> {
+        convert_period_counts(self.inner.count_by_period(start_ts, end_ts, period)?)
+    }
+
+    pub fn count_by_period_with_index_filter(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        period: i64,
+        index_filter: Arc<CompiledIndexFilterBridge>,
+    ) -> Result<Vec<PeriodCount>, TmslError> {
+        convert_period_counts(self.inner.count_by_period_with_index_filter(
+            start_ts,
+            end_ts,
+            period,
+            &index_filter.inner,
+        )?)
     }
 
     pub fn query(

@@ -656,6 +656,10 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_timslite_java_checksum_method_datasetbridge_count(
     ): Int
+    external fun uniffi_timslite_java_checksum_method_datasetbridge_count_by_period(
+    ): Int
+    external fun uniffi_timslite_java_checksum_method_datasetbridge_count_by_period_with_index_filter(
+    ): Int
     external fun uniffi_timslite_java_checksum_method_datasetbridge_count_with_index_filter(
     ): Int
     external fun uniffi_timslite_java_checksum_method_datasetbridge_delete(
@@ -852,6 +856,10 @@ external fun uniffi_timslite_java_fn_method_datasetbridge_compile_index_struct(`
 ): Long
 external fun uniffi_timslite_java_fn_method_datasetbridge_count(`ptr`: Long,`startTs`: Long,`endTs`: Long,uniffi_out_err: UniffiRustCallStatus,
 ): Long
+external fun uniffi_timslite_java_fn_method_datasetbridge_count_by_period(`ptr`: Long,`startTs`: Long,`endTs`: Long,`period`: Long,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+external fun uniffi_timslite_java_fn_method_datasetbridge_count_by_period_with_index_filter(`ptr`: Long,`startTs`: Long,`endTs`: Long,`period`: Long,`indexFilter`: Long,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
 external fun uniffi_timslite_java_fn_method_datasetbridge_count_with_index_filter(`ptr`: Long,`startTs`: Long,`endTs`: Long,`indexFilter`: Long,uniffi_out_err: UniffiRustCallStatus,
 ): Long
 external fun uniffi_timslite_java_fn_method_datasetbridge_delete(`ptr`: Long,`timestamp`: Long,uniffi_out_err: UniffiRustCallStatus, 
@@ -1181,6 +1189,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_timslite_java_checksum_method_datasetbridge_count() != 6238) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_timslite_java_checksum_method_datasetbridge_count_by_period() != 54340) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_timslite_java_checksum_method_datasetbridge_count_by_period_with_index_filter() != 45433) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_timslite_java_checksum_method_datasetbridge_count_with_index_filter() != 56228) {
@@ -2421,6 +2435,10 @@ public interface DatasetBridgeInterface {
 
     fun `count`(`startTs`: kotlin.Long, `endTs`: kotlin.Long): kotlin.Long
 
+    fun `countByPeriod`(`startTs`: kotlin.Long, `endTs`: kotlin.Long, `period`: kotlin.Long): List<PeriodCount>
+
+    fun `countByPeriodWithIndexFilter`(`startTs`: kotlin.Long, `endTs`: kotlin.Long, `period`: kotlin.Long, `indexFilter`: CompiledIndexFilterBridge): List<PeriodCount>
+
     fun `countWithIndexFilter`(`startTs`: kotlin.Long, `endTs`: kotlin.Long, `indexFilter`: CompiledIndexFilterBridge): kotlin.Long
 
     fun `delete`(`timestamp`: kotlin.Long)
@@ -2672,6 +2690,34 @@ open class DatasetBridge: Disposable, AutoCloseable, DatasetBridgeInterface
     UniffiLib.uniffi_timslite_java_fn_method_datasetbridge_count(
         it,
         FfiConverterLong.lower(`startTs`),FfiConverterLong.lower(`endTs`),_status)
+}
+    }
+    )
+    }
+
+
+
+    @Throws(TmslException::class)override fun `countByPeriod`(`startTs`: kotlin.Long, `endTs`: kotlin.Long, `period`: kotlin.Long): List<PeriodCount> {
+            return FfiConverterSequenceTypePeriodCount.lift(
+    callWithHandle {
+    uniffiRustCallWithError(TmslException) { _status ->
+    UniffiLib.uniffi_timslite_java_fn_method_datasetbridge_count_by_period(
+        it,
+        FfiConverterLong.lower(`startTs`),FfiConverterLong.lower(`endTs`),FfiConverterLong.lower(`period`),_status)
+}
+    }
+    )
+    }
+
+
+
+    @Throws(TmslException::class)override fun `countByPeriodWithIndexFilter`(`startTs`: kotlin.Long, `endTs`: kotlin.Long, `period`: kotlin.Long, `indexFilter`: CompiledIndexFilterBridge): List<PeriodCount> {
+            return FfiConverterSequenceTypePeriodCount.lift(
+    callWithHandle {
+    uniffiRustCallWithError(TmslException) { _status ->
+    UniffiLib.uniffi_timslite_java_fn_method_datasetbridge_count_by_period_with_index_filter(
+        it,
+        FfiConverterLong.lower(`startTs`),FfiConverterLong.lower(`endTs`),FfiConverterLong.lower(`period`),FfiConverterTypeCompiledIndexFilterBridge.lower(`indexFilter`),_status)
 }
     }
     )
@@ -6190,6 +6236,44 @@ public object FfiConverterTypeLengthEntry: FfiConverterRustBuffer<LengthEntry> {
 
 
 
+data class PeriodCount (
+    var `periodStart`: kotlin.Long
+    ,
+    var `count`: kotlin.Long
+
+){
+
+
+
+
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypePeriodCount: FfiConverterRustBuffer<PeriodCount> {
+    override fun read(buf: ByteBuffer): PeriodCount {
+        return PeriodCount(
+            FfiConverterLong.read(buf),
+            FfiConverterLong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: PeriodCount) = (
+            FfiConverterLong.allocationSize(value.`periodStart`) +
+            FfiConverterLong.allocationSize(value.`count`)
+    )
+
+    override fun write(value: PeriodCount, buf: ByteBuffer) {
+            FfiConverterLong.write(value.`periodStart`, buf)
+            FfiConverterLong.write(value.`count`, buf)
+    }
+}
+
+
+
 data class QueueConsumerConfig (
     var `runningExpiredSeconds`: kotlin.ULong?
     , 
@@ -7619,6 +7703,34 @@ public object FfiConverterSequenceTypeLengthEntry: FfiConverterRustBuffer<List<L
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeLengthEntry.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypePeriodCount: FfiConverterRustBuffer<List<PeriodCount>> {
+    override fun read(buf: ByteBuffer): List<PeriodCount> {
+        val len = buf.getInt()
+        return List<PeriodCount>(len) {
+            FfiConverterTypePeriodCount.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<PeriodCount>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypePeriodCount.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<PeriodCount>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypePeriodCount.write(it, buf)
         }
     }
 }

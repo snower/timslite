@@ -10,9 +10,9 @@ mod queue;
 pub use bridge::{
     CompiledIndexFilterBridge, CompiledIndexStructBridge, DataSetInfo, DataSetInspectResult,
     DataSetState, DatasetBridge, DatasetDictionaryBridge, IndexDataRecord, IndexStructValue,
-    JournalQueueBridge, JournalQueueConsumerBridge, JournalRecord, LengthEntry, QueueBridge,
-    QueueConsumerInfo, QueueConsumerInspectResult, QueueConsumerPendingEntry, QueueConsumerState,
-    Record, RecordWithIndexData, StoreBridge, TickResult,
+    JournalQueueBridge, JournalQueueConsumerBridge, JournalRecord, LengthEntry, PeriodCount,
+    QueueBridge, QueueConsumerInfo, QueueConsumerInspectResult, QueueConsumerPendingEntry,
+    QueueConsumerState, Record, RecordWithIndexData, StoreBridge, TickResult,
 };
 pub use config::{
     CreateDatasetOptions, DatasetConfig, QueueConsumerConfig, QueueConsumerOptions, StoreConfig,

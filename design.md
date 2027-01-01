@@ -88,6 +88,7 @@
 - **索引过滤读取与查询**: [显式编译与执行架构](docs/design/index-filter-query.md)、[各语言 wrapper 设计](docs/superpowers/specs/2026-12-08-wrapper-index-filter-design.md)。Phase 55 定义默认大端和时间戳余数字段；Phase 58 新增 Rust 过滤点读与纯索引范围计数，并[同步至各 wrapper](docs/superpowers/specs/2026-12-10-wrapper-index-filter-read-count-design.md)，不改变旧 API 行为。
 - **索引位过滤**: 固定宽度无符号字段支持[位掩码与位位置谓词](docs/design/index-filter-query.md#位操作符)，在索引匹配时执行，不改变存储格式。
 - **按周期计数**: Rust `DataSet` 在闭区间内逐段扫描可见索引，支持已编译过滤器，仅返回非空周期，不读数据段。见[读操作契约](docs/design/dataset-read-operations.md#按周期计数)。
+- **Wrapper 周期计数与位过滤**: C、Python、Node.js、Java 和 .NET 沿用现有过滤文档与计数类型，直接调用 Rust 索引层；见[语言接口契约](docs/superpowers/specs/2027-01-01-wrapper-period-count-bitwise-design.md)。
 - **数据保留回收**: `retention_window == 0` 时禁用。`timestamp_units_per_seconds == 0` 保持基于提交水位的 legacy 阈值（空库水位为 `i64::MIN`）；非零值使用当前 Unix seconds × units 的 wall-clock 阈值、严格过期边界和持久化单调 floor。详见 [数据集操作·§11](docs/design/dataset-operations.md#十一数据保留-retention-与回收) → [后台任务·§17.8](docs/design/background-and-cache.md#178-retention-reclaim-数据保留回收)。
 - **C ABI 集成**: [Store 与 C ABI Wrapper](docs/design/store-and-ffi.md)
 - **崩溃安全**: [内存与并发](docs/design/memory-and-concurrency.md#崩溃安全)

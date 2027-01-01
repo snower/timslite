@@ -42,6 +42,8 @@
 
 `period: i64` 须为正数，单位与时间戳相同。周期以 `0` 对齐，起点为 `ts - ts.rem_euclid(period)`，可早于查询起点。非正周期或匹配记录的周期起点超出 `i64` 返回 `InvalidData`。扫描逐段读取索引，不读取正文，也不提供快照。
 
+C、Python、Node.js、Java 和 .NET 直接委托上述实现；各语言的名称、结果类型和所有权见 [wrapper 契约](../superpowers/specs/2027-01-01-wrapper-period-count-bitwise-design.md)。
+
 ## 二、现有接口
 
 本节签名描述 Store-managed public `DataSet` wrapper。Public wrapper 内部持有 `Arc<Mutex<DataSetInner>>`, 因此读操作使用 `&self` 并在方法内部获取 dataset mutex。若文档需要展示 crate-internal `DataSetInner` helper, 会明确标注为 internal; internal helper 可以继续使用 `&mut self`。

@@ -441,6 +441,38 @@ impl Dataset {
         ))?)
     }
 
+    #[napi]
+    pub fn count_by_period(
+        &self,
+        start_ts: BigInt,
+        end_ts: BigInt,
+        period: BigInt,
+    ) -> napi::Result<Vec<(BigInt, f64)>> {
+        let s = types::bigint_to_i64(&start_ts)?;
+        let e = types::bigint_to_i64(&end_ts)?;
+        let p = types::bigint_to_i64(&period)?;
+        period_counts_to_rows(errors::wrap(self.inner.count_by_period(s, e, p))?)
+    }
+
+    #[napi]
+    pub fn count_by_period_with_index_filter(
+        &self,
+        start_ts: BigInt,
+        end_ts: BigInt,
+        period: BigInt,
+        index_filter: &filter::CompiledIndexFilter,
+    ) -> napi::Result<Vec<(BigInt, f64)>> {
+        let s = types::bigint_to_i64(&start_ts)?;
+        let e = types::bigint_to_i64(&end_ts)?;
+        let p = types::bigint_to_i64(&period)?;
+        period_counts_to_rows(errors::wrap(self.inner.count_by_period_with_index_filter(
+            s,
+            e,
+            p,
+            &index_filter.inner,
+        ))?)
+    }
+
     /// Open (or reuse) a named dictionary owned by this dataset.
     #[napi]
     pub fn open_dictionary(
@@ -502,4 +534,12 @@ fn count_to_number(count: usize) -> napi::Result<f64> {
     types::count_to_number(count).ok_or_else(|| {
         errors::invalid_data("count exceeds Number.MAX_SAFE_INTEGER (9007199254740991)")
     })
+}
+
+fn period_counts_to_rows(rows: Vec<(i64, usize)>) -> napi::Result<Vec<(BigInt, f64)>> {
+    rows.into_iter()
+        .map(|(period_start, count)| {
+            Ok((types::i64_to_bigint(period_start), count_to_number(count)?))
+        })
+        .collect()
 }

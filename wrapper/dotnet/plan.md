@@ -23,6 +23,7 @@
 | DOTNET-11 | Wall-clock retention timestamp units | ⏳ 待实现 | `TimestampUnitsPerSeconds` config mapping, tests, and docs |
 | DOTNET-12 | Fixed-length index data methods | ✅ 完成 | `RecordWithIndexData`, write/append/read index-data methods, tests |
 | DOTNET-13 | Index-only index data reads and partial patch | ✅ 完成 | `IndexDataRecord`, `IndexDataIoTests` |
+| DOTNET-14 | Period counts and bitwise index filters | ✅ 完成 | `PeriodCount`, `CountByPeriod`, bitwise filter tests |
 
 除 DOTNET-11 外所有阶段已完成。.NET wrapper 现已可用, 详见 [README.md](README.md)。
 
@@ -327,6 +328,33 @@ wrapper/dotnet/
 - [x] 添加 public `IndexDataRecord` 和 `Dataset.ReadIndexData`、`ReadLatestIndexData`、`WriteIndexData`。
 - [x] 覆盖 `[1,2,3,4]` 在 offset `1` patch `[9,8]`、缺失、零宽、非法 offset、正文不变和 latest 不回退测试。
 - [x] 运行 focused native `cargo test`、`cargo check`/`cargo build` native 和 `dotnet test` wrapper。
+
+---
+
+## Phase DOTNET-14: Period counts and bitwise index filters
+
+文件:
+
+- Modify: `wrapper/dotnet/native/src/timslite.udl`
+- Modify: `wrapper/dotnet/native/src/bridge.rs`
+- Modify: `wrapper/dotnet/native/src/lib.rs`
+- Modify: `wrapper/dotnet/generated/timslite.cs`
+- Modify: `wrapper/dotnet/src/Timslite/Records.cs`
+- Modify: `wrapper/dotnet/src/Timslite/Dataset.cs`
+- Modify: `wrapper/dotnet/native/tests/bridge_tests.rs`
+- Modify: `wrapper/dotnet/tests/Timslite.Tests/IndexFilterTests.cs`
+- Modify: `wrapper/dotnet/README.md`
+- Modify: `wrapper/dotnet/design.md`
+- Modify: `wrapper/dotnet/plan.md`
+
+任务:
+
+- [x] 在 UDL/bridge 暴露 `PeriodCount` 以及 `count_by_period`、`count_by_period_with_index_filter`，带 `usize` 到 `u64` 检查转换。
+- [x] 用 `uniffi-bindgen-cs` 重新生成 tracked C# binding。
+- [x] 添加 public `PeriodCount(long PeriodStart, ulong Count)` 和 `Dataset.CountByPeriod*`，沿用 `Count` 的异常与生命周期约定。
+- [x] 覆盖负时间戳、空桶省略、含端点、过滤、反向/空范围、非法 period、过滤宽度不匹配和 null/disposed 生命周期。
+- [x] 通过真实 C# 过滤文档覆盖四个位操作符、`ulong` 高位掩码与位位置数组及核心校验错误。
+- [x] 运行 focused .NET 测试、native bridge 测试和 native `cargo check`。
 
 ---
 

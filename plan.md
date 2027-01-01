@@ -71,6 +71,7 @@
 | 58 后续 | 各语言 wrapper 过滤点读与范围计数 | ✅ 完成 | [wrapper 实现计划](docs/superpowers/plans/2026-12-10-wrapper-index-filter-read-count.md) |
 | 59 | Rust DataSet 按周期计数 | ✅ 完成 | [phase-59-dataset-count-by-period.md](docs/plan/phase-59-dataset-count-by-period.md) |
 | 60 | 索引字段位过滤 | ✅ 完成 | [phase-60-index-filter-bitwise.md](docs/plan/phase-60-index-filter-bitwise.md) |
+| 59–60 后续 | 各语言 wrapper 周期计数与位过滤 | ✅ 完成 | [实施计划](docs/superpowers/plans/2027-01-01-wrapper-period-count-bitwise.md) |
 | 51 后续 | Rust 索引专用读写与 Journal 扩展 | ✅ 已实现 | [实施 checklist](docs/plan/dataset-index-data-io.md) |
 | 52 后续 | 各语言 wrapper 索引专用读写 | ✅ 已实现 | [实施 checklist](docs/superpowers/plans/2026-12-22-wrapper-index-data-io.md) |
 | 56 后续 | Dataset Dictionary 语言封装 | ✅ 完成 | [dataset-dictionary-wrappers.md](docs/plan/dataset-dictionary-wrappers.md) |

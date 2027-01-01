@@ -87,4 +87,6 @@ public sealed record JournalRecord(long Sequence, byte[] Data)
 
 public sealed record LengthEntry(long Timestamp, uint Length);
 
+public sealed record PeriodCount(long PeriodStart, ulong Count);
+
 public sealed record TickResult(ulong ExecutedTasks, ulong NextDelayMs);

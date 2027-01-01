@@ -405,3 +405,211 @@ class TestFilteredPointReadsAndCounts:
             assert negative.count(6, 5) == 0
         finally:
             store.close()
+
+
+class TestPeriodCounts:
+    def test_count_by_period_negative_timestamps_gaps_and_inclusive_end(self, tmpdir):
+        store = timslite.Store.open(tmpdir)
+        try:
+            for continuous in (False, True):
+                name = f"period_{int(continuous)}"
+                store.create_dataset(
+                    name,
+                    "data",
+                    index_data_size=8,
+                    index_continuous=continuous,
+                )
+                ds = store.open_dataset(name, "data")
+                for ts, value in [(-1, 1), (0, 2), (20, 1)]:
+                    ds.write_with_index_data(ts, b"x", _le64(value))
+
+                rows = ds.count_by_period(-1, 20, 10)
+                assert rows == [(-10, 1), (0, 1), (20, 1)]
+                assert isinstance(rows, list)
+                assert all(
+                    isinstance(row, tuple)
+                    and len(row) == 2
+                    and isinstance(row[0], int)
+                    and isinstance(row[1], int)
+                    for row in rows
+                )
+                # Inclusive end, empty gap, reversed range, and no matches.
+                assert ds.count_by_period(20, 20, 10) == [(20, 1)]
+                assert ds.count_by_period(1, 19, 10) == []
+                assert ds.count_by_period(20, -1, 10) == []
+                assert ds.count_by_period(21, 100, 10) == []
+
+                # Filter matches -1 and 20, omitting the bucket at 0.
+                compiled = ds.compile_index_filter({"<Q0": {"$bitsAnySet": [0]}})
+                assert ds.count_by_period_with_index_filter(-1, 20, 10, compiled) == [
+                    (-10, 1),
+                    (20, 1),
+                ]
+                assert ds.count_by_period_with_index_filter(1, 19, 10, compiled) == []
+                assert ds.count_by_period_with_index_filter(20, -1, 10, compiled) == []
+        finally:
+            store.close()
+
+    def test_period_counts_validate_period_even_for_reversed_range(self, tmpdir):
+        store, ds = _make_dataset(tmpdir, "period_errors", 8)
+        try:
+            compiled = ds.compile_index_filter({"<Q0": 1})
+            for period in (0, -1, -(1 << 63)):
+                with pytest.raises(timslite.TmslInvalidDataError):
+                    ds.count_by_period(20, -1, period)
+                with pytest.raises(timslite.TmslInvalidDataError):
+                    ds.count_by_period(0, 0, period)
+                with pytest.raises(timslite.TmslInvalidDataError):
+                    ds.count_by_period_with_index_filter(20, -1, period, compiled)
+                with pytest.raises(timslite.TmslInvalidDataError):
+                    ds.count_by_period_with_index_filter(0, 0, period, compiled)
+        finally:
+            store.close()
+
+    def test_period_filter_width_mismatch_errors_for_reversed_and_empty_ranges(self, tmpdir):
+        store, wide = _make_dataset(tmpdir, "wide", 8)
+        try:
+            store.create_dataset("narrow", "data", index_data_size=4)
+            narrow = store.open_dataset("narrow", "data")
+            compiled = wide.compile_index_filter({"<Q0": {"$bitsAllSet": 1 << 63}})
+            with pytest.raises(timslite.TmslInvalidDataError):
+                narrow.count_by_period_with_index_filter(1, 1, 10, compiled)
+            with pytest.raises(timslite.TmslInvalidDataError):
+                narrow.count_by_period_with_index_filter(20, -1, 10, compiled)
+        finally:
+            store.close()
+
+
+class TestBitwiseIndexFilter:
+    def _make_flags_dataset(self, tmpdir, name="bitwise"):
+        store = timslite.Store.open(tmpdir)
+        store.create_dataset(name, "data", index_data_size=1)
+        ds = store.open_dataset(name, "data")
+        for ts, flags in zip((10, 11, 12), (0, 1, 9)):
+            ds.write_with_index_data(ts, b"x", bytes([flags]))
+        return store, ds
+
+    @pytest.mark.parametrize(
+        ("operator", "expected_timestamps"),
+        [
+            ("$bitsAllClear", [10]),
+            ("$bitsAllSet", [12]),
+            ("$bitsAnyClear", [10, 11]),
+            ("$bitsAnySet", [11, 12]),
+        ],
+    )
+    def test_bitwise_truth_modes_with_mask_and_positions(
+        self, tmpdir, operator, expected_timestamps
+    ):
+        store, ds = self._make_flags_dataset(tmpdir)
+        try:
+            for operand in (9, [0, 3, 0]):
+                compiled = ds.compile_index_filter({"B0": {operator: operand}})
+                assert ds.count(10, 12) == 3
+                assert ds.count_with_index_filter(10, 12, compiled) == len(
+                    expected_timestamps
+                )
+                assert ds.count_by_period(10, 12, 1) == [
+                    (10, 1),
+                    (11, 1),
+                    (12, 1),
+                ]
+                assert ds.count_by_period_with_index_filter(10, 12, 1, compiled) == [
+                    (ts, 1) for ts in expected_timestamps
+                ]
+                assert ds.query_all_with_index_filter(10, 12, compiled) == [
+                    (ts, b"x") for ts in expected_timestamps
+                ]
+        finally:
+            store.close()
+
+    @pytest.mark.parametrize(
+        ("operator", "matches"),
+        [
+            ("$bitsAllClear", True),
+            ("$bitsAllSet", True),
+            ("$bitsAnyClear", False),
+            ("$bitsAnySet", False),
+        ],
+    )
+    def test_bitwise_zero_mask_and_empty_positions(self, tmpdir, operator, matches):
+        store = timslite.Store.open(tmpdir)
+        try:
+            store.create_dataset("zero_mask", "data", index_data_size=1)
+            ds = store.open_dataset("zero_mask", "data")
+            ds.write_with_index_data(10, b"x", bytes([255]))
+            for operand in (0, []):
+                compiled = ds.compile_index_filter({"B0": {operator: operand}})
+                expected = [(10, b"x")] if matches else []
+                assert ds.query_all_with_index_filter(10, 10, compiled) == expected
+                assert ds.count_by_period_with_index_filter(10, 10, 1, compiled) == (
+                    [(10, 1)] if matches else []
+                )
+        finally:
+            store.close()
+
+    def test_q_field_high_bit_preserves_precision_and_period_buckets(self, tmpdir):
+        store, ds = _make_dataset(tmpdir, "high_bit", 8)
+        try:
+            high = 1 << 63
+            ds.write_with_index_data(-1, b"a", _le64(high))
+            ds.write_with_index_data(0, b"b", _le64(1))
+            ds.write_with_index_data(20, b"c", _le64(high | 1))
+
+            assert ds.count_by_period(-1, 20, 10) == [(-10, 1), (0, 1), (20, 1)]
+            for operand in (high, [63]):
+                all_set = ds.compile_index_filter({"<Q0": {"$bitsAllSet": operand}})
+                all_clear = ds.compile_index_filter({"<Q0": {"$bitsAllClear": operand}})
+                any_set = ds.compile_index_filter({"<Q0": {"$bitsAnySet": operand}})
+                any_clear = ds.compile_index_filter({"<Q0": {"$bitsAnyClear": operand}})
+
+                matching = [(-10, 1), (20, 1)]
+                for compiled in (all_set, any_set):
+                    assert ds.count_with_index_filter(-1, 20, compiled) == 2
+                    assert ds.count_by_period_with_index_filter(
+                        -1, 20, 10, compiled
+                    ) == matching
+                    assert ds.query_all_with_index_filter(-1, 20, compiled) == [
+                        (-1, b"a"),
+                        (20, b"c"),
+                    ]
+                for compiled in (all_clear, any_clear):
+                    assert ds.count_with_index_filter(-1, 20, compiled) == 1
+                    assert ds.count_by_period_with_index_filter(
+                        -1, 20, 10, compiled
+                    ) == [(0, 1)]
+                    assert ds.query_all_with_index_filter(-1, 20, compiled) == [
+                        (0, b"b")
+                    ]
+
+            empty = ds.compile_index_filter({"<Q0": {"$bitsAllSet": 1 << 62}})
+            assert ds.query_all_with_index_filter(-1, 20, empty) == []
+            assert ds.count_with_index_filter(-1, 20, empty) == 0
+            assert ds.count_by_period_with_index_filter(-1, 20, 10, empty) == []
+        finally:
+            store.close()
+
+    @pytest.mark.parametrize(
+        ("field", "operator", "operand", "path_fragment"),
+        [
+            ("B0", "$bitsAnySet", 1 << 64, "B0.$bitsAnySet"),
+            ("B0", "$bitsAnyClear", 256, "B0.$bitsAnyClear"),
+            ("B0", "$bitsAnyClear", -1, "B0.$bitsAnyClear"),
+            ("B0", "$bitsAllSet", 1.0, "B0.$bitsAllSet"),
+            ("B0", "$bitsAllClear", [0, 8], "B0.$bitsAllClear[1]"),
+            ("B0", "$bitsAllClear", [0, -1], "B0.$bitsAllClear[1]"),
+            ("B0", "$bitsAllClear", [[1]], "B0.$bitsAllClear[0]"),
+            ("<q0", "$bitsAllSet", 1, "<q0.$bitsAllSet"),
+            ("<d0", "$bitsAllSet", 1, "<d0.$bitsAllSet"),
+        ],
+    )
+    def test_bitwise_rejects_invalid_fields_and_operands(
+        self, tmpdir, field, operator, operand, path_fragment
+    ):
+        store, ds = _make_dataset(tmpdir, "bitwise_errors", 8)
+        try:
+            with pytest.raises(timslite.TmslInvalidDataError) as error:
+                ds.compile_index_filter({field: {operator: operand}})
+            assert path_fragment in str(error.value)
+        finally:
+            store.close()
