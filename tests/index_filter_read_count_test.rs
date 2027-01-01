@@ -628,3 +628,31 @@ fn period_counts_validate_period_and_reject_unrepresentable_matching_start() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn bitwise_index_filter_is_shared_by_point_reads_and_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open_store(dir.path());
+    let ds = create_dataset(&mut store, "bitwise_counts", 0, 1, 0);
+    for (ts, flags) in (10..=14).zip([0, 1, 9, 8, 0]) {
+        ds.write_with_index_data(ts, b"payload", &[flags]).unwrap();
+    }
+    let filter = ds
+        .compile_index_filter(&vec![(
+            "B0".into(),
+            IndexFilterValue::Object(vec![(
+                "$bitsAnySet".into(),
+                IndexFilterValue::Array(vec![IndexFilterValue::U64(0)]),
+            )]),
+        )])
+        .unwrap();
+
+    assert!(ds.read_exist_with_index_filter(11, &filter).unwrap());
+    assert!(!ds.read_exist_with_index_filter(13, &filter).unwrap());
+    assert_eq!(ds.count_with_index_filter(10, 14, &filter).unwrap(), 2);
+    assert_eq!(
+        ds.count_by_period_with_index_filter(10, 14, 2, &filter)
+            .unwrap(),
+        [(10, 1), (12, 1)]
+    );
+}

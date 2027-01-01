@@ -15,7 +15,7 @@ use crate::error::{Result, TmslError};
 const MAX_DEPTH: usize = 32;
 /// Maximum number of program nodes/conditions, counted before optimization.
 const MAX_NODES: usize = 4096;
-/// Maximum total number of `$in`/`$nin` membership elements across a document.
+/// Maximum total number of membership elements and bit positions across a document.
 const MAX_MEMBERSHIP: usize = 65536;
 /// Sets at or below this size use a linear scan; larger sets use binary search.
 const BINARY_SEARCH_THRESHOLD: usize = 16;
@@ -31,7 +31,7 @@ pub type IndexFilter = Vec<(String, IndexFilterValue)>;
 pub enum IndexFilterValue {
     /// A nested object (query object or field operator object).
     Object(IndexFilter),
-    /// An array value, used by `$in`/`$nin` and `$and`/`$or`/`$nor`.
+    /// An array value, used by membership, bitwise, and logical operators.
     Array(Vec<IndexFilterValue>),
     /// A signed integer literal.
     I64(i64),
@@ -346,6 +346,14 @@ enum IntCheck {
     Lte(i128),
     In(IntSet),
     Nin(IntSet),
+    Bits(BitOp, u64),
+}
+
+enum BitOp {
+    AllClear,
+    AllSet,
+    AnyClear,
+    AnySet,
 }
 
 impl IntCheck {
@@ -359,6 +367,15 @@ impl IntCheck {
             IntCheck::Lte(c) => value <= *c,
             IntCheck::In(set) => set.contains(value),
             IntCheck::Nin(set) => !set.contains(value),
+            IntCheck::Bits(op, mask) => {
+                let selected = (value as u64) & mask;
+                match op {
+                    BitOp::AllClear => selected == 0,
+                    BitOp::AllSet => selected == *mask,
+                    BitOp::AnyClear => selected != *mask,
+                    BitOp::AnySet => selected != 0,
+                }
+            }
         }
     }
 }
@@ -728,10 +745,20 @@ impl Compiler {
                     logical.push(self.make_not(inner, &operator_path)?);
                 }
                 other => {
-                    return Err(invalid(
-                        &operator_path,
-                        format!("unknown field operator '{other}'"),
-                    ))
+                    let op = match other {
+                        "$bitsAllClear" => BitOp::AllClear,
+                        "$bitsAllSet" => BitOp::AllSet,
+                        "$bitsAnyClear" => BitOp::AnyClear,
+                        "$bitsAnySet" => BitOp::AnySet,
+                        _ => {
+                            return Err(invalid(
+                                &operator_path,
+                                format!("unknown field operator '{other}'"),
+                            ));
+                        }
+                    };
+                    let mask = self.compile_bit_mask(value, spec.kind, &operator_path)?;
+                    int_checks.push(IntCheck::Bits(op, mask));
                 }
             }
         }
@@ -766,6 +793,51 @@ impl Compiler {
         }
         parts.extend(logical);
         self.combine_and(parts, field_path)
+    }
+
+    fn compile_bit_mask(
+        &mut self,
+        value: &IndexFilterValue,
+        kind: FieldKind,
+        path: &str,
+    ) -> Result<u64> {
+        let FieldKind::Int {
+            signed: false,
+            width,
+        } = kind
+        else {
+            return Err(invalid(
+                path,
+                "bitwise operator requires an unsigned integer field",
+            ));
+        };
+        let IndexFilterValue::Array(positions) = value else {
+            return Ok(convert_int(value, kind, path)? as u64);
+        };
+
+        self.add_membership(positions.len(), path)?;
+        let bit_width = u64::from(width) * 8;
+        let mut mask = 0;
+        for (index, position) in positions.iter().enumerate() {
+            let position = match position {
+                IndexFilterValue::I64(bit) if *bit >= 0 => *bit as u64,
+                IndexFilterValue::U64(bit) => *bit,
+                _ => {
+                    return Err(invalid(
+                        &format!("{path}[{index}]"),
+                        "bit position must be a nonnegative integer",
+                    ));
+                }
+            };
+            if position >= bit_width {
+                return Err(invalid(
+                    &format!("{path}[{index}]"),
+                    format!("bit position {position} is out of range for a {bit_width}-bit field"),
+                ));
+            }
+            mask |= 1u64 << position;
+        }
+        Ok(mask)
     }
 }
 
@@ -1122,6 +1194,121 @@ mod tests {
         assert!(matches(vec![("H0", i(2))], 2, &bytes));
         assert!(matches(vec![(">H0", i(2))], 2, &bytes));
         assert!(!matches(vec![("<H0", i(2))], 2, &bytes));
+    }
+
+    #[test]
+    fn bitwise_operators_match_the_selected_bits() {
+        for (op, expected, zero_mask) in [
+            ("$bitsAllClear", [true, false, false], true),
+            ("$bitsAllSet", [false, false, true], true),
+            ("$bitsAnyClear", [true, true, false], false),
+            ("$bitsAnySet", [false, true, true], false),
+        ] {
+            for operand in [i(9), u(9), arr(vec![i(0), u(3), i(0)])] {
+                let filter = compile(&f(vec![("B0", obj(vec![(op, operand)]))]), 1).unwrap();
+                for (value, expected) in [0, 1, 9].into_iter().zip(expected) {
+                    assert_eq!(filter.matches(0, &[value]), expected, "{op} on {value}");
+                }
+                assert!(!filter.matches(0, &[]));
+            }
+            for operand in [u(0), arr(vec![])] {
+                assert_eq!(
+                    matches(vec![("B0", obj(vec![(op, operand)]))], 1, &[255]),
+                    zero_mask,
+                    "{op} with no selected bits"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bitwise_respects_unsigned_width_and_numeric_byte_order() {
+        for (key, bytes, position) in [
+            ("B0", &[0x80][..], 7),
+            ("<H0", &[0, 0x80][..], 15),
+            ("I0", &[0x80, 0, 0, 0][..], 31),
+            (">L0", &[0x80, 0, 0, 0][..], 31),
+            ("Q0", &[0x80, 0, 0, 0, 0, 0, 0, 0][..], 63),
+        ] {
+            assert!(matches(
+                vec![(key, obj(vec![("$bitsAllSet", arr(vec![u(position)]))]))],
+                bytes.len() as u32,
+                bytes
+            ));
+        }
+        let bit_15 = obj(vec![("$bitsAnySet", u(0x8000))]);
+        assert!(matches(vec![("H0", bit_15.clone())], 2, &[0x80, 0]));
+        assert!(!matches(vec![("<H0", bit_15)], 2, &[0x80, 0]));
+        assert!(matches(
+            vec![("Q0", obj(vec![("$bitsAllSet", u(u64::MAX))]))],
+            8,
+            &[0xff; 8]
+        ));
+    }
+
+    #[test]
+    fn bitwise_rejects_invalid_fields_and_operands_with_paths() {
+        for key in ["b0", "q0", "f0", "d0", "T10"] {
+            let error = expect_error(vec![(key, obj(vec![("$bitsAllSet", u(1))]))], 8);
+            assert!(error.contains(&format!("{key}.$bitsAllSet:")), "{error}");
+            assert!(error.contains("unsigned integer field"), "{error}");
+        }
+        for (operand, path) in [
+            (i(-1), "B0.$bitsAnyClear:"),
+            (fl(1.0), "B0.$bitsAnyClear:"),
+            (u(256), "B0.$bitsAnyClear:"),
+            (obj(vec![]), "B0.$bitsAnyClear:"),
+            (arr(vec![u(0), i(-1)]), "B0.$bitsAnyClear[1]:"),
+            (arr(vec![u(0), fl(1.0)]), "B0.$bitsAnyClear[1]:"),
+            (arr(vec![u(0), u(8)]), "B0.$bitsAnyClear[1]:"),
+            (arr(vec![u(0), arr(vec![u(1)])]), "B0.$bitsAnyClear[1]:"),
+        ] {
+            let error = expect_error(vec![("B0", obj(vec![("$bitsAnyClear", operand)]))], 1);
+            assert!(error.contains(path), "{error}");
+            assert!(!error.contains("unknown field operator"), "{error}");
+        }
+        let error = expect_error(
+            vec![("Q0", obj(vec![("$bitsAnySet", arr(vec![u(64)]))]))],
+            8,
+        );
+        assert!(error.contains("Q0.$bitsAnySet[0]:"), "{error}");
+    }
+
+    #[test]
+    fn bitwise_combines_with_comparisons_and_field_not() {
+        let filter = compile(
+            &f(vec![(
+                "B0",
+                obj(vec![
+                    ("$gt", u(1)),
+                    ("$bitsAllSet", u(1)),
+                    ("$not", obj(vec![("$bitsAnySet", u(8))])),
+                ]),
+            )]),
+            1,
+        )
+        .unwrap();
+        for (value, expected) in [(1, false), (2, false), (3, true), (9, false)] {
+            assert_eq!(filter.matches(0, &[value]), expected, "value {value}");
+        }
+    }
+
+    #[test]
+    fn bitwise_positions_share_membership_limit_before_deduplication() {
+        let document = |positions| {
+            f(vec![(
+                "B0",
+                obj(vec![
+                    ("$in", arr(vec![u(1)])),
+                    ("$bitsAllSet", arr(vec![u(0); positions])),
+                ]),
+            )])
+        };
+        assert!(compile(&document(65_535), 1).unwrap().matches(0, &[1]));
+        assert!(matches!(
+            compile(&document(65_536), 1),
+            Err(TmslError::InvalidData(message)) if message.contains("membership element limit")
+        ));
     }
 
     #[test]
