@@ -110,7 +110,7 @@ DataSet 读写热路径专项的实现与验证见 [实施 checklist](docs/plan/
 
 Dataset 点读、惰性扫描和前向发布去重见[实施清单](docs/plan/dataset-hotpath-dedup.md)。
 
-后续稀疏正序发布与乱序补点、filler 解码和压缩缓存命中优化见[实施与验证](docs/plan/dataset-hotpath-followup.md)。
+后续稀疏正序发布与乱序补点、filler 解码、压缩缓存命中及惰性索引游标复用见[实施与验证](docs/plan/dataset-hotpath-followup.md)。
 
 DataSet 扫描与写入复用见[验证记录](docs/plan/dataset-scan-and-write-reuse.md)。
 

@@ -858,6 +858,7 @@ impl DataSet {
             .map(|row| row.entry))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn seek_query_index_entry(
         &self,
         start: i64,
@@ -876,6 +877,7 @@ impl DataSet {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn seek_query_index_entry_all(
         &self,
         start: i64,
@@ -884,6 +886,34 @@ impl DataSet {
         reverse: bool,
     ) -> Result<Option<IndexCursorEntry>> {
         self.seek_index(start, end, position, reverse, IndexCursorSpec::all())
+    }
+
+    pub(crate) fn seek_query_index_entry_in_place(
+        &self,
+        start: i64,
+        end: i64,
+        cursor: &mut Option<IndexEntryPosition>,
+        reverse: bool,
+        filter: Option<&CompiledIndexFilter>,
+    ) -> Result<Option<IndexEntry>> {
+        self.seek_index_in_place(
+            start,
+            end,
+            cursor,
+            reverse,
+            filter.map_or_else(IndexCursorSpec::visible, IndexCursorSpec::filtered),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seek_query_index_entry_all_in_place(
+        &self,
+        start: i64,
+        end: i64,
+        cursor: &mut Option<IndexEntryPosition>,
+        reverse: bool,
+    ) -> Result<Option<IndexEntry>> {
+        self.seek_index_in_place(start, end, cursor, reverse, IndexCursorSpec::all())
     }
 
     fn seek_index(
@@ -900,6 +930,23 @@ impl DataSet {
         } else {
             self.index_reader
                 .next_entry_at_or_after(start, end, position, spec)
+        }
+    }
+
+    fn seek_index_in_place(
+        &self,
+        start: i64,
+        end: i64,
+        cursor: &mut Option<IndexEntryPosition>,
+        reverse: bool,
+        spec: IndexCursorSpec<'_>,
+    ) -> Result<Option<IndexEntry>> {
+        if reverse {
+            self.index_reader
+                .next_entry_at_or_before_in_place(start, end, cursor, spec)
+        } else {
+            self.index_reader
+                .next_entry_at_or_after_in_place(start, end, cursor, spec)
         }
     }
 

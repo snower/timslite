@@ -45,6 +45,8 @@ pub(crate) mod test_hooks {
         static ARCHIVED_RANGE_REFRESHES: Cell<usize> = const { Cell::new(0) };
         static INDEX_SEGMENT_ACCESSES: Cell<usize> = const { Cell::new(0) };
         static INDEX_SEGMENT_READS: Cell<usize> = const { Cell::new(0) };
+        static CURSOR_DIRECTORY_CLONES: Cell<usize> = const { Cell::new(0) };
+        static CURSOR_READER_CLONES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn reset_intermediate_index_collections() {
@@ -93,6 +95,27 @@ pub(crate) mod test_hooks {
 
     pub(super) fn record_index_segment_read() {
         INDEX_SEGMENT_READS.set(INDEX_SEGMENT_READS.get() + 1);
+    }
+
+    pub(crate) fn reset_cursor_clones() {
+        CURSOR_DIRECTORY_CLONES.set(0);
+        CURSOR_READER_CLONES.set(0);
+    }
+
+    pub(crate) fn cursor_directory_clones() -> usize {
+        CURSOR_DIRECTORY_CLONES.get()
+    }
+
+    pub(crate) fn cursor_reader_clones() -> usize {
+        CURSOR_READER_CLONES.get()
+    }
+
+    pub(super) fn record_cursor_directory_clone() {
+        CURSOR_DIRECTORY_CLONES.set(CURSOR_DIRECTORY_CLONES.get() + 1);
+    }
+
+    pub(super) fn record_cursor_reader_clone() {
+        CURSOR_READER_CLONES.set(CURSOR_READER_CLONES.get() + 1);
     }
 
     pub(super) fn reset_slot_buffer_encodings() {
@@ -446,11 +469,22 @@ impl IndexEntryReadGuard<'_> {
 /// Owned, stable read handle for one mapped index segment. It can be kept
 /// after releasing the directory lock; each read takes the segment read lock
 /// and fails with `MmapError` if the segment was idle-closed concurrently.
-#[derive(Clone)]
 pub(crate) struct IndexSegmentReader {
     handle: IndexSegmentHandle,
     index_continuous: bool,
     retired: Arc<AtomicBool>,
+}
+
+impl Clone for IndexSegmentReader {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        test_hooks::record_cursor_reader_clone();
+        Self {
+            handle: self.handle.clone(),
+            index_continuous: self.index_continuous,
+            retired: Arc::clone(&self.retired),
+        }
+    }
 }
 
 impl IndexSegmentReader {
@@ -568,10 +602,20 @@ struct IndexDirectoryState {
 /// directory, continuous base timestamp and retirement state. Directory write
 /// operations serialize cold open, install, close and removal; the directory
 /// lock is never held while waiting on a published segment lock.
-#[derive(Clone)]
 pub(crate) struct IndexDirectory {
     inner: Arc<RwLock<IndexDirectoryState>>,
     retired: Arc<AtomicBool>,
+}
+
+impl Clone for IndexDirectory {
+    fn clone(&self) -> Self {
+        #[cfg(test)]
+        test_hooks::record_cursor_directory_clone();
+        Self {
+            inner: Arc::clone(&self.inner),
+            retired: Arc::clone(&self.retired),
+        }
+    }
 }
 
 impl IndexDirectory {
@@ -1296,6 +1340,194 @@ fn cursor_forward_start_index(
     }
 }
 
+enum CursorSegmentScan {
+    Found {
+        entry_index: usize,
+        entry: IndexEntry,
+    },
+    NextSegment,
+    Done,
+}
+
+fn scan_forward_segment(
+    seg: &IndexSegment,
+    ic: bool,
+    same: Option<&IndexEntryPosition>,
+    scan_start: i64,
+    end_ts: i64,
+    visible_only: bool,
+    filter: Option<&CompiledIndexFilter>,
+) -> Result<CursorSegmentScan> {
+    let Some((bound, start_index)) = cursor_forward_start_index(seg, ic, same, scan_start) else {
+        return Ok(CursorSegmentScan::Done);
+    };
+    let Some(start_index) = start_index else {
+        return Ok(CursorSegmentScan::NextSegment);
+    };
+
+    let mut fast_filler_start = None;
+    for entry_index in start_index..seg.wrote_count {
+        if filter.is_some() {
+            let (entry, index_data) = seg.read_entry_and_index_data_at(entry_index)?;
+            if entry.timestamp < bound {
+                continue;
+            }
+            if entry.timestamp > end_ts {
+                return Ok(CursorSegmentScan::Done);
+            }
+            if entry.is_filler() {
+                fast_filler_start = Some(entry_index + 1);
+                break;
+            }
+            if let Some(filter) = filter {
+                if !filter.matches(entry.timestamp, index_data) {
+                    continue;
+                }
+            }
+            return Ok(CursorSegmentScan::Found { entry_index, entry });
+        }
+        let entry = seg.read_entry_at_index(entry_index)?;
+        if entry.timestamp < bound {
+            continue;
+        }
+        if entry.timestamp > end_ts {
+            return Ok(CursorSegmentScan::Done);
+        }
+        if visible_only && entry.is_filler() {
+            fast_filler_start = Some(entry_index + 1);
+            break;
+        }
+        return Ok(CursorSegmentScan::Found { entry_index, entry });
+    }
+    if let Some(fast_start) = fast_filler_start {
+        for entry_index in fast_start..seg.wrote_count {
+            if filter.is_some() {
+                let (entry, index_data) = seg.read_cursor_entry_and_index_data_at(entry_index)?;
+                if entry.timestamp < bound {
+                    continue;
+                }
+                if entry.timestamp > end_ts {
+                    return Ok(CursorSegmentScan::Done);
+                }
+                if entry.is_filler() {
+                    continue;
+                }
+                if let Some(filter) = filter {
+                    if !filter.matches(entry.timestamp, index_data) {
+                        continue;
+                    }
+                }
+                return Ok(CursorSegmentScan::Found { entry_index, entry });
+            }
+            let entry = seg.read_cursor_entry_at_index(entry_index)?;
+            if entry.timestamp < bound {
+                continue;
+            }
+            if entry.timestamp > end_ts {
+                return Ok(CursorSegmentScan::Done);
+            }
+            if visible_only && entry.is_filler() {
+                continue;
+            }
+            return Ok(CursorSegmentScan::Found { entry_index, entry });
+        }
+    }
+
+    Ok(CursorSegmentScan::NextSegment)
+}
+
+fn cursor_next_forward_in_place<F>(
+    directory: &IndexDirectory,
+    ic: bool,
+    lookup: &mut F,
+    start_ts: i64,
+    end_ts: i64,
+    cursor: &mut Option<IndexEntryPosition>,
+    visible_only: bool,
+    filter: Option<&CompiledIndexFilter>,
+) -> Result<Option<IndexEntry>>
+where
+    F: FnMut(i64, bool) -> Result<Option<IndexSegmentReader>>,
+{
+    if start_ts > end_ts {
+        return Ok(None);
+    }
+
+    let scan_start = start_ts;
+    let mut active = cursor.as_ref().is_some_and(|position| !position.held_only);
+    let mut key = if active {
+        cursor
+            .as_ref()
+            .map(|position| position.segment_start_timestamp)
+    } else {
+        directory.first_key_in_range(scan_start, end_ts)
+    };
+
+    while let Some(segment_start_timestamp) = key {
+        if segment_start_timestamp > end_ts {
+            return Ok(None);
+        }
+        let reuse_held = cursor
+            .as_ref()
+            .is_some_and(|position| position.segment_start_timestamp == segment_start_timestamp);
+        if reuse_held {
+            let outcome = {
+                let position = cursor.as_ref().expect("cursor checked above");
+                let seg = position.segment.read_mapped()?;
+                let same = if active { Some(position) } else { None };
+                scan_forward_segment(&seg, ic, same, scan_start, end_ts, visible_only, filter)?
+            };
+            match outcome {
+                CursorSegmentScan::Found { entry_index, entry } => {
+                    let position = cursor.as_mut().expect("cursor checked above");
+                    position.entry_index = entry_index;
+                    position.timestamp = entry.timestamp;
+                    position.held_only = false;
+                    return Ok(Some(entry));
+                }
+                CursorSegmentScan::Done => return Ok(None),
+                CursorSegmentScan::NextSegment => {
+                    key = directory.next_key_after(segment_start_timestamp);
+                    active = false;
+                    continue;
+                }
+            }
+        }
+
+        let reader = match lookup(segment_start_timestamp, true)? {
+            Some(reader) => {
+                #[cfg(test)]
+                test_hooks::maybe_pause_pin_after_open(segment_start_timestamp);
+                reader
+            }
+            None => return Err(cursor_not_found(segment_start_timestamp)),
+        };
+        let outcome = {
+            let seg = reader.read_mapped()?;
+            scan_forward_segment(&seg, ic, None, scan_start, end_ts, visible_only, filter)?
+        };
+        match outcome {
+            CursorSegmentScan::Found { entry_index, entry } => {
+                *cursor = Some(IndexEntryPosition {
+                    segment_start_timestamp,
+                    entry_index,
+                    timestamp: entry.timestamp,
+                    segment: reader,
+                    held_only: false,
+                });
+                return Ok(Some(entry));
+            }
+            CursorSegmentScan::Done => return Ok(None),
+            CursorSegmentScan::NextSegment => {
+                key = directory.next_key_after(segment_start_timestamp);
+                active = false;
+            }
+        }
+    }
+
+    Ok(None)
+}
+
 fn cursor_next_forward<F>(
     directory: &IndexDirectory,
     ic: bool,
@@ -1309,163 +1541,21 @@ fn cursor_next_forward<F>(
 where
     F: FnMut(i64, bool) -> Result<Option<IndexSegmentReader>>,
 {
-    if start_ts > end_ts {
-        return Ok(None);
-    }
-
-    let scan_start = start_ts;
-    let held = cursor;
-    let mut active = cursor.filter(|position| !position.held_only);
-    let mut key = active
-        .map(|position| position.segment_start_timestamp)
-        .or_else(|| directory.first_key_in_range(scan_start, end_ts));
-
-    while let Some(segment_start_timestamp) = key {
-        if segment_start_timestamp > end_ts {
-            return Ok(None);
-        }
-        let reader = match held {
-            Some(position) if position.segment_start_timestamp == segment_start_timestamp => {
-                position.segment.clone()
-            }
-            _ => match lookup(segment_start_timestamp, true)? {
-                Some(reader) => {
-                    #[cfg(test)]
-                    test_hooks::maybe_pause_pin_after_open(segment_start_timestamp);
-                    reader
-                }
-                None => return Err(cursor_not_found(segment_start_timestamp)),
-            },
-        };
-        let seg = reader.read_mapped()?;
-        let same =
-            active.filter(|position| position.segment_start_timestamp == segment_start_timestamp);
-        let Some((bound, start_index)) = cursor_forward_start_index(&seg, ic, same, scan_start)
-        else {
-            return Ok(None);
-        };
-        let Some(start_index) = start_index else {
-            drop(seg);
-            key = directory.next_key_after(segment_start_timestamp);
-            active = None;
-            continue;
-        };
-
-        let mut fast_filler_start = None;
-        for entry_index in start_index..seg.wrote_count {
-            if filter.is_some() {
-                let (entry, index_data) = seg.read_entry_and_index_data_at(entry_index)?;
-                if entry.timestamp < bound {
-                    continue;
-                }
-                if entry.timestamp > end_ts {
-                    return Ok(None);
-                }
-                if entry.is_filler() {
-                    fast_filler_start = Some(entry_index + 1);
-                    break;
-                }
-                if let Some(filter) = filter {
-                    if !filter.matches(entry.timestamp, index_data) {
-                        continue;
-                    }
-                }
-                let timestamp = entry.timestamp;
-                return Ok(Some(IndexCursorMatch {
-                    position: IndexEntryPosition {
-                        segment_start_timestamp,
-                        entry_index,
-                        timestamp,
-                        segment: reader.clone(),
-                        held_only: false,
-                    },
-                    entry,
-                }));
-            }
-            let entry = seg.read_entry_at_index(entry_index)?;
-            if entry.timestamp < bound {
-                continue;
-            }
-            if entry.timestamp > end_ts {
-                return Ok(None);
-            }
-            if visible_only && entry.is_filler() {
-                fast_filler_start = Some(entry_index + 1);
-                break;
-            }
-            let timestamp = entry.timestamp;
-            return Ok(Some(IndexCursorMatch {
-                position: IndexEntryPosition {
-                    segment_start_timestamp,
-                    entry_index,
-                    timestamp,
-                    segment: reader.clone(),
-                    held_only: false,
-                },
-                entry,
-            }));
-        }
-        if let Some(fast_start) = fast_filler_start {
-            for entry_index in fast_start..seg.wrote_count {
-                if filter.is_some() {
-                    let (entry, index_data) =
-                        seg.read_cursor_entry_and_index_data_at(entry_index)?;
-                    if entry.timestamp < bound {
-                        continue;
-                    }
-                    if entry.timestamp > end_ts {
-                        return Ok(None);
-                    }
-                    if entry.is_filler() {
-                        continue;
-                    }
-                    if let Some(filter) = filter {
-                        if !filter.matches(entry.timestamp, index_data) {
-                            continue;
-                        }
-                    }
-                    let timestamp = entry.timestamp;
-                    return Ok(Some(IndexCursorMatch {
-                        position: IndexEntryPosition {
-                            segment_start_timestamp,
-                            entry_index,
-                            timestamp,
-                            segment: reader.clone(),
-                            held_only: false,
-                        },
-                        entry,
-                    }));
-                }
-                let entry = seg.read_cursor_entry_at_index(entry_index)?;
-                if entry.timestamp < bound {
-                    continue;
-                }
-                if entry.timestamp > end_ts {
-                    return Ok(None);
-                }
-                if visible_only && entry.is_filler() {
-                    continue;
-                }
-                let timestamp = entry.timestamp;
-                return Ok(Some(IndexCursorMatch {
-                    position: IndexEntryPosition {
-                        segment_start_timestamp,
-                        entry_index,
-                        timestamp,
-                        segment: reader.clone(),
-                        held_only: false,
-                    },
-                    entry,
-                }));
-            }
-        }
-
-        drop(seg);
-        key = directory.next_key_after(segment_start_timestamp);
-        active = None;
-    }
-
-    Ok(None)
+    let mut owned = cursor.cloned();
+    let entry = cursor_next_forward_in_place(
+        directory,
+        ic,
+        lookup,
+        start_ts,
+        end_ts,
+        &mut owned,
+        visible_only,
+        filter,
+    )?;
+    Ok(entry.map(|entry| IndexCursorMatch {
+        position: owned.expect("matched entry updates the cursor"),
+        entry,
+    }))
 }
 
 fn cursor_next_at_or_after<F>(
@@ -1656,6 +1746,225 @@ where
     )
 }
 
+fn scan_reverse_segment(
+    seg: &IndexSegment,
+    ic: bool,
+    same: Option<&IndexEntryPosition>,
+    start_ts: i64,
+    end_ts: i64,
+    visible_only: bool,
+    filter: Option<&CompiledIndexFilter>,
+) -> Result<CursorSegmentScan> {
+    let same_in_bounds = same.filter(|position| position.entry_index < seg.wrote_count);
+    let bound_end = match same_in_bounds {
+        Some(position) => match position.timestamp.checked_sub(1) {
+            Some(exclusive) => end_ts.min(exclusive),
+            None => return Ok(CursorSegmentScan::Done),
+        },
+        None => end_ts,
+    };
+
+    let (lower_bound, last_index) = if ic {
+        let lower_bound = TimeIndex::lower_bound_cs_probed(seg, start_ts, ic);
+        let upper_bound = TimeIndex::upper_bound_cs_probed(seg, bound_end, ic);
+        if lower_bound >= upper_bound {
+            return Ok(CursorSegmentScan::NextSegment);
+        }
+        (lower_bound, upper_bound - 1)
+    } else {
+        let lower_bound = TimeIndex::lower_bound_cs_probed(seg, start_ts, ic);
+        let slot_matches =
+            same_in_bounds.is_some_and(|position| TimeIndex::cursor_slot_matches(seg, position));
+        let before_index = same_in_bounds.and_then(|position| position.entry_index.checked_sub(1));
+        let adjacent_upper_index = if !slot_matches {
+            None
+        } else {
+            before_index.filter(|index| {
+                seg.read_timestamp_at_index(*index)
+                    .is_some_and(|timestamp| timestamp <= bound_end)
+            })
+        };
+        let last_index = match adjacent_upper_index {
+            Some(index) => index,
+            None => {
+                let upper_bound = TimeIndex::upper_bound_cs_probed(seg, bound_end, ic);
+                if lower_bound >= upper_bound {
+                    return Ok(CursorSegmentScan::NextSegment);
+                }
+                match (same_in_bounds, slot_matches) {
+                    (Some(_), true) => match before_index {
+                        Some(index) => index.min(upper_bound - 1),
+                        None => return Ok(CursorSegmentScan::NextSegment),
+                    },
+                    _ => upper_bound - 1,
+                }
+            }
+        };
+        (lower_bound, last_index)
+    };
+    if last_index < lower_bound {
+        return Ok(CursorSegmentScan::NextSegment);
+    }
+
+    let mut fast_filler_before = None;
+    for entry_index in (lower_bound..=last_index).rev() {
+        if filter.is_some() {
+            let (entry, index_data) = seg.read_entry_and_index_data_at(entry_index)?;
+            if entry.timestamp > bound_end {
+                continue;
+            }
+            if entry.timestamp < start_ts {
+                return Ok(CursorSegmentScan::Done);
+            }
+            if entry.is_filler() {
+                fast_filler_before = Some(entry_index);
+                break;
+            }
+            if let Some(filter) = filter {
+                if !filter.matches(entry.timestamp, index_data) {
+                    continue;
+                }
+            }
+            return Ok(CursorSegmentScan::Found { entry_index, entry });
+        }
+        let entry = seg.read_entry_at_index(entry_index)?;
+        if entry.timestamp > bound_end {
+            continue;
+        }
+        if entry.timestamp < start_ts {
+            return Ok(CursorSegmentScan::Done);
+        }
+        if visible_only && entry.is_filler() {
+            fast_filler_before = Some(entry_index);
+            break;
+        }
+        return Ok(CursorSegmentScan::Found { entry_index, entry });
+    }
+    if let Some(fast_before) = fast_filler_before {
+        for entry_index in (lower_bound..fast_before).rev() {
+            if filter.is_some() {
+                let (entry, index_data) = seg.read_cursor_entry_and_index_data_at(entry_index)?;
+                if entry.timestamp > bound_end {
+                    continue;
+                }
+                if entry.timestamp < start_ts {
+                    return Ok(CursorSegmentScan::Done);
+                }
+                if entry.is_filler() {
+                    continue;
+                }
+                if let Some(filter) = filter {
+                    if !filter.matches(entry.timestamp, index_data) {
+                        continue;
+                    }
+                }
+                return Ok(CursorSegmentScan::Found { entry_index, entry });
+            }
+            let entry = seg.read_cursor_entry_at_index(entry_index)?;
+            if entry.timestamp > bound_end {
+                continue;
+            }
+            if entry.timestamp < start_ts {
+                return Ok(CursorSegmentScan::Done);
+            }
+            if visible_only && entry.is_filler() {
+                continue;
+            }
+            return Ok(CursorSegmentScan::Found { entry_index, entry });
+        }
+    }
+
+    Ok(CursorSegmentScan::NextSegment)
+}
+
+fn cursor_next_reverse_in_place<F>(
+    directory: &IndexDirectory,
+    ic: bool,
+    lookup: &mut F,
+    start_ts: i64,
+    end_ts: i64,
+    cursor: &mut Option<IndexEntryPosition>,
+    visible_only: bool,
+    filter: Option<&CompiledIndexFilter>,
+) -> Result<Option<IndexEntry>>
+where
+    F: FnMut(i64, bool) -> Result<Option<IndexSegmentReader>>,
+{
+    if start_ts > end_ts {
+        return Ok(None);
+    }
+
+    let mut active = cursor.as_ref().is_some_and(|position| !position.held_only);
+    let mut key = if active {
+        cursor
+            .as_ref()
+            .map(|position| position.segment_start_timestamp)
+    } else {
+        directory.last_key_in_range(end_ts)
+    };
+
+    while let Some(segment_start_timestamp) = key {
+        let reuse_held = cursor
+            .as_ref()
+            .is_some_and(|position| position.segment_start_timestamp == segment_start_timestamp);
+        if reuse_held {
+            let outcome = {
+                let position = cursor.as_ref().expect("cursor checked above");
+                let seg = position.segment.read_mapped()?;
+                let same = if active { Some(position) } else { None };
+                scan_reverse_segment(&seg, ic, same, start_ts, end_ts, visible_only, filter)?
+            };
+            match outcome {
+                CursorSegmentScan::Found { entry_index, entry } => {
+                    let position = cursor.as_mut().expect("cursor checked above");
+                    position.entry_index = entry_index;
+                    position.timestamp = entry.timestamp;
+                    position.held_only = false;
+                    return Ok(Some(entry));
+                }
+                CursorSegmentScan::Done => return Ok(None),
+                CursorSegmentScan::NextSegment => {
+                    key = directory.previous_key_before(segment_start_timestamp);
+                    active = false;
+                    continue;
+                }
+            }
+        }
+
+        let reader = match lookup(segment_start_timestamp, true)? {
+            Some(reader) => {
+                #[cfg(test)]
+                test_hooks::maybe_pause_pin_after_open(segment_start_timestamp);
+                reader
+            }
+            None => return Err(cursor_not_found(segment_start_timestamp)),
+        };
+        let outcome = {
+            let seg = reader.read_mapped()?;
+            scan_reverse_segment(&seg, ic, None, start_ts, end_ts, visible_only, filter)?
+        };
+        match outcome {
+            CursorSegmentScan::Found { entry_index, entry } => {
+                *cursor = Some(IndexEntryPosition {
+                    segment_start_timestamp,
+                    entry_index,
+                    timestamp: entry.timestamp,
+                    segment: reader,
+                    held_only: false,
+                });
+                return Ok(Some(entry));
+            }
+            CursorSegmentScan::Done => return Ok(None),
+            CursorSegmentScan::NextSegment => {
+                key = directory.previous_key_before(segment_start_timestamp);
+                active = false;
+            }
+        }
+    }
+
+    Ok(None)
+}
+
 fn cursor_next_reverse<F>(
     directory: &IndexDirectory,
     ic: bool,
@@ -1669,214 +1978,21 @@ fn cursor_next_reverse<F>(
 where
     F: FnMut(i64, bool) -> Result<Option<IndexSegmentReader>>,
 {
-    if start_ts > end_ts {
-        return Ok(None);
-    }
-
-    let held = cursor;
-    let mut active = cursor.filter(|position| !position.held_only);
-    let mut key = active
-        .map(|position| position.segment_start_timestamp)
-        .or_else(|| directory.last_key_in_range(end_ts));
-
-    while let Some(segment_start_timestamp) = key {
-        let reader = match held {
-            Some(position) if position.segment_start_timestamp == segment_start_timestamp => {
-                position.segment.clone()
-            }
-            _ => match lookup(segment_start_timestamp, true)? {
-                Some(reader) => {
-                    #[cfg(test)]
-                    test_hooks::maybe_pause_pin_after_open(segment_start_timestamp);
-                    reader
-                }
-                None => return Err(cursor_not_found(segment_start_timestamp)),
-            },
-        };
-        let seg = reader.read_mapped()?;
-        let same =
-            active.filter(|position| position.segment_start_timestamp == segment_start_timestamp);
-        let same_in_bounds = same.filter(|position| position.entry_index < seg.wrote_count);
-        let bound_end = match same_in_bounds {
-            Some(position) => match position.timestamp.checked_sub(1) {
-                Some(exclusive) => end_ts.min(exclusive),
-                None => return Ok(None),
-            },
-            None => end_ts,
-        };
-
-        let (lower_bound, last_index) = if ic {
-            let lower_bound = TimeIndex::lower_bound_cs_probed(&seg, start_ts, ic);
-            let upper_bound = TimeIndex::upper_bound_cs_probed(&seg, bound_end, ic);
-            if lower_bound >= upper_bound {
-                drop(seg);
-                key = directory.previous_key_before(segment_start_timestamp);
-                active = None;
-                continue;
-            }
-            (lower_bound, upper_bound - 1)
-        } else {
-            let lower_bound = TimeIndex::lower_bound_cs_probed(&seg, start_ts, ic);
-            let slot_matches = same_in_bounds
-                .is_some_and(|position| TimeIndex::cursor_slot_matches(&seg, position));
-            let before_index =
-                same_in_bounds.and_then(|position| position.entry_index.checked_sub(1));
-            let adjacent_upper_index = if !slot_matches {
-                None
-            } else {
-                before_index.filter(|index| {
-                    seg.read_timestamp_at_index(*index)
-                        .is_some_and(|timestamp| timestamp <= bound_end)
-                })
-            };
-            let last_index = match adjacent_upper_index {
-                Some(index) => index,
-                None => {
-                    let upper_bound = TimeIndex::upper_bound_cs_probed(&seg, bound_end, ic);
-                    if lower_bound >= upper_bound {
-                        drop(seg);
-                        key = directory.previous_key_before(segment_start_timestamp);
-                        active = None;
-                        continue;
-                    }
-                    match (same_in_bounds, slot_matches) {
-                        (Some(_), true) => match before_index {
-                            Some(index) => index.min(upper_bound - 1),
-                            None => {
-                                drop(seg);
-                                key = directory.previous_key_before(segment_start_timestamp);
-                                active = None;
-                                continue;
-                            }
-                        },
-                        _ => upper_bound - 1,
-                    }
-                }
-            };
-            (lower_bound, last_index)
-        };
-        if last_index < lower_bound {
-            drop(seg);
-            key = directory.previous_key_before(segment_start_timestamp);
-            active = None;
-            continue;
-        }
-
-        let mut fast_filler_before = None;
-        for entry_index in (lower_bound..=last_index).rev() {
-            if filter.is_some() {
-                let (entry, index_data) = seg.read_entry_and_index_data_at(entry_index)?;
-                if entry.timestamp > bound_end {
-                    continue;
-                }
-                if entry.timestamp < start_ts {
-                    return Ok(None);
-                }
-                if entry.is_filler() {
-                    fast_filler_before = Some(entry_index);
-                    break;
-                }
-                if let Some(filter) = filter {
-                    if !filter.matches(entry.timestamp, index_data) {
-                        continue;
-                    }
-                }
-                let timestamp = entry.timestamp;
-                return Ok(Some(IndexCursorMatch {
-                    position: IndexEntryPosition {
-                        segment_start_timestamp,
-                        entry_index,
-                        timestamp,
-                        segment: reader.clone(),
-                        held_only: false,
-                    },
-                    entry,
-                }));
-            }
-            let entry = seg.read_entry_at_index(entry_index)?;
-            if entry.timestamp > bound_end {
-                continue;
-            }
-            if entry.timestamp < start_ts {
-                return Ok(None);
-            }
-            if visible_only && entry.is_filler() {
-                fast_filler_before = Some(entry_index);
-                break;
-            }
-            let timestamp = entry.timestamp;
-            return Ok(Some(IndexCursorMatch {
-                position: IndexEntryPosition {
-                    segment_start_timestamp,
-                    entry_index,
-                    timestamp,
-                    segment: reader.clone(),
-                    held_only: false,
-                },
-                entry,
-            }));
-        }
-        if let Some(fast_before) = fast_filler_before {
-            for entry_index in (lower_bound..fast_before).rev() {
-                if filter.is_some() {
-                    let (entry, index_data) =
-                        seg.read_cursor_entry_and_index_data_at(entry_index)?;
-                    if entry.timestamp > bound_end {
-                        continue;
-                    }
-                    if entry.timestamp < start_ts {
-                        return Ok(None);
-                    }
-                    if entry.is_filler() {
-                        continue;
-                    }
-                    if let Some(filter) = filter {
-                        if !filter.matches(entry.timestamp, index_data) {
-                            continue;
-                        }
-                    }
-                    let timestamp = entry.timestamp;
-                    return Ok(Some(IndexCursorMatch {
-                        position: IndexEntryPosition {
-                            segment_start_timestamp,
-                            entry_index,
-                            timestamp,
-                            segment: reader.clone(),
-                            held_only: false,
-                        },
-                        entry,
-                    }));
-                }
-                let entry = seg.read_cursor_entry_at_index(entry_index)?;
-                if entry.timestamp > bound_end {
-                    continue;
-                }
-                if entry.timestamp < start_ts {
-                    return Ok(None);
-                }
-                if visible_only && entry.is_filler() {
-                    continue;
-                }
-                let timestamp = entry.timestamp;
-                return Ok(Some(IndexCursorMatch {
-                    position: IndexEntryPosition {
-                        segment_start_timestamp,
-                        entry_index,
-                        timestamp,
-                        segment: reader.clone(),
-                        held_only: false,
-                    },
-                    entry,
-                }));
-            }
-        }
-
-        drop(seg);
-        key = directory.previous_key_before(segment_start_timestamp);
-        active = None;
-    }
-
-    Ok(None)
+    let mut owned = cursor.cloned();
+    let entry = cursor_next_reverse_in_place(
+        directory,
+        ic,
+        lookup,
+        start_ts,
+        end_ts,
+        &mut owned,
+        visible_only,
+        filter,
+    )?;
+    Ok(entry.map(|entry| IndexCursorMatch {
+        position: owned.expect("matched entry updates the cursor"),
+        entry,
+    }))
 }
 
 fn cursor_next_at_or_before<F>(
@@ -2245,15 +2361,46 @@ impl IndexReader {
         spec: IndexCursorSpec<'_>,
     ) -> Result<Option<IndexCursorEntry>> {
         spec.validate(self.index_data_size)?;
-        let directory = self.directory.clone();
+        let directory = &self.directory;
         let ic = self.index_continuous;
         let mut lookup = |key: i64, refresh: bool| {
             self.open_segment_with_refresh(key, refresh)
                 .map(|handle| handle.map(|handle| self.segment_reader(handle)))
         };
         let matched =
-            cursor_next_at_or_after(&directory, ic, &mut lookup, start_ts, end_ts, cursor, spec)?;
+            cursor_next_at_or_after(directory, ic, &mut lookup, start_ts, end_ts, cursor, spec)?;
         Ok(matched.map(|matched| self.cursor_entry(matched)))
+    }
+
+    /// Shared single-step forward range cursor updating `cursor` in place.
+    ///
+    /// Same-segment continuation borrows the held reader; crossing segments
+    /// moves the newly opened reader into the cursor. No directory or segment
+    /// guard is retained after the call returns.
+    pub(crate) fn next_entry_at_or_after_in_place(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        cursor: &mut Option<IndexEntryPosition>,
+        spec: IndexCursorSpec<'_>,
+    ) -> Result<Option<IndexEntry>> {
+        spec.validate(self.index_data_size)?;
+        let directory = &self.directory;
+        let ic = self.index_continuous;
+        let mut lookup = |key: i64, refresh: bool| {
+            self.open_segment_with_refresh(key, refresh)
+                .map(|handle| handle.map(|handle| self.segment_reader(handle)))
+        };
+        cursor_next_forward_in_place(
+            directory,
+            ic,
+            &mut lookup,
+            start_ts,
+            end_ts,
+            cursor,
+            spec.visible_only,
+            spec.filter,
+        )
     }
 
     /// Shared single-step reverse range cursor.
@@ -2265,15 +2412,42 @@ impl IndexReader {
         spec: IndexCursorSpec<'_>,
     ) -> Result<Option<IndexCursorEntry>> {
         spec.validate(self.index_data_size)?;
-        let directory = self.directory.clone();
+        let directory = &self.directory;
         let ic = self.index_continuous;
         let mut lookup = |key: i64, refresh: bool| {
             self.open_segment_with_refresh(key, refresh)
                 .map(|handle| handle.map(|handle| self.segment_reader(handle)))
         };
         let matched =
-            cursor_next_at_or_before(&directory, ic, &mut lookup, start_ts, end_ts, cursor, spec)?;
+            cursor_next_at_or_before(directory, ic, &mut lookup, start_ts, end_ts, cursor, spec)?;
         Ok(matched.map(|matched| self.cursor_entry(matched)))
+    }
+
+    /// Shared single-step reverse range cursor updating `cursor` in place.
+    pub(crate) fn next_entry_at_or_before_in_place(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        cursor: &mut Option<IndexEntryPosition>,
+        spec: IndexCursorSpec<'_>,
+    ) -> Result<Option<IndexEntry>> {
+        spec.validate(self.index_data_size)?;
+        let directory = &self.directory;
+        let ic = self.index_continuous;
+        let mut lookup = |key: i64, refresh: bool| {
+            self.open_segment_with_refresh(key, refresh)
+                .map(|handle| handle.map(|handle| self.segment_reader(handle)))
+        };
+        cursor_next_reverse_in_place(
+            directory,
+            ic,
+            &mut lookup,
+            start_ts,
+            end_ts,
+            cursor,
+            spec.visible_only,
+            spec.filter,
+        )
     }
 
     /// Consume at most `limit` forward cursor entries without materializing the
@@ -2296,14 +2470,14 @@ impl IndexReader {
         if limit == 0 || start_ts > end_ts {
             return Ok(Vec::new());
         }
-        let directory = self.directory.clone();
+        let directory = &self.directory;
         let ic = self.index_continuous;
         let mut lookup = |key: i64, refresh: bool| {
             self.open_segment_with_refresh(key, refresh)
                 .map(|handle| handle.map(|handle| self.segment_reader(handle)))
         };
         let matches = cursor_next_batch_at_or_after(
-            &directory,
+            directory,
             ic,
             &mut lookup,
             start_ts,
@@ -2371,11 +2545,11 @@ impl IndexReader {
             return Ok(0);
         }
 
-        let directory = self.directory.clone();
+        let directory = &self.directory;
         let mut lookup = |key: i64| self.open_segment(key);
         let mut count = 0usize;
         scan_visible_range_forward(
-            &directory,
+            directory,
             self.index_continuous,
             &mut lookup,
             start_ts,
@@ -2405,10 +2579,10 @@ impl IndexReader {
             return Ok(());
         }
 
-        let directory = self.directory.clone();
+        let directory = &self.directory;
         let mut lookup = |key: i64| self.open_segment(key);
         scan_visible_range_forward(
-            &directory,
+            directory,
             self.index_continuous,
             &mut lookup,
             start_ts,
@@ -2445,13 +2619,13 @@ impl IndexReader {
             return Ok(Some(if reverse { end } else { start }));
         }
 
-        let directory = self.directory.clone();
+        let directory = &self.directory;
         let mut lookup = |key: i64| self.open_segment(key);
         let mut skipped = 0usize;
         let mut boundary = None;
         if reverse {
             scan_visible_range_reverse(
-                &directory,
+                directory,
                 self.index_continuous,
                 &mut lookup,
                 start,
@@ -2468,7 +2642,7 @@ impl IndexReader {
             )?;
         } else {
             scan_visible_range_forward(
-                &directory,
+                directory,
                 self.index_continuous,
                 &mut lookup,
                 start,
@@ -4341,11 +4515,11 @@ impl TimeIndex {
         end_ts: i64,
         index_filter: Option<&CompiledIndexFilter>,
     ) -> Result<usize> {
-        let directory = self.index_segments.clone();
+        let directory = &self.index_segments;
         let mut lookup = |key: i64| self.try_open_index_segment(key);
         let mut count = 0usize;
         scan_visible_range_forward(
-            &directory,
+            directory,
             self.index_continuous,
             &mut lookup,
             start_ts,
@@ -4372,10 +4546,10 @@ impl TimeIndex {
         end_ts: i64,
         mut visit: impl FnMut(IndexEntry) -> Result<()>,
     ) -> Result<()> {
-        let directory = self.index_segments.clone();
+        let directory = &self.index_segments;
         let mut lookup = |key: i64| self.try_open_index_segment(key);
         scan_visible_range_forward(
-            &directory,
+            directory,
             self.index_continuous,
             &mut lookup,
             start_ts,
@@ -4398,10 +4572,10 @@ impl TimeIndex {
         index_filter: &CompiledIndexFilter,
         mut visit: impl FnMut(IndexEntry, &[u8]) -> Result<()>,
     ) -> Result<()> {
-        let directory = self.index_segments.clone();
+        let directory = &self.index_segments;
         let mut lookup = |key: i64| self.try_open_index_segment(key);
         scan_visible_range_forward(
-            &directory,
+            directory,
             self.index_continuous,
             &mut lookup,
             start_ts,
@@ -4421,7 +4595,7 @@ impl TimeIndex {
         end_ts: i64,
         cursor: Option<&IndexEntryPosition>,
     ) -> Result<Option<(IndexEntryPosition, IndexEntry)>> {
-        let directory = self.index_segments.clone();
+        let directory = &self.index_segments;
         let ic = self.index_continuous;
         let mut lookup = |key: i64, refresh: bool| {
             #[cfg(test)]
@@ -4430,7 +4604,7 @@ impl TimeIndex {
                 .map(|handle| handle.map(|handle| self.segment_reader(handle)))
         };
         let matched = cursor_next_at_or_after(
-            &directory,
+            directory,
             ic,
             &mut lookup,
             start_ts,
@@ -4448,7 +4622,7 @@ impl TimeIndex {
         end_ts: i64,
         cursor: Option<&IndexEntryPosition>,
     ) -> Result<Option<(IndexEntryPosition, IndexEntry)>> {
-        let directory = self.index_segments.clone();
+        let directory = &self.index_segments;
         let ic = self.index_continuous;
         let mut lookup = |key: i64, refresh: bool| {
             #[cfg(test)]
@@ -4457,7 +4631,7 @@ impl TimeIndex {
                 .map(|handle| handle.map(|handle| self.segment_reader(handle)))
         };
         let matched = cursor_next_at_or_before(
-            &directory,
+            directory,
             ic,
             &mut lookup,
             start_ts,
@@ -4476,7 +4650,7 @@ impl TimeIndex {
         cursor: Option<&IndexEntryPosition>,
         filter: &CompiledIndexFilter,
     ) -> Result<Option<(IndexEntryPosition, IndexEntry)>> {
-        let directory = self.index_segments.clone();
+        let directory = &self.index_segments;
         let ic = self.index_continuous;
         let mut lookup = |key: i64, refresh: bool| {
             #[cfg(test)]
@@ -4485,7 +4659,7 @@ impl TimeIndex {
                 .map(|handle| handle.map(|handle| self.segment_reader(handle)))
         };
         let matched = cursor_next_at_or_after(
-            &directory,
+            directory,
             ic,
             &mut lookup,
             start_ts,
@@ -4504,7 +4678,7 @@ impl TimeIndex {
         cursor: Option<&IndexEntryPosition>,
         filter: &CompiledIndexFilter,
     ) -> Result<Option<(IndexEntryPosition, IndexEntry)>> {
-        let directory = self.index_segments.clone();
+        let directory = &self.index_segments;
         let ic = self.index_continuous;
         let mut lookup = |key: i64, refresh: bool| {
             #[cfg(test)]
@@ -4513,7 +4687,7 @@ impl TimeIndex {
                 .map(|handle| handle.map(|handle| self.segment_reader(handle)))
         };
         let matched = cursor_next_at_or_before(
-            &directory,
+            directory,
             ic,
             &mut lookup,
             start_ts,
