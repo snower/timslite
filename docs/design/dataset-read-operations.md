@@ -19,6 +19,7 @@
 | `read_exist(ts)` | `bool` | 检查单个时间戳当前是否有可见数据 | **否** |
 | `query_exist(start, end)` | `Vec<u8>` (bitmap) | 范围数据存在性快速检查 | **否** |
 | `count(start, end)` / `count_with_index_filter(start, end, filter)` | `usize` | 可见索引记录数量，可选过滤 | **否** |
+| `count_by_period(start, end, period)` / `count_by_period_with_index_filter(start, end, period, filter)` | `Vec<(i64, usize)>` | 按周期统计可见索引记录数量，可选过滤 | **否** |
 | `read_length(ts)` | `Option<u32>` | 读取单条记录数据长度 | 仅 header |
 | `query_length(start, end)` | `Vec<(i64, u32)>` | 范围查询数据长度列表 | 仅 header |
 | `query_length_iter(start, end)` | `QueryLengthIterator` | 惰性范围数据长度迭代器 | 仅 header (按需) |
@@ -34,6 +35,12 @@
 ---
 
 索引专用点读返回 `Result<Option<(i64, Vec<u8>)>>`。不存在、已删除、空洞或过期返回 `None`；命中零宽索引返回 `Some((ts, vec![]))`。它们不打开业务数据段、不解压或验证正文。详见[索引数据读写架构](dataset-index-data.md#索引专用点读)。
+
+### 按周期计数
+
+两个 Rust API 均返回 `Result<Vec<(i64, usize)>>`，每项为 `(周期起点, 记录数)`。查询按闭区间 `[start_ts, end_ts]` 和 retention 裁剪统计；跳过已删除记录及 filler，过滤版另要求索引过滤器宽度与 dataset 一致，只计匹配记录。结果按周期起点升序，只返回非空周期；有效参数下，反向区间或无匹配返回空数组。
+
+`period: i64` 须为正数，单位与时间戳相同。周期以 `0` 对齐，起点为 `ts - ts.rem_euclid(period)`，可早于查询起点。非正周期或匹配记录的周期起点超出 `i64` 返回 `InvalidData`。扫描逐段读取索引，不读取正文，也不提供快照。
 
 ## 二、现有接口
 

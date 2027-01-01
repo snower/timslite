@@ -231,6 +231,10 @@ fn width_mismatch_is_rejected_before_empty_results() {
         other.count_with_index_filter(200, 199, &filter),
         Err(TmslError::InvalidData(_))
     ));
+    assert!(matches!(
+        other.count_by_period_with_index_filter(200, 199, 10, &filter),
+        Err(TmslError::InvalidData(_))
+    ));
 }
 
 #[test]
@@ -265,6 +269,10 @@ fn closed_dataset_rejects_filtered_operations() {
     assert!(matches!(ds.count(100, 100), Err(TmslError::InvalidData(_))));
     assert!(matches!(
         ds.count_with_index_filter(100, 100, &filter),
+        Err(TmslError::InvalidData(_))
+    ));
+    assert!(matches!(
+        ds.count_by_period(101, 100, 10),
         Err(TmslError::InvalidData(_))
     ));
 }
@@ -360,6 +368,12 @@ fn count_scans_across_data_and_index_segments() {
         assert_eq!(ds.count_with_index_filter(0, 39, &one).unwrap(), 20);
         // 20 odd slots minus deleted 5 and 17.
         assert_eq!(ds.count_with_index_filter(0, 39, &two).unwrap(), 18);
+        assert_eq!(ds.count_by_period(0, 39, 20).unwrap(), [(0, 18), (20, 20)]);
+        assert_eq!(
+            ds.count_by_period_with_index_filter(0, 39, 20, &two)
+                .unwrap(),
+            [(0, 8), (20, 10)]
+        );
     }
 }
 
@@ -405,6 +419,12 @@ fn retention_hides_point_reads_and_clamps_counts_inclusively() {
         assert_eq!(ds.count(100, 103).unwrap(), 3);
         assert_eq!(ds.count_with_index_filter(100, 103, &ten).unwrap(), 1);
         assert_eq!(ds.count_with_index_filter(100, 103, &twenty).unwrap(), 2);
+        assert_eq!(ds.count_by_period(100, 103, 10).unwrap(), [(100, 3)]);
+        assert_eq!(
+            ds.count_by_period_with_index_filter(100, 103, 10, &ten)
+                .unwrap(),
+            [(100, 1)]
+        );
     }
 }
 
@@ -485,6 +505,10 @@ fn count_handles_highest_timestamp_without_overflow() {
                 .unwrap(),
             1
         );
+        assert_eq!(
+            ds.count_by_period(i64::MIN, i64::MAX, 1).unwrap(),
+            [(i64::MAX - 1, 1), (i64::MAX, 1)]
+        );
     }
 }
 
@@ -526,6 +550,15 @@ fn count_stays_available_when_data_segments_are_gone() {
     // Index-only APIs still answer without touching missing data.
     assert_eq!(ds.count(100, 104).unwrap(), total);
     assert_eq!(
+        ds.count_by_period(100, 104, 2).unwrap(),
+        [(100, 2), (102, 2), (104, 1)]
+    );
+    assert_eq!(
+        ds.count_by_period_with_index_filter(100, 104, 2, &ten)
+            .unwrap(),
+        [(100, 1), (102, 1), (104, 1)]
+    );
+    assert_eq!(
         ds.count_with_index_filter(100, 104, &ten).unwrap(),
         filtered
     );
@@ -538,4 +571,60 @@ fn count_stays_available_when_data_segments_are_gone() {
     assert!(ds.read_with_index_filter(100, &ten).is_err());
     assert!(ds.read_length(100).is_err());
     assert!(ds.read_length_with_index_filter(100, &ten).is_err());
+}
+
+#[test]
+fn period_counts_align_negative_timestamps_and_omit_empty_periods() {
+    for continuous in [0, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open_store(dir.path());
+        let ds = create_dataset(&mut store, "period_counts", continuous, 4, 0);
+        for (ts, value) in [(-1, 10u32), (0, 20), (99, 10)] {
+            ds.write_with_index_data(ts, b"payload", &value.to_le_bytes())
+                .unwrap();
+        }
+        let ten = ds.compile_index_filter(&filter_eq_u32(10)).unwrap();
+        assert_eq!(
+            ds.count_by_period(-1, 99, 10).unwrap(),
+            [(-10, 1), (0, 1), (90, 1)]
+        );
+        assert_eq!(
+            ds.count_by_period_with_index_filter(-1, 99, 10, &ten)
+                .unwrap(),
+            [(-10, 1), (90, 1)]
+        );
+        assert!(ds.count_by_period(99, -1, 10).unwrap().is_empty());
+        assert!(ds.count_by_period(1, 98, 10).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn period_counts_validate_period_and_reject_unrepresentable_matching_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open_store(dir.path());
+    let ds = create_dataset(&mut store, "period_boundaries", 0, 4, 0);
+    let ten = ds.compile_index_filter(&filter_eq_u32(10)).unwrap();
+    for period in [0, -1, i64::MIN] {
+        assert!(matches!(
+            ds.count_by_period(1, 0, period),
+            Err(TmslError::InvalidData(_))
+        ));
+        assert!(matches!(
+            ds.count_by_period_with_index_filter(0, 0, period, &ten),
+            Err(TmslError::InvalidData(_))
+        ));
+    }
+
+    let ts = i64::MIN + 1;
+    ds.write_with_index_data(ts, b"payload", &20u32.to_le_bytes())
+        .unwrap();
+    assert_eq!(ds.count_by_period(ts, ts, 1).unwrap(), [(ts, 1)]);
+    assert!(matches!(
+        ds.count_by_period(ts, ts, 10),
+        Err(TmslError::InvalidData(_))
+    ));
+    assert!(ds
+        .count_by_period_with_index_filter(ts, ts, 10, &ten)
+        .unwrap()
+        .is_empty());
 }

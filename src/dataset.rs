@@ -1585,6 +1585,69 @@ impl DataSet {
         count
     }
 
+    /// Count visible records in the inclusive range, without reading data segments.
+    ///
+    /// Returns `(period_start, count)` pairs in ascending order, omitting empty
+    /// periods. Periods are aligned to zero and use the same units as timestamps.
+    /// Returns `InvalidData` if `period` is not positive or a counted period's
+    /// start cannot be represented as an `i64`.
+    pub fn count_by_period(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        period: i64,
+    ) -> Result<Vec<(i64, usize)>> {
+        self.count_visible_by_period(start_ts, end_ts, period, None)
+    }
+
+    /// Like [`Self::count_by_period`], but only counts records whose index matches
+    /// `index_filter`. The filter must be compiled for this dataset's index width.
+    pub fn count_by_period_with_index_filter(
+        &self,
+        start_ts: i64,
+        end_ts: i64,
+        period: i64,
+        index_filter: &CompiledIndexFilter,
+    ) -> Result<Vec<(i64, usize)>> {
+        self.count_visible_by_period(start_ts, end_ts, period, Some(index_filter))
+    }
+
+    fn count_visible_by_period(
+        &self,
+        start: i64,
+        end: i64,
+        period: i64,
+        filter: Option<&CompiledIndexFilter>,
+    ) -> Result<Vec<(i64, usize)>> {
+        self.begin_read()?;
+        if period <= 0 {
+            return Err(TmslError::InvalidData("period must be positive".into()));
+        }
+        if let Some(filter) = filter {
+            filter.validate_size(self.index_data_size)?;
+        }
+        let start = self.clamp_read_start(start)?;
+        let mut counts = Vec::new();
+        let scan = self
+            .index_reader
+            .for_each_visible(start, end, filter, |entry| {
+                let ts = entry.timestamp;
+                let period_start = ts.checked_sub(ts.rem_euclid(period)).ok_or_else(|| {
+                    TmslError::InvalidData(format!(
+                        "period start for timestamp {ts} exceeds i64 range"
+                    ))
+                })?;
+                match counts.last_mut() {
+                    Some((last_start, count)) if *last_start == period_start => *count += 1,
+                    _ => counts.push((period_start, 1)),
+                }
+                Ok(())
+            });
+        self.shared_state.ensure_open()?;
+        scan?;
+        Ok(counts)
+    }
+
     /// Compile an index filter against this dataset's immutable index width.
     pub fn compile_index_filter(&self, index_filter: &IndexFilter) -> Result<CompiledIndexFilter> {
         self.with_inner_ref(|inner| {

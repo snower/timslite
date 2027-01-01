@@ -19,7 +19,7 @@
 
 `read_with_index_filter`、`read_exist_with_index_filter`、`read_length_with_index_filter` 在原有时间戳参数后追加 `&CompiledIndexFilter`；`read_latest_with_index_filter` 仅接收过滤器，只查最大已写时间戳，不回退。返回类型与未过滤版本相同，缺失、删除、过期或未命中返回 `None` 或 `false`。一次精确定位后先跳过 filler，再直接匹配槽内索引数据；只有正文和长度的命中项才访问数据段。
 
-`count(start_ts, end_ts)` 与 `count_with_index_filter(start_ts, end_ts, index_filter)` 返回 `Result<usize>`，按对应查询的闭区间及 retention 裁剪统计可见非 filler 索引项；空范围返回 `0`。一次 dataset 锁内用索引游标累加，不构造结果列表或位图，不访问数据段；正常存储下等于对应查询的结果长度，但不检查正文是否可读，也不受位图大小上限约束。
+`count(start_ts, end_ts)` 与 `count_with_index_filter(start_ts, end_ts, index_filter)` 返回 `Result<usize>`，按对应查询的闭区间及 retention 裁剪统计可见非 filler 索引项；空范围返回 `0`。二者逐段扫描索引，不构造结果列表或位图，不访问数据段；正常存储下等于对应查询的结果长度，但不检查正文是否可读，也不受位图大小上限约束。`count_by_period_with_index_filter(start_ts, end_ts, period, index_filter)` 使用相同的过滤和可见性规则，按[周期计数契约](dataset-read-operations.md#按周期计数)返回非空周期。
 
 编译结果记录编译所用的 `index_data_size`，不绑定 dataset 句柄、索引 segment 或 mmap 生命周期。同尺寸 dataset 可以复用编译结果，但字段布局是否一致由调用方保证。过滤入口只验证过滤器绑定的尺寸与当前 dataset 相同，不重新校验语法或操作数；尺寸不符返回 `InvalidData`，即使范围为空或点读没有结果。原有的 dataset 状态、范围及 retention 检查继续执行。
 
