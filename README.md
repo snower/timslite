@@ -28,7 +28,7 @@ timslite 仍处于 0.x 早期发布阶段。已发布到 crates.io、PyPI、npm�
 这些绑定均支持[索引专用点读与部分写入](docs/design/dataset-index-data.md)：可单独读取指定记录（或最新已写记录）的索引字节，也可原地覆盖索引字节的一段，无需读取或重写业务正文。
 - 官方包已覆盖 Rust、Python、Node.js、Java 和 .NET 生态。
 - CI 已覆盖 Rust format、clippy、unit/integration tests 和 Python wrapper tests。
-- 性能基准仍在后续完善中；`benches/` 目录已存在，但 benchmark target 还不是必过验证项。
+- 可在本地复现[性能基准](#benchmark)；基准不作为 CI 的必过验证项。
 
 ## 适用场景
 
@@ -477,6 +477,29 @@ cargo test --manifest-path wrapper/cffi/Cargo.toml -- --test-threads=1
 cargo fmt -- --check
 cargo clippy --all-targets -- -D warnings
 ```
+
+## Benchmark
+
+在仓库根目录运行 Rust 核心引擎的基准（Cargo 使用优化构建）：
+
+```bash
+cargo bench --locked --bench bench_single
+cargo bench --locked --bench bench_multi
+```
+
+[单线程](benchmarks/bench_single.rs)使用稀疏索引；[多线程](benchmarks/bench_multi.rs)使用连续索引，写入和读取阶段各用 4 个线程，表中为整组吞吐。两者均从仓库的访问日志中随机抽取记录，在临时目录中测试：80 万次写入、3,000 万次顺序点读、2,000 万次随机点读，以及两种范围查询各返回约 5,000 万条记录。每次查询的时间戳范围宽度为 5–2,000；`query_iter` 用 `collect_all()` 收集，其中约 30% 的查询倒序执行。
+
+参考实测：提交 `366e510`，Apple M4、32 GiB RAM、macOS 27.2.1、Rust 1.96.0。每列取三次无写入错误运行的吞吐中位数。
+
+| 操作 | 单位 | 单线程 | 多线程（4 写 / 4 读） |
+| --- | --- | ---: | ---: |
+| 写入 | 百万次/秒 | 1.28 | 0.58 |
+| 顺序点读 | 百万次/秒 | 5.45 | 2.54 |
+| 随机点读 | 百万次/秒 | 2.49 | 2.32 |
+| 批量范围查询（`query`） | 百万条/秒 | 21.38 | 9.73 |
+| 迭代范围查询（`query_iter`） | 百万条/秒 | 19.25 | 11.72 |
+
+两列使用不同索引模式，不能直接用来计算线程扩展比。多线程顺序读的三次有效样本为 2.32–4.69 百万次/秒。另有三次多线程运行因起始时间戳早于连续索引基准而报告写入错误，未纳入统计；基准仍会输出结果，复测时应检查 `Write error`。
 
 ## 更多文档
 
