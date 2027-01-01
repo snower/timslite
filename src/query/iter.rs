@@ -66,6 +66,18 @@ impl QueryIterator {
     }
 
     pub fn collect_all(mut self) -> Result<Vec<(i64, Vec<u8>)>> {
+        if self.index_iter.is_reverse() {
+            let Self {
+                index_iter,
+                mut hot_block,
+                mut data_segment,
+            } = self;
+            return index_iter.collect_reverse_with(|dataset, entry| {
+                #[cfg(test)]
+                crate::query::test_hooks::record_projection_attempt();
+                dataset.read_iter_record(entry, &mut hot_block, &mut data_segment)
+            });
+        }
         let mut records = Vec::new();
         while let Some(record) = self.next_entry()? {
             records.push(record);
@@ -666,6 +678,44 @@ mod tests {
         ds.close().unwrap();
         let err = iter.next_entry().unwrap_err();
         assert!(err.to_string().contains("retired"), "err: {err}");
+    }
+
+    #[test]
+    fn reverse_collect_all_uses_bounded_sparse_index_probes() {
+        use crate::index::test_hooks as index_hooks;
+
+        let (_store, ds) =
+            open_iter_dataset("reverse_batch_probes", 64 * 1024 * 1024, 4 * 1024 * 1024);
+        for ts in 100..140 {
+            ds.write(ts, b"row").unwrap();
+        }
+        assert_eq!(ds.inspect().unwrap().state.index_segments, 1);
+
+        index_hooks::reset_index_bound_searches();
+        let records = ds
+            .query_iter(100, 139)
+            .unwrap()
+            .reverse()
+            .collect_all()
+            .unwrap();
+        let timestamps: Vec<i64> = records.iter().map(|(ts, _)| *ts).collect();
+        assert_eq!(timestamps, (100..140).rev().collect::<Vec<_>>());
+        assert_eq!(index_hooks::index_bound_searches(), 2);
+    }
+
+    #[test]
+    fn reverse_collect_all_rejects_an_idle_closed_held_index_segment() {
+        let (_store, ds) = open_iter_dataset("reverse_closed_batch", 4 * 1024 * 1024, 4096);
+        for ts in 1..=4 {
+            ds.write(ts, b"row").unwrap();
+        }
+        let mut iter = ds.query_iter(1, 4).unwrap().reverse();
+        assert_eq!(iter.next_entry().unwrap().unwrap().0, 4);
+        ds.idle_close_segments().unwrap();
+        assert!(matches!(
+            iter.collect_all(),
+            Err(crate::TmslError::MmapError(message)) if message == "index segment closed"
+        ));
     }
 
     #[test]

@@ -19,7 +19,7 @@ Vec 查询和惰性迭代都不持有 dataset 写者锁，不提供数据快照�
 
 前台查询 API（包括创建惰性迭代器）在确认 handle 可用后刷新一次 `DataSet.last_used_at`；空结果、未命中和执行中报错也计入。查询执行过程及迭代器推进不刷新 Dataset 计时。实际访问的索引段和数据段独立计时；命中解压热块且未访问数据映射时不刷新数据段。
 
-索引游标在初次选段和跨段时查目录并刷新段级空闲计时。同一段内借用现有句柄，只更新槽号和时间戳，不克隆目录或段读取器，不查目录、不续期。跨段时把新段读取器移入游标；每次选条结束就释放读锁。持有的段已被关闭时，下一次访问该句柄返回 `MmapError`；新查询可开启新的段句柄。此规则适用于正向、反向和带过滤的游标。
+索引游标在初次选段和跨段时查目录并刷新段级空闲计时。同一段内借用现有句柄，只更新槽号和时间戳，不克隆目录或段读取器，不查目录、不续期。跨段时把新段读取器移入游标；单步选条或批量选条结束后释放读锁，再读 payload。持有的段已被关闭时，下一次访问该句柄返回 `MmapError`；新查询可开启新的段句柄。此规则适用于正向、反向和带过滤的游标。
 
 惰性记录和长度迭代器与批量记录扫描，在热块旁保存最近定位的拥有型数据段句柄。索引选条后，本地不可变热块命中直接解码并核对时间戳，不查数据目录、不加数据段锁，也不刷新段活动时间；数据 mmap 已空闲关闭不影响命中。未命中才访问数据段：首次访问或切换段查目录并在取得有效读锁后刷新，同段复用不刷新。局部解压缓冲仍走段读锁；需要数据映射时，旧句柄不会自动重新打开。
 
@@ -57,6 +57,7 @@ dataset.query_iter(start_ts, end_ts)?
 - `reverse(self) -> Self`: 切换为从大 timestamp 到小 timestamp 推进; 不创建 index snapshot。
 - `skip(self, n: usize) -> Self`: 当 receiver 仍是原始 `QueryIterator` / `QueryLengthIterator` 时, 使用 `IndexQueryIterator` 在索引层跳过 `n` 条非 filler entry, 不读取 data segment。若调用方先使用 `filter`、`map` 等标准 iterator adapter, receiver 已变为标准 adapter 类型, 后续 `.skip()` 走标准库 `Iterator::skip()` 语义。
 - `collect_take(self, n: usize) -> Result<Vec<_>>`: 最多读取并返回 `n` 条实际结果, 不先 `collect_all()` 再截断。
+- 反向 `collect_all(self)` 在一次段读锁内按槽位递减选取最多 256 条，摊薄稀疏索引的范围定位，再释放索引锁并逐条读取 payload。批次不跨公开调用保存，不改变 `next()` 或 `collect_take()` 的惰性推进规则，也不提供快照。
 
 `skip()` 的计数口径是索引中 `!entry.is_filler()` 的条目。它不会为了确认 data segment 是否存在、record 是否仍可读取而访问 data segment; 后续 `next()` / `collect_take()` 仍按现有读取路径处理 data segment 缺失、过期或校验错误。
 

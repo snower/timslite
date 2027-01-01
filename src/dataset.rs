@@ -962,6 +962,19 @@ impl DataSet {
             .skip_visible(start, end, count, reverse, filter)
     }
 
+    pub(crate) fn fill_reverse_query_batch(
+        &self,
+        start: i64,
+        end: i64,
+        cursor: &mut Option<IndexEntryPosition>,
+        filter: Option<&CompiledIndexFilter>,
+        entries: &mut Vec<IndexEntry>,
+        limit: usize,
+    ) -> Result<()> {
+        self.index_reader
+            .fill_reverse_batch(start, end, cursor, filter, entries, limit)
+    }
+
     fn read_iter_entry<T>(
         &self,
         entry: &IndexEntry,

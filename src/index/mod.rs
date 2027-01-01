@@ -61,11 +61,11 @@ pub(crate) mod test_hooks {
         INTERMEDIATE_INDEX_COLLECTIONS.set(INTERMEDIATE_INDEX_COLLECTIONS.get() + 1);
     }
 
-    pub(super) fn reset_index_bound_searches() {
+    pub(crate) fn reset_index_bound_searches() {
         INDEX_BOUND_SEARCHES.store(0, Ordering::SeqCst);
     }
 
-    pub(super) fn index_bound_searches() -> usize {
+    pub(crate) fn index_bound_searches() -> usize {
         INDEX_BOUND_SEARCHES.load(Ordering::SeqCst)
     }
 
@@ -1746,20 +1746,24 @@ where
     )
 }
 
-fn scan_reverse_segment(
+enum ReverseSegmentBounds {
+    Range(usize, usize, i64),
+    NextSegment,
+    Done,
+}
+
+fn reverse_segment_bounds(
     seg: &IndexSegment,
     ic: bool,
     same: Option<&IndexEntryPosition>,
     start_ts: i64,
     end_ts: i64,
-    visible_only: bool,
-    filter: Option<&CompiledIndexFilter>,
-) -> Result<CursorSegmentScan> {
+) -> ReverseSegmentBounds {
     let same_in_bounds = same.filter(|position| position.entry_index < seg.wrote_count);
     let bound_end = match same_in_bounds {
         Some(position) => match position.timestamp.checked_sub(1) {
             Some(exclusive) => end_ts.min(exclusive),
-            None => return Ok(CursorSegmentScan::Done),
+            None => return ReverseSegmentBounds::Done,
         },
         None => end_ts,
     };
@@ -1768,7 +1772,7 @@ fn scan_reverse_segment(
         let lower_bound = TimeIndex::lower_bound_cs_probed(seg, start_ts, ic);
         let upper_bound = TimeIndex::upper_bound_cs_probed(seg, bound_end, ic);
         if lower_bound >= upper_bound {
-            return Ok(CursorSegmentScan::NextSegment);
+            return ReverseSegmentBounds::NextSegment;
         }
         (lower_bound, upper_bound - 1)
     } else {
@@ -1789,12 +1793,12 @@ fn scan_reverse_segment(
             None => {
                 let upper_bound = TimeIndex::upper_bound_cs_probed(seg, bound_end, ic);
                 if lower_bound >= upper_bound {
-                    return Ok(CursorSegmentScan::NextSegment);
+                    return ReverseSegmentBounds::NextSegment;
                 }
                 match (same_in_bounds, slot_matches) {
                     (Some(_), true) => match before_index {
                         Some(index) => index.min(upper_bound - 1),
-                        None => return Ok(CursorSegmentScan::NextSegment),
+                        None => return ReverseSegmentBounds::NextSegment,
                     },
                     _ => upper_bound - 1,
                 }
@@ -1803,9 +1807,26 @@ fn scan_reverse_segment(
         (lower_bound, last_index)
     };
     if last_index < lower_bound {
-        return Ok(CursorSegmentScan::NextSegment);
+        return ReverseSegmentBounds::NextSegment;
     }
+    ReverseSegmentBounds::Range(lower_bound, last_index, bound_end)
+}
 
+fn scan_reverse_segment(
+    seg: &IndexSegment,
+    ic: bool,
+    same: Option<&IndexEntryPosition>,
+    start_ts: i64,
+    end_ts: i64,
+    visible_only: bool,
+    filter: Option<&CompiledIndexFilter>,
+) -> Result<CursorSegmentScan> {
+    let (lower_bound, last_index, bound_end) =
+        match reverse_segment_bounds(seg, ic, same, start_ts, end_ts) {
+            ReverseSegmentBounds::Range(lower, last, end) => (lower, last, end),
+            ReverseSegmentBounds::NextSegment => return Ok(CursorSegmentScan::NextSegment),
+            ReverseSegmentBounds::Done => return Ok(CursorSegmentScan::Done),
+        };
     let mut fast_filler_before = None;
     for entry_index in (lower_bound..=last_index).rev() {
         if filter.is_some() {
@@ -2490,6 +2511,107 @@ impl IndexReader {
             .into_iter()
             .map(|matched| self.cursor_entry(matched))
             .collect())
+    }
+
+    /// Fill one batch from the first segment with matches. Retain the reader
+    /// only in the cursor, and leave any matches before an error in `entries`.
+    pub(crate) fn fill_reverse_batch(
+        &self,
+        start: i64,
+        end: i64,
+        cursor: &mut Option<IndexEntryPosition>,
+        filter: Option<&CompiledIndexFilter>,
+        entries: &mut Vec<IndexEntry>,
+        limit: usize,
+    ) -> Result<()> {
+        debug_assert!(entries.is_empty() && limit > 0);
+        if let Some(filter) = filter {
+            filter.validate_size(self.index_data_size)?;
+        }
+        let mut active = cursor.as_ref().filter(|position| !position.held_only);
+        let mut key = active
+            .map(|position| position.segment_start_timestamp)
+            .or_else(|| self.directory.last_key_in_range(end));
+        while let Some(segment_key) = key {
+            let held = cursor
+                .as_ref()
+                .filter(|pos| pos.segment_start_timestamp == segment_key);
+            let opened = if held.is_none() {
+                let handle = self
+                    .open_segment_with_refresh(segment_key, true)?
+                    .ok_or_else(|| cursor_not_found(segment_key))?;
+                #[cfg(test)]
+                test_hooks::maybe_pause_pin_after_open(segment_key);
+                Some(self.segment_reader(handle))
+            } else {
+                None
+            };
+            let reader = held
+                .map(|pos| &pos.segment)
+                .or(opened.as_ref())
+                .expect("segment reader");
+            let seg = reader.read_mapped()?;
+            let (lower, last, mut bound) =
+                match reverse_segment_bounds(&seg, self.index_continuous, active, start, end) {
+                    ReverseSegmentBounds::Range(lower, last, bound) => (lower, last, bound),
+                    ReverseSegmentBounds::Done => return Ok(()),
+                    ReverseSegmentBounds::NextSegment => {
+                        drop(seg);
+                        key = self.directory.previous_key_before(segment_key);
+                        active = None;
+                        continue;
+                    }
+                };
+            let mut last_match = None;
+            for slot in (lower..=last).rev() {
+                let (entry, custom) = if filter.is_some() {
+                    seg.read_cursor_entry_and_index_data_at(slot)?
+                } else {
+                    (seg.read_cursor_entry_at_index(slot)?, &[][..])
+                };
+                if entry.timestamp < start {
+                    if entries.is_empty() {
+                        return Ok(());
+                    }
+                    break;
+                }
+                if entry.timestamp > bound
+                    || entry.is_filler()
+                    || filter.is_some_and(|filter| !filter.matches(entry.timestamp, custom))
+                {
+                    continue;
+                }
+                entries.push(entry);
+                last_match = Some((slot, entry.timestamp));
+                let Some(previous) = entry.timestamp.checked_sub(1) else {
+                    break;
+                };
+                if previous < start || entries.len() == limit {
+                    break;
+                }
+                bound = previous;
+            }
+            drop(seg);
+            if let Some((entry_index, timestamp)) = last_match {
+                if let Some(segment) = opened {
+                    *cursor = Some(IndexEntryPosition {
+                        segment_start_timestamp: segment_key,
+                        entry_index,
+                        timestamp,
+                        segment,
+                        held_only: false,
+                    });
+                } else if let Some(position) = cursor.as_mut() {
+                    position.entry_index = entry_index;
+                    position.timestamp = timestamp;
+                    position.held_only = false;
+                }
+                return Ok(());
+            }
+            key = self.directory.previous_key_before(segment_key);
+            active = None;
+        }
+        Ok(())
     }
 
     /// Consume at most `limit` reverse cursor entries without materializing the

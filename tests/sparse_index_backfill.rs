@@ -64,6 +64,26 @@ fn sparse_reverse_scan_reseeks_when_insertion_moves_cursor() {
 }
 
 #[test]
+fn sparse_reverse_collect_all_reseeks_after_consumed_slot_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path(), StoreConfig::default()).unwrap();
+    let ds = store
+        .create_dataset("ds", "data", 4096, 4096, 6, 0, 0)
+        .unwrap();
+    for ts in [100, 120, 140] {
+        ds.write(ts, b"seed").unwrap();
+    }
+    let mut reverse = ds.query_iter(100, 140).unwrap().reverse();
+    assert_eq!(reverse.next_entry().unwrap().unwrap().0, 140);
+    assert_eq!(reverse.next_entry().unwrap().unwrap().0, 120);
+    ds.write(110, b"backfill").unwrap();
+    assert_eq!(
+        reverse.collect_all().unwrap(),
+        [(110, b"backfill".to_vec()), (100, b"seed".to_vec())],
+    );
+}
+
+#[test]
 fn sparse_reverse_scans_reseek_globally_after_cursor_moves_to_grown_tail() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = StoreConfig::builder()

@@ -82,6 +82,10 @@ impl IndexQueryIterator {
         }
     }
 
+    pub(crate) fn is_reverse(&self) -> bool {
+        matches!(self.direction, QueryDirection::Reverse)
+    }
+
     pub(crate) fn reverse(mut self) -> Self {
         self.direction = match self.direction {
             QueryDirection::Forward => QueryDirection::Reverse,
@@ -167,6 +171,40 @@ impl IndexQueryIterator {
                 return Ok(Some(value));
             }
         }
+    }
+
+    /// Consume a reverse iterator, projecting each batch after unlocking the index.
+    pub(crate) fn collect_reverse_with<T>(
+        mut self,
+        mut read: impl FnMut(&DataSet, &IndexEntry) -> Result<Option<T>>,
+    ) -> Result<Vec<T>> {
+        const BATCH_SIZE: usize = 256;
+        self.apply_pending_skips()?;
+        let mut output = Vec::new();
+        let mut entries = Vec::new();
+        while !self.done && self.start_ts <= self.end_ts {
+            let scan = self.dataset.fill_reverse_query_batch(
+                self.start_ts,
+                self.end_ts,
+                &mut self.cursor,
+                self.index_filter.as_ref(),
+                &mut entries,
+                BATCH_SIZE,
+            );
+            let last = entries.last().map(|entry| entry.timestamp);
+            for entry in entries.drain(..) {
+                if let Some(value) = read(&self.dataset, &entry)? {
+                    output.push(value);
+                }
+            }
+            // Preserve the order of payload and index errors seen by single-step readers.
+            scan?;
+            let Some(previous) = last.and_then(|ts| ts.checked_sub(1)) else {
+                break;
+            };
+            self.end_ts = previous;
+        }
+        Ok(output)
     }
 
     /// Skip visible entries while reusing the established cursor segment.

@@ -52,7 +52,7 @@
 
 **DataSet 范围读取**: [专项设计](docs/superpowers/specs/2026-12-10-dataset-range-read-fast-path-design.md)说明稀疏游标边界搜索和过滤槽位借用。
 
-**惰性索引游标**：同段推进复用段句柄，不跨调用持锁。见[查询迭代器设计](docs/design/query-iterator.md)。
+**惰性索引游标**：同段推进复用段句柄，不跨调用持锁。反向全量收集可在一次段访问内选取多条索引。见[查询迭代器设计](docs/design/query-iterator.md)。
 
 **DataSet 写入定位**: [专项设计](docs/superpowers/specs/2026-12-10-dataset-write-lookup-design.md)说明最新数据段定位及稀疏乱序覆盖的复用。
 

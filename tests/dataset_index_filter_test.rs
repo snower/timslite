@@ -52,6 +52,40 @@ fn write_sample(ds: &DataSet) {
 }
 
 #[test]
+fn reverse_collect_all_filters_across_segments_after_skipping() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open_store(&dir);
+    let config = DataSetConfigBuilder::from_store(store.config())
+        .index_continuous(1)
+        .index_data_size(4)
+        .index_segment_size(16 * 1024)
+        .initial_index_segment_size(16 * 1024);
+    let ds = store
+        .create_dataset_with_config("reverse_batches", "data", Some(config))
+        .unwrap();
+    for ts in (100i64..4000).filter(|ts| ts % 7 != 0) {
+        ds.write_with_index_data(ts, &ts.to_le_bytes(), &((ts % 3) as u32).to_le_bytes())
+            .unwrap();
+    }
+    assert!(ds.inspect().unwrap().state.index_segments > 1);
+    let filter = ds.compile_index_filter(&filter_eq_u32(1)).unwrap();
+    let expected: Vec<_> = (100i64..4000)
+        .rev()
+        .filter(|ts| ts % 7 != 0 && ts % 3 == 1)
+        .skip(5)
+        .map(|ts| (ts, ts.to_le_bytes().to_vec()))
+        .collect();
+    let actual = ds
+        .query_iter_with_index_filter(100, 3999, &filter)
+        .unwrap()
+        .reverse()
+        .skip(5)
+        .collect_all()
+        .unwrap();
+    assert_eq!(actual, expected);
+}
+
+#[test]
 fn every_projection_matches_alternating_records() {
     for continuous in [0u8, 1] {
         let dir = tempfile::Builder::new()
